@@ -1,0 +1,236 @@
+{
+  "port": "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B90100526-if00",
+  "robot_id": "so101_follower",
+  "camera": "dshow:USB HD Camera",
+  "image_size": [
+    1280,
+    720
+  ],
+  "home_deg": [
+    -6.5,
+    -53.62,
+    31.47,
+    85.84,
+    -90.46
+  ],
+  "park_deg": [
+    -6.5,
+    -104.0,
+    92.0,
+    82.0,
+    -90.46
+  ],
+  "park_gripper": 5.0,
+  "joint_min_deg": [
+    -110.0,
+    -100.0,
+    -90.0,
+    -95.0,
+    -155.0
+  ],
+  "joint_max_deg": [
+    110.0,
+    100.0,
+    92.0,
+    95.0,
+    -20.0
+  ],
+  "joint_margin_deg": 5.0,
+  "grip_open": 45.45,
+  "grip_close": 21.83,
+  "holding_range": [
+    22.63,
+    24.34
+  ],
+  "gripper_ticks": {
+    "open_tick": 2150,
+    "close_goal_tick": 1792,
+    "close_torque_limit": 220,
+    "holding_tick_range": [
+      1804,
+      1830
+    ],
+    "min_holding_load": 35,
+    "open_tcp_offset_delta_mm": [
+      -5.0,
+      0.0,
+      0.0
+    ]
+  },
+  "gravity_feedforward_ticks": {
+    "down": [
+      6,
+      5,
+      3,
+      8,
+      -2
+    ],
+    "up": [
+      1,
+      35,
+      28,
+      -2,
+      -3
+    ]
+  },
+  "visual_feedback": {
+    "inner_margin_px": 10,
+    "blue_area_px2": [
+      8000,
+      50000
+    ],
+    "tolerance_mm": 2.5,
+    "max_correction_mm": 25.0
+  },
+  "camera_mount": "wrist",
+  "view_tolerance_deg": 3.0,
+  "stage1_task": {
+    "second_view_pan_offset_deg": 18.0,
+    "note": "粉色框与橙色框的桌面位置不固定，每次运行均在观察位由相机动态识别；此处仅保存不变的尺寸与颜色规则。",
+    "source_frame_color": "pink",
+    "target_object_color": "blue",
+    "target_frame_color": "orange",
+    "frame_outer_mm": 120.0,
+    "frame_inner_mm": 100.0,
+    "frame_height_mm": 10.0,
+    "cube_edge_mm": 40.0,
+    "pick_approach_tilt_deg": 25.0,
+    "place_approach_tilt_deg": 30.0,
+    "auto_align_wrist_roll": true,
+    "wrist_roll_safe_deg": [
+      -150.0,
+      -25.0
+    ]
+  },
+  "geometry": {
+    "workspace_xy_mm": [
+      [
+        160.0,
+        -220.0
+      ],
+      [
+        390.0,
+        -220.0
+      ],
+      [
+        390.0,
+        220.0
+      ],
+      [
+        160.0,
+        220.0
+      ]
+    ],
+    "table_z_mm": -2.4,
+    "table_clearance_mm": 3.0,
+    "camera_file": "wrist-camera.json",
+    "tcp_offset_mm": [
+      -15.129,
+      3.501,
+      1.712
+    ],
+    "model_sign": [
+      1,
+      1,
+      1,
+      1,
+      1
+    ],
+    "model_zero_deg": [
+      6.5,
+      3.618946253628849,
+      -6.4712313569342825,
+      -5.840888184914938,
+      0.46
+    ],
+    "position_tol_mm": 1.5,
+    "tilt_tol_deg": 3.5,
+    "pick": {
+      "plane_z_mm": 37.6,
+      "work_z_mm": 16.6,
+      "pregrasp_z_mm": 52.6,
+      "hover_z_mm": 87.6,
+      "lift_z_mm": 92.6,
+      "reference_deg": [
+        -6.5,
+        8.5,
+        18.0,
+        45.0,
+        -90.46
+      ]
+    },
+    "place": {
+      "plane_z_mm": 2.6,
+      "work_z_mm": 18.6,
+      "hover_z_mm": 92.6,
+      "reference_deg": [
+        -6.5,
+        15.0,
+        10.0,
+        40.0,
+        -90.46
+      ]
+    }
+  },
+  "camera_fourcc": "YUYV",
+  "camera_warmup_frames": 5,
+  "vision": {
+    "blue": {
+      "roi": null,
+      "min_area_fraction": 0.002,
+      "max_area_fraction": 0.25,
+      "hsv": [
+        [
+          [
+            90,
+            80,
+            60
+          ],
+          [
+            125,
+            255,
+            255
+          ]
+        ]
+      ]
+    },
+    "pink": {
+      "roi": null,
+      "min_area_fraction": 0.01,
+      "max_area_fraction": 0.5,
+      "hsv": [
+        [
+          [
+            145,
+            45,
+            60
+          ],
+          [
+            175,
+            255,
+            255
+          ]
+        ]
+      ]
+    },
+    "orange": {
+      "roi": null,
+      "min_area_fraction": 0.01,
+      "max_area_fraction": 0.5,
+      "hsv": [
+        [
+          [
+            0,
+            75,
+            70
+          ],
+          [
+            18,
+            255,
+            255
+          ]
+        ]
+      ]
+    }
+  }
+}

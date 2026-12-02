@@ -1,0 +1,10 @@
+{
+  "files.encoding": "utf8",
+  "files.exclude": {
+    "**/.venv": true,
+    "**/.venv-arm": true,
+    "**/__pycache__": true
+  },
+  "python.defaultInterpreterPath": "${workspaceFolder}/.venv/bin/python",
+  "terminal.integrated.cwd": "${workspaceFolder}"
+}

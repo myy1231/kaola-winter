@@ -1,0 +1,263 @@
+{
+  "cmd": "move",
+  "start_goals": [
+    2145,
+    2243,
+    2111,
+    2580,
+    763
+  ],
+  "target_goals": [
+    2150,
+    2156,
+    1815,
+    2918,
+    764
+  ],
+  "steps": 57,
+  "end_ticks": [
+    2149,
+    2197,
+    1846,
+    2915,
+    760
+  ],
+  "end_goals": [
+    2150,
+    2156,
+    1815,
+    2918,
+    764
+  ],
+  "droop_ticks": [
+    -1,
+    41,
+    31,
+    -3,
+    -4
+  ],
+  "servos": {
+    "F1": {
+      "min_limit": 761,
+      "max_limit": 3454,
+      "torque": 1,
+      "goal": 2150,
+      "torque_limit": 1000,
+      "tick": 2149,
+      "load": 0,
+      "load_raw": 0,
+      "voltage_0.1v": 118,
+      "temp_c": 31,
+      "fault": 0,
+      "moving": 0
+    },
+    "F2": {
+      "min_limit": 810,
+      "max_limit": 3313,
+      "torque": 1,
+      "goal": 2156,
+      "torque_limit": 1000,
+      "tick": 2197,
+      "load": 176,
+      "load_raw": 176,
+      "voltage_0.1v": 117,
+      "temp_c": 36,
+      "fault": 0,
+      "moving": 0
+    },
+    "F3": {
+      "min_limit": 887,
+      "max_limit": 3103,
+      "torque": 1,
+      "goal": 1815,
+      "torque_limit": 1000,
+      "tick": 1846,
+      "load": 136,
+      "load_raw": 136,
+      "voltage_0.1v": 118,
+      "temp_c": 33,
+      "fault": 0,
+      "moving": 0
+    },
+    "F4": {
+      "min_limit": 862,
+      "max_limit": 3245,
+      "torque": 1,
+      "goal": 2918,
+      "torque_limit": 1000,
+      "tick": 2915,
+      "load": 24,
+      "load_raw": 1048,
+      "voltage_0.1v": 118,
+      "temp_c": 31,
+      "fault": 0,
+      "moving": 0
+    },
+    "F5": {
+      "min_limit": 0,
+      "max_limit": 4095,
+      "torque": 1,
+      "goal": 764,
+      "torque_limit": 1000,
+      "tick": 760,
+      "load": 28,
+      "load_raw": 1052,
+      "voltage_0.1v": 118,
+      "temp_c": 31,
+      "fault": 0,
+      "moving": 0
+    },
+    "F6": {
+      "min_limit": 1461,
+      "max_limit": 2977,
+      "torque": 1,
+      "goal": 2150,
+      "torque_limit": 200,
+      "tick": 2147,
+      "load": 24,
+      "load_raw": 1048,
+      "voltage_0.1v": 117,
+      "temp_c": 34,
+      "fault": 0,
+      "moving": 0
+    }
+  },
+  "trace_tail": [
+    {
+      "t": 2.239,
+      "step": 44,
+      "goals": [
+        2149,
+        2176,
+        1883,
+        2841,
+        764
+      ],
+      "ticks": [
+        2149,
+        2223,
+        1916,
+        2834,
+        760
+      ],
+      "loads": [
+        0,
+        200,
+        136,
+        32,
+        28
+      ],
+      "f6_tick": 2147,
+      "f6_load": 24
+    },
+    {
+      "t": 2.446,
+      "step": 48,
+      "goals": [
+        2149,
+        2170,
+        1862,
+        2865,
+        764
+      ],
+      "ticks": [
+        2149,
+        2217,
+        1895,
+        2859,
+        760
+      ],
+      "loads": [
+        0,
+        196,
+        136,
+        32,
+        28
+      ],
+      "f6_tick": 2147,
+      "f6_load": 24
+    },
+    {
+      "t": 2.651,
+      "step": 52,
+      "goals": [
+        2150,
+        2164,
+        1841,
+        2888,
+        764
+      ],
+      "ticks": [
+        2149,
+        2213,
+        1874,
+        2882,
+        760
+      ],
+      "loads": [
+        0,
+        208,
+        136,
+        36,
+        28
+      ],
+      "f6_tick": 2147,
+      "f6_load": 24
+    },
+    {
+      "t": 2.859,
+      "step": 56,
+      "goals": [
+        2150,
+        2158,
+        1820,
+        2912,
+        764
+      ],
+      "ticks": [
+        2149,
+        2202,
+        1853,
+        2905,
+        760
+      ],
+      "loads": [
+        0,
+        184,
+        136,
+        28,
+        28
+      ],
+      "f6_tick": 2147,
+      "f6_load": 24
+    },
+    {
+      "t": 2.927,
+      "step": 57,
+      "goals": [
+        2150,
+        2156,
+        1815,
+        2918,
+        764
+      ],
+      "ticks": [
+        2149,
+        2199,
+        1847,
+        2912,
+        760
+      ],
+      "loads": [
+        0,
+        180,
+        132,
+        36,
+        28
+      ],
+      "f6_tick": 2147,
+      "f6_load": 24
+    }
+  ],
+  "image": "\\\\wsl.localhost\\Ubuntu\\home\\myy1231\\projects\\kaola-winter\\outputs\\tabletop-pick\\session-step1\\trial2\\09_hover.png"
+}

@@ -1,0 +1,105 @@
+{
+  "port": null,
+  "robot_id": null,
+  "camera": null,
+  "image_size": null,
+  "home_deg": null,
+  "joint_min_deg": null,
+  "joint_max_deg": null,
+  "joint_margin_deg": 5,
+  "grip_open": null,
+  "grip_close": null,
+  "holding_range": null,
+  "visual_feedback": {
+    "inner_margin_px": null,
+    "blue_area_px2": null,
+    "tolerance_mm": null,
+    "max_correction_mm": null
+  },
+  "camera_mount": "wrist",
+  "view_tolerance_deg": null,
+  "geometry": {
+    "workspace_xy_mm": null,
+    "table_z_mm": null,
+    "table_clearance_mm": 0,
+    "camera_file": null,
+    "tcp_offset_mm": null,
+    "model_sign": null,
+    "model_zero_deg": null,
+    "position_tol_mm": null,
+    "tilt_tol_deg": null,
+    "pick": {
+      "plane_z_mm": null,
+      "work_z_mm": null,
+      "hover_z_mm": null,
+      "reference_deg": null
+    },
+    "place": {
+      "plane_z_mm": null,
+      "work_z_mm": null,
+      "hover_z_mm": null,
+      "reference_deg": null
+    }
+  },
+  "camera_fourcc": null,
+  "camera_warmup_frames": 5,
+  "vision": {
+    "blue": {
+      "roi": null,
+      "min_area_fraction": 0.002,
+      "max_area_fraction": 0.25,
+      "hsv": [
+        [
+          [
+            90,
+            80,
+            60
+          ],
+          [
+            125,
+            255,
+            255
+          ]
+        ]
+      ]
+    },
+    "pink": {
+      "roi": null,
+      "min_area_fraction": 0.01,
+      "max_area_fraction": 0.5,
+      "hsv": [
+        [
+          [
+            145,
+            45,
+            60
+          ],
+          [
+            175,
+            255,
+            255
+          ]
+        ]
+      ]
+    },
+    "orange": {
+      "roi": null,
+      "min_area_fraction": 0.01,
+      "max_area_fraction": 0.5,
+      "hsv": [
+        [
+          [
+            0,
+            75,
+            70
+          ],
+          [
+            18,
+            255,
+            255
+          ]
+        ]
+      ]
+    }
+  }
+}

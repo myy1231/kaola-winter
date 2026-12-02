@@ -1,0 +1,28 @@
+<mujocoinclude>
+  <body name="wrist_camera_mount">
+    <!-- CAD mating face and midpoint of the two M3 holes, in the gripper link frame. -->
+    <geom name="wrist_camera_bracket" class="visual" mesh="wrist_camera_hex_mount"
+      pos="-0.015 0.024 -0.0315501615" quat="0.5 -0.5 0.5 -0.5" mass="0.012"
+      material="wrist_roll_follower_so101_v1_material"/>
+    <!-- Local CAD envelopes for the gripper-side flange, inclined web and camera-side flange. -->
+    <geom name="wrist_camera_mount_flange_collision" class="collision" type="box"
+      pos="0.0025 0.0255 -0.01655" size="0.0176 0.0036 0.0116" mass="0"/>
+    <geom name="wrist_camera_mount_web_collision" class="collision" type="box"
+      pos="0.0025 0.0435 0.00097" euler="0.78539816 0 0" size="0.0176 0.0188 0.0036" mass="0"/>
+    <geom name="wrist_camera_mount_plate_collision" class="collision" type="box"
+      pos="0.0025 0.07098 0.00499" euler="-0.43633231 0 0" size="0.0176 0.0183 0.0026" mass="0"/>
+
+    <!-- Nominal SKU 100079619 envelope. Origin is at the center of the PCB rear face. -->
+    <body name="wrist_camera_module" pos="0.0025 0.07157375352 0.00275874802"
+      euler="-0.436332313 0 0">
+      <geom name="wrist_camera_pcb" type="box" pos="0 0 -0.0008" size="0.019 0.019 0.0008"
+        group="2" mass="0" rgba="0.09 0.24 0.17 1"/>
+      <geom name="wrist_camera_connector" type="box" pos="0 -0.012 0.0031" size="0.005 0.003 0.0031"
+        group="2" mass="0" rgba="0.67 0.67 0.66 1"/>
+      <geom name="wrist_camera_lens" type="cylinder" pos="0 0 -0.01305" size="0.007 0.01145"
+        group="2" mass="0" rgba="0.12 0.12 0.13 1"/>
+      <!-- A 100 degree diagonal FOV corresponds to 60.59 degrees vertical at 1280x720. -->
+      <camera name="wrist_cam" mode="fixed" pos="0 0 -0.0245" fovy="60.59297586"/>
+    </body>
+  </body>
+</mujocoinclude>

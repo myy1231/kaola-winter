@@ -1,0 +1,57 @@
+<mujoco model="kaola_so_arm101_pro">
+  <include file="follower.xml"/>
+
+  <statistic center="0.19 0 0.11" extent="0.52"/>
+  <visual>
+    <global azimuth="132" elevation="-23" offwidth="1280" offheight="720"/>
+    <headlight ambient="0.24 0.24 0.24" diffuse="0.52 0.52 0.52"/>
+    <map znear="0.005" zfar="8"/>
+  </visual>
+
+  <asset>
+    <texture name="background" type="skybox" builtin="gradient" width="128" height="768"
+      rgb1="0.26 0.35 0.45" rgb2="0.09 0.14 0.19"/>
+    <material name="tabletop" rgba="0.56 0.60 0.62 1" specular="0.12" shininess="0.15"/>
+    <material name="pink_frame" rgba="0.90 0.26 0.50 1" specular="0.07"/>
+    <material name="orange_frame" rgba="0.92 0.24 0.02 1" specular="0.07"/>
+    <material name="blue_block" rgba="0.025 0.13 0.88 1" specular="0.08"/>
+  </asset>
+
+  <worldbody>
+    <light name="table_light" pos="0.12 -0.17 0.8" dir="0.05 0.15 -1" cutoff="65" castshadow="true"/>
+    <light name="fill_light" pos="-0.05 0.5 0.4" dir="0 -0.5 -0.5" directional="true" castshadow="false"/>
+    <camera name="overview" pos="0.60 -0.65 0.44" fovy="37"
+      xyaxes="0.8399167 0.5427154 0 -0.2018094 0.3123241 0.9282923"/>
+
+    <!-- The CAD base underside is z = -2.4 mm in the URDF base frame. -->
+    <geom name="table" type="box" pos="0.18 0 -0.0174" size="0.31 0.25 0.015" material="tabletop"/>
+    <geom name="floor" type="plane" pos="0 0 -0.29" size="0 0 0.1" rgba="0.34 0.39 0.44 1"/>
+
+    <!-- CAD frames (目标框架2.SLDPRT): 120 mm outside, 100 mm through opening, 10 mm high. -->
+    <body name="source_frame" pos="0.27 0.09 0.0026">
+      <geom name="source_wall_y_pos" type="box" pos="0 0.055 0" size="0.06 0.005 0.005" material="pink_frame"/>
+      <geom name="source_wall_y_neg" type="box" pos="0 -0.055 0" size="0.06 0.005 0.005" material="pink_frame"/>
+      <geom name="source_wall_x_neg" type="box" pos="-0.055 0 0" size="0.005 0.05 0.005" material="pink_frame"/>
+      <geom name="source_wall_x_pos" type="box" pos="0.055 0 0" size="0.005 0.05 0.005" material="pink_frame"/>
+    </body>
+
+    <body name="target_frame" pos="0.27 -0.09 0.0026">
+      <geom name="target_wall_y_pos" type="box" pos="0 0.055 0" size="0.06 0.005 0.005" material="orange_frame"/>
+      <geom name="target_wall_y_neg" type="box" pos="0 -0.055 0" size="0.06 0.005 0.005" material="orange_frame"/>
+      <geom name="target_wall_x_neg" type="box" pos="-0.055 0 0" size="0.005 0.05 0.005" material="orange_frame"/>
+      <geom name="target_wall_x_pos" type="box" pos="0.055 0 0" size="0.005 0.05 0.005" material="orange_frame"/>
+    </body>
+
+    <body name="blue_cube" pos="0.27 0.09 0.0176">
+      <freejoint name="blue_cube_free"/>
+      <geom name="blue_cube_geom" type="box" size="0.02 0.02 0.02" mass="0.02"
+        material="blue_block" friction="0.7 0.005 0.0001"/>
+    </body>
+  </worldbody>
+
+  <keyframe>
+    <key name="observe"
+      qpos="0.2094395102 -1.2217304764 0.6981317008 1.308996939 -1.5707963268 0.436332313 0.27 0.09 0.0176 1 0 0 0"
+      ctrl="0.2094395102 -1.2217304764 0.6981317008 1.308996939 -1.5707963268 0.436332313"/>
+  </keyframe>
+</mujoco>

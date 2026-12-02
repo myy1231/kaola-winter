@@ -1,0 +1,14 @@
+{
+  "post_check_passed": true,
+  "blue_pixels_in_pink_frame": 0,
+  "blue_area_in_orange_frame_px": 22316.0,
+  "orange_frame_center_mm": [
+    310.8,
+    -154.7
+  ],
+  "placed_cube_center_mm": [
+    307.9,
+    -139.7
+  ],
+  "placement_offset_from_orange_center_mm": 15.2
+}

@@ -1,0 +1,116 @@
+{
+  "cmd": "hold_capture",
+  "duration_s": 3.5,
+  "samples": [
+    {
+      "t": 1.758,
+      "f6_tick": 1816,
+      "f6_load": 108,
+      "arm_ticks": [
+        2137,
+        2209,
+        1964,
+        2795,
+        829
+      ]
+    },
+    {
+      "t": 2.033,
+      "f6_tick": 1816,
+      "f6_load": 108,
+      "arm_ticks": [
+        2137,
+        2209,
+        1964,
+        2795,
+        829
+      ]
+    },
+    {
+      "t": 2.304,
+      "f6_tick": 1816,
+      "f6_load": 108,
+      "arm_ticks": [
+        2137,
+        2209,
+        1964,
+        2795,
+        829
+      ]
+    },
+    {
+      "t": 2.578,
+      "f6_tick": 1816,
+      "f6_load": 108,
+      "arm_ticks": [
+        2137,
+        2209,
+        1964,
+        2795,
+        829
+      ]
+    },
+    {
+      "t": 2.853,
+      "f6_tick": 1816,
+      "f6_load": 108,
+      "arm_ticks": [
+        2137,
+        2209,
+        1964,
+        2795,
+        829
+      ]
+    },
+    {
+      "t": 3.129,
+      "f6_tick": 1816,
+      "f6_load": 108,
+      "arm_ticks": [
+        2137,
+        2209,
+        1964,
+        2795,
+        829
+      ]
+    },
+    {
+      "t": 3.401,
+      "f6_tick": 1816,
+      "f6_load": 108,
+      "arm_ticks": [
+        2137,
+        2209,
+        1964,
+        2795,
+        829
+      ]
+    },
+    {
+      "t": 3.675,
+      "f6_tick": 1816,
+      "f6_load": 108,
+      "arm_ticks": [
+        2137,
+        2209,
+        1964,
+        2795,
+        829
+      ]
+    },
+    {
+      "t": 5.177,
+      "f6_tick": 1816,
+      "f6_load": 108,
+      "arm_ticks": [
+        2137,
+        2209,
+        1964,
+        2795,
+        829
+      ]
+    }
+  ],
+  "img1": "\\\\wsl.localhost\\Ubuntu\\home\\myy1231\\projects\\kaola-winter\\outputs\\tabletop-pick\\session-step1\\trial3\\06_hold_a.png",
+  "img2": "\\\\wsl.localhost\\Ubuntu\\home\\myy1231\\projects\\kaola-winter\\outputs\\tabletop-pick\\session-step1\\trial3\\06_hold_b.png"
+}

@@ -1,0 +1,1 @@
+{"operation": "release", "body_ticks": [2196, 1796, 2836, 1979, 1055], "before": {"tick": 1997, "goal": 2000, "torque": 1, "cap": 180, "load": 24, "current_raw": 0, "temperature": 32, "moving": 0, "status": 0}, "position": {"tick": 1997, "goal": 2000, "torque": 0, "cap": 500, "load": 0, "current_raw": 0, "temperature": 32, "moving": 0, "status": 0}}

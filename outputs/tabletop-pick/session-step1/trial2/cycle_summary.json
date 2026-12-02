@@ -1,0 +1,121 @@
+{
+  "cycle_status": "SUCCESS",
+  "close_f6_tick": 1815,
+  "close_f6_load": 104,
+  "hold": {
+    "cmd": "hold_capture",
+    "duration_s": 3.5,
+    "samples": [
+      {
+        "t": 1.762,
+        "f6_tick": 1815,
+        "f6_load": 104,
+        "arm_ticks": [
+          2149,
+          2196,
+          1973,
+          2793,
+          760
+        ]
+      },
+      {
+        "t": 2.036,
+        "f6_tick": 1815,
+        "f6_load": 104,
+        "arm_ticks": [
+          2149,
+          2196,
+          1973,
+          2793,
+          760
+        ]
+      },
+      {
+        "t": 2.309,
+        "f6_tick": 1815,
+        "f6_load": 104,
+        "arm_ticks": [
+          2149,
+          2196,
+          1973,
+          2793,
+          760
+        ]
+      },
+      {
+        "t": 2.581,
+        "f6_tick": 1815,
+        "f6_load": 104,
+        "arm_ticks": [
+          2149,
+          2196,
+          1973,
+          2793,
+          760
+        ]
+      },
+      {
+        "t": 2.854,
+        "f6_tick": 1815,
+        "f6_load": 104,
+        "arm_ticks": [
+          2149,
+          2196,
+          1973,
+          2793,
+          760
+        ]
+      },
+      {
+        "t": 3.127,
+        "f6_tick": 1815,
+        "f6_load": 104,
+        "arm_ticks": [
+          2149,
+          2196,
+          1973,
+          2793,
+          760
+        ]
+      },
+      {
+        "t": 3.398,
+        "f6_tick": 1815,
+        "f6_load": 104,
+        "arm_ticks": [
+          2149,
+          2196,
+          1973,
+          2793,
+          760
+        ]
+      },
+      {
+        "t": 3.671,
+        "f6_tick": 1815,
+        "f6_load": 104,
+        "arm_ticks": [
+          2149,
+          2196,
+          1973,
+          2793,
+          760
+        ]
+      },
+      {
+        "t": 5.234,
+        "f6_tick": 1815,
+        "f6_load": 104,
+        "arm_ticks": [
+          2149,
+          2196,
+          1973,
+          2793,
+          760
+        ]
+      }
+    ],
+    "img1": "\\\\wsl.localhost\\Ubuntu\\home\\myy1231\\projects\\kaola-winter\\outputs\\tabletop-pick\\session-step1\\trial2\\06_hold_a.png",
+    "img2": "\\\\wsl.localhost\\Ubuntu\\home\\myy1231\\projects\\kaola-winter\\outputs\\tabletop-pick\\session-step1\\trial2\\06_hold_b.png"
+  }
+}

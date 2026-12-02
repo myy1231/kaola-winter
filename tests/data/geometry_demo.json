@@ -1,0 +1,111 @@
+{
+  "simulation_only": true,
+  "image_size": [
+    640,
+    480
+  ],
+  "joint_min_deg": [
+    -90,
+    -95,
+    -90,
+    -94,
+    -120
+  ],
+  "joint_max_deg": [
+    90,
+    95,
+    90,
+    94,
+    120
+  ],
+  "home_deg": [
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "grip_open": 70,
+  "grip_close": 10,
+  "holding_range": [
+    20,
+    40
+  ],
+  "visual_feedback": {
+    "inner_margin_px": 2,
+    "blue_area_px2": [
+      500,
+      9000
+    ],
+    "tolerance_mm": 1,
+    "max_correction_mm": 16
+  },
+  "geometry": {
+    "camera_file": "synthetic_wrist.json",
+    "tcp_offset_mm": [
+      0,
+      0,
+      0
+    ],
+    "model_sign": [
+      1,
+      1,
+      1,
+      1,
+      1
+    ],
+    "model_zero_deg": [
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "tilt_tol_deg": 1.0,
+    "position_tol_mm": 0.5,
+    "pick": {
+      "reference_deg": [
+        0,
+        -20,
+        30,
+        80,
+        0
+      ],
+      "plane_z_mm": 20,
+      "work_z_mm": 45,
+      "hover_z_mm": 65
+    },
+    "place": {
+      "reference_deg": [
+        0,
+        -20,
+        30,
+        80,
+        0
+      ],
+      "plane_z_mm": 0,
+      "work_z_mm": 50,
+      "hover_z_mm": 65
+    },
+    "workspace_xy_mm": [
+      [
+        120,
+        -70
+      ],
+      [
+        280,
+        -70
+      ],
+      [
+        280,
+        70
+      ],
+      [
+        120,
+        70
+      ]
+    ]
+  },
+  "camera_mount": "wrist",
+  "view_tolerance_deg": 0.4
+}

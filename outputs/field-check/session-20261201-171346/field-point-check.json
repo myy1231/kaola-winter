@@ -1,0 +1,298 @@
+{
+  "reference": {
+    "base_directly_on_work_table": true,
+    "base_underside_z_in_urdf_mm": -2.4,
+    "chessboard_top_above_table_mm_approx": 2.0,
+    "chessboard_inner_corners": [
+      8,
+      5
+    ],
+    "chessboard_square_mm": 25,
+    "candidate_file": "alignment-with-fingertip-candidate.json"
+  },
+  "first_pose": {
+    "user_ruler_reading_mm_approx": 147.0,
+    "table_dot": {
+      "frame_sample": "12",
+      "height_pose_sample": "11",
+      "joints_deg": [
+        6.021978021978022,
+        -94.10989010989012,
+        66.72527472527473,
+        62.989010989010985,
+        -87.25274725274726
+      ],
+      "mark_uv": [
+        562.7,
+        677.2
+      ],
+      "measured_height_mm": 147.0,
+      "reference_mark_xyz_mm": [
+        179.1996112917741,
+        10.35067865638278,
+        -2.4000000000000004
+      ],
+      "vision_mark_xyz_mm": [
+        180.4168278368009,
+        11.597705866533547,
+        -2.4000000000000057
+      ],
+      "reference_tip_xyz_mm": [
+        179.1996112917741,
+        10.35067865638278,
+        144.6
+      ],
+      "reference_tip_camera_mm": [
+        -24.885975379875607,
+        24.66863721104731,
+        118.11767613708919
+      ],
+      "model_tip_xyz_mm": [
+        207.26760294996004,
+        -9.179414886550699,
+        140.281730199981
+      ],
+      "tip_error_xyz_mm": [
+        28.067991658185946,
+        -19.53009354293348,
+        -4.318269800018982
+      ],
+      "tip_error_xy_mm": 34.19410343202067,
+      "tip_error_3d_mm": 34.46569546063859,
+      "vision_error_xy_mm": 1.7426109664361185
+    },
+    "visible_jaw_tip": {
+      "frame_sample": "11",
+      "point_kind": "fixed jaw tip ray intersected at ruler-measured height",
+      "tip_uv": [
+        577.0,
+        483.0
+      ],
+      "measured_height_mm": 147.0,
+      "reference_tip_xyz_mm": [
+        182.34232759702834,
+        -4.50174220878964,
+        144.60000000000002
+      ],
+      "reference_tip_camera_mm": [
+        -10.324364383129584,
+        21.34940664809787,
+        120.84040729916663
+      ],
+      "model_tip_xyz_mm": [
+        207.26760294996004,
+        -9.179414886550699,
+        140.281730199981
+      ],
+      "tip_error_xyz_mm": [
+        24.925275352931692,
+        -4.677672677761059,
+        -4.31826980001901
+      ],
+      "tip_error_xy_mm": 25.360401674652877,
+      "tip_error_3d_mm": 25.725423750941257
+    },
+    "note": "桌面点与尖端反投影有明显差异。候选参数使用尖端像素和高度估测，保留桌面点作为初次对照。"
+  },
+  "second_pose_independent": {
+    "user_ruler_reading_mm_approx": 132.6,
+    "table_dot_initial_geometry": {
+      "frame_sample": "13",
+      "height_pose_sample": "13",
+      "joints_deg": [
+        5.934065934065934,
+        -94.10989010989012,
+        66.72527472527473,
+        67.12087912087912,
+        -87.25274725274726
+      ],
+      "mark_uv": [
+        607.5,
+        704.3
+      ],
+      "measured_height_mm": 132.6,
+      "reference_mark_xyz_mm": [
+        170.33956763195485,
+        -3.6583135015760107,
+        -2.4000000000000004
+      ],
+      "vision_mark_xyz_mm": [
+        171.04547618253156,
+        -2.154822274288982,
+        -2.4000000000000057
+      ],
+      "reference_tip_xyz_mm": [
+        170.33956763195485,
+        -3.6583135015760107,
+        130.2
+      ],
+      "reference_tip_camera_mm": [
+        -10.52342467004349,
+        28.96881348799694,
+        120.01306428896427
+      ],
+      "model_tip_xyz_mm": [
+        201.16469242599416,
+        -8.28519587778714,
+        130.0655808532026
+      ],
+      "tip_error_xyz_mm": [
+        30.82512479403931,
+        -4.62688237621113,
+        -0.13441914679739853
+      ],
+      "tip_error_xy_mm": 31.170440469961125,
+      "tip_error_3d_mm": 31.170730302615883,
+      "vision_error_xy_mm": 1.660961393984329
+    },
+    "table_dot_adjusted_geometry": {
+      "frame_sample": "13",
+      "height_pose_sample": "13",
+      "joints_deg": [
+        5.934065934065934,
+        -94.10989010989012,
+        66.72527472527473,
+        67.12087912087912,
+        -87.25274725274726
+      ],
+      "mark_uv": [
+        607.5,
+        704.3
+      ],
+      "measured_height_mm": 132.6,
+      "reference_mark_xyz_mm": [
+        178.0835524947423,
+        -6.9616583195151165,
+        -2.3999999999999995
+      ],
+      "vision_mark_xyz_mm": [
+        177.43615910174577,
+        -5.262318441442426,
+        -2.4000000000000057
+      ],
+      "reference_tip_xyz_mm": [
+        178.0835524947423,
+        -6.9616583195151165,
+        130.2
+      ],
+      "reference_tip_camera_mm": [
+        -10.52342467004349,
+        28.96881348799694,
+        120.01306428896427
+      ],
+      "model_tip_xyz_mm": [
+        189.80546305229154,
+        -7.104605163859697,
+        139.53469236717115
+      ],
+      "tip_error_xyz_mm": [
+        11.72191055754925,
+        -0.14294684434458027,
+        9.334692367171158
+      ],
+      "tip_error_xy_mm": 11.722782132219837,
+      "tip_error_3d_mm": 14.985329576262783,
+      "vision_error_xy_mm": 1.8184812967153807
+    },
+    "visible_jaw_tip_adjusted_geometry": {
+      "frame_sample": "13",
+      "point_kind": "fixed jaw tip ray intersected at ruler-measured height",
+      "tip_uv": [
+        577.0,
+        483.0
+      ],
+      "measured_height_mm": 132.6,
+      "reference_tip_xyz_mm": [
+        186.59483945019025,
+        -7.493104010187409,
+        130.19999999999996
+      ],
+      "reference_tip_camera_mm": [
+        -10.6846128375727,
+        22.09435233800626,
+        125.05689640671271
+      ],
+      "model_tip_xyz_mm": [
+        189.80546305229154,
+        -7.104605163859697,
+        139.53469236717115
+      ],
+      "tip_error_xyz_mm": [
+        3.2106236021012933,
+        0.38849884632771214,
+        9.334692367171186
+      ],
+      "tip_error_xy_mm": 3.234043176577556,
+      "tip_error_3d_mm": 9.879044329169288
+    },
+    "note": "使用重摆的黑点。高度、垂直投影为人工估测。此姿态未用于夹指参考拟合。"
+  },
+  "activation_status": "当前结果覆盖已测试静态姿态。实际抓取和放置区域、工作开度的夹持中心待实机验证。",
+  "additional_visual_cross_check": {
+    "wrist_sample": "01",
+    "external_image": "user side view with the same static pose and full checkerboard",
+    "external_tip_uv_approx": [
+      1874.0,
+      1024.0
+    ],
+    "wrist_tip_uv_approx": [
+      577.0,
+      483.0
+    ],
+    "external_focal_px_tested": [
+      2800,
+      3000,
+      3200
+    ],
+    "estimated_wrist_camera_tip_depth_mm": [
+      120.55,
+      124.25,
+      127.27
+    ],
+    "two_ray_separation_mm": [
+      2.34,
+      3.5,
+      4.47
+    ],
+    "note": "Approximate phone intrinsics and feature correspondence. This check did not enter the fit."
+  },
+  "final_mechanical_reference": {
+    "file": "alignment-with-mechanical-reference.json",
+    "scope": "固定夹指悬停，小幅改变腕部姿态后的静态对点",
+    "verification_image": "13/frame.png",
+    "independent_of_tip_fit": true,
+    "manual_ruler_height_and_dot_are_estimates": true,
+    "measured_height_mm_approx": 132.6,
+    "model_fixed_tip_height_above_table_mm": 134.5357174852386,
+    "table_mark_physical_ref_xyz_mm": [
+      201.70826342581194,
+      -20.762038174708835,
+      -2.4
+    ],
+    "table_mark_localization_diff_from_board_mm": 1.0780118328680095,
+    "reference_tip_xyz_mm": [
+      201.70826342581194,
+      -20.762038174708835,
+      130.2
+    ],
+    "model_tip_xyz_mm": [
+      210.09128268513618,
+      -21.836623660497384,
+      132.1357174852386
+    ],
+    "tip_delta_xyz_mm": [
+      8.383019259324243,
+      -1.0745854857885497,
+      1.935717485238598
+    ],
+    "tip_horizontal_error_mm": 8.451612027800886,
+    "tip_vertical_absolute_error_mm": 1.935717485238598,
+    "tip_3d_error_mm": 8.67045258629139,
+    "tip_3d_error_mm_from_visible_tip_ray_and_estimated_height": 1.9640161622494006,
+    "held_out_chessboard_max_corner_error_mm": 6.42950106245267,
+    "independent_side_photo_xyz_error_range_mm_approx": [
+      1.6,
+      6.8
+    ]
+  }
+}

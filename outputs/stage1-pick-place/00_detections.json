@@ -1,0 +1,70 @@
+{
+  "pink_frame": {
+    "center_xy_mm": [
+      333.99,
+      21.14
+    ],
+    "size_mm": [
+      126.7,
+      125.9
+    ],
+    "angle_deg": 82.91
+  },
+  "orange_frame": {
+    "center_xy_mm": [
+      310.36,
+      -157.08
+    ],
+    "size_mm": [
+      123.2,
+      121.8
+    ],
+    "angle_deg": 79.36
+  },
+  "blue_cube": {
+    "center_xy_mm": [
+      312.92,
+      -6.26
+    ],
+    "yaw_deg": 82.5,
+    "iou": 0.9431
+  },
+  "hsv_thresholds": {
+    "pink": {
+      "lower": [
+        145,
+        45,
+        60
+      ],
+      "upper": [
+        179,
+        255,
+        255
+      ]
+    },
+    "orange": {
+      "lower": [
+        0,
+        75,
+        70
+      ],
+      "upper": [
+        18,
+        255,
+        255
+      ]
+    },
+    "blue": {
+      "lower": [
+        90,
+        80,
+        60
+      ],
+      "upper": [
+        125,
+        255,
+        255
+      ]
+    }
+  }
+}

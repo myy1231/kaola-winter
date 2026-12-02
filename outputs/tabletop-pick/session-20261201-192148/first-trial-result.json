@@ -1,0 +1,46 @@
+{
+  "result": "桌面第一次试抓的夹持偏在侧面边角，蓝块被推偏后只翘起一边，回落时脱离夹爪。",
+  "observations": {
+    "pre_grasp": "14",
+    "closed": "15",
+    "up": [
+      "17",
+      "18"
+    ],
+    "return": "19",
+    "retracted": "21"
+  },
+  "supported_close_feedback_ticks": 1812,
+  "return_empty_feedback_ticks": 1795,
+  "fixed_jaw_near_side_longitudinal_offset_mm": 16.801259722981463,
+  "lifted_cube_tilt_deg": [
+    20.884616398711866,
+    21.02022797244915
+  ],
+  "lowest_corner_height_change_mm": [
+    -0.7684969143583871,
+    -0.38400531201445887
+  ],
+  "total_blue_cube_shift_mm_estimate": 28.550201797245624,
+  "operator_observation": "闭爪位置偏，推进了蓝块。",
+  "final_joints_ticks": [
+    2161,
+    1944,
+    2882,
+    1691,
+    1054
+  ],
+  "final_gripper": {
+    "tick": 1927,
+    "goal": 1930,
+    "torque": 0,
+    "moving": 0,
+    "fault": 0,
+    "load": 0,
+    "limits": [
+      1461,
+      2977
+    ]
+  },
+  "known_recovery": "夹爪张开并撤离试抓高度。重测蓝块位置和朝向，优先使夹指对准侧面中部，然后验证闭爪前后蓝块位置。"
+}

@@ -1,0 +1,40 @@
+{
+  "prior_alignment": "outputs/field-check/session-20261201-171346/alignment-with-mechanical-reference.json",
+  "source_samples": [
+    "02",
+    "03"
+  ],
+  "grip_open_goal_tick": 1930,
+  "grip_open_feedback_tick": 1927,
+  "grip_open_goal_units_0_100": 30.936675461741427,
+  "empty_near_closed_tick_before_test": 1472,
+  "gripper_opening_positive_tick_direction_verified": true,
+  "tip_lateral_separation_mm_approx": 60.934974931525545,
+  "moving_tip_pixels_approx": [
+    [
+      600.0,
+      491.0
+    ],
+    [
+      948.0,
+      491.0
+    ]
+  ],
+  "hinge_camera_mm": [
+    23.34841813729016,
+    36.25391506299931,
+    40.09710745121462
+  ],
+  "hinge_axis_camera": [
+    0.0031583429411900445,
+    0.9182645224013384,
+    0.39595491128272076
+  ],
+  "moving_tip_at_open_camera_mm_approx": [
+    50.60877084264153,
+    22.395287711617694,
+    120.20413966346395
+  ],
+  "two_ray_rotation_fit_residual_mm": 0.5739874375921342,
+  "note": "尖端横向间距使用空夹两张图片、编码器角差、模型转轴和既有手眼参数估计。"
+}

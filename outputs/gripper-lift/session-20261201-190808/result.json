@@ -1,0 +1,110 @@
+{
+  "result": "贴胶带后在同一平台位置连续两次完成夹取、试提、短暂停留、回放和松爪。",
+  "cube_edge_mm": 40,
+  "motion": "沿用已实测的 F2 短行程，目标 942 tick，返回目标 994 tick。",
+  "gripper": {
+    "open_goal_ticks": 1930,
+    "close_goal_ticks": 1792,
+    "torque_limit_during_trial": 180
+  },
+  "trials": [
+    {
+      "name": "trial-1",
+      "samples": {
+        "supported": "02",
+        "lifted": [
+          "03",
+          "04"
+        ],
+        "returned": "05",
+        "reopened": "06"
+      },
+      "shoulder_ticks": {
+        "start": 989,
+        "lifted": 943
+      },
+      "lifted_hold_telemetry_span_s": 2.8970000000000002,
+      "gripper_feedback_ticks": [
+        1817
+      ],
+      "gripper_load_ticks": [
+        112
+      ],
+      "lowest_corner_rise_mm": [
+        8.064932288202044,
+        7.8271229346257485
+      ],
+      "lowest_corner_rise_above_highest_original_bottom_corner_mm": [
+        4.248488092030584,
+        4.010678738454288
+      ],
+      "lifted_cube_center_in_tool_mm": [
+        -15.2026357993431,
+        3.4416308689125295,
+        1.6094304834534512
+      ],
+      "change_between_lifted_frames_mm": 0.12995767803552258,
+      "logs": [
+        "optical-02.json",
+        "trial-1-up.jsonl",
+        "trial-1-down.jsonl",
+        "trial-1-released.json"
+      ]
+    },
+    {
+      "name": "trial-2",
+      "samples": {
+        "supported": "07",
+        "lifted": [
+          "08",
+          "09"
+        ],
+        "returned": "10",
+        "reopened": "11"
+      },
+      "shoulder_ticks": {
+        "start": 989,
+        "lifted": 943
+      },
+      "lifted_hold_telemetry_span_s": 2.8890000000000002,
+      "gripper_feedback_ticks": [
+        1817
+      ],
+      "gripper_load_ticks": [
+        112
+      ],
+      "lowest_corner_rise_mm": [
+        7.841203764116798,
+        7.952885708159542
+      ],
+      "lowest_corner_rise_above_highest_original_bottom_corner_mm": [
+        4.3101502400330105,
+        4.421832184075754
+      ],
+      "lifted_cube_center_in_tool_mm": [
+        -15.05456472505804,
+        3.560956871457165,
+        1.8138367134031554
+      ],
+      "change_between_lifted_frames_mm": 0.22996854468244118,
+      "logs": [
+        "optical-07.json",
+        "trial-2-up.jsonl",
+        "trial-2-down.jsonl",
+        "trial-2-released.json"
+      ]
+    }
+  ],
+  "geometry": {
+    "tcp_offset_mm": [
+      -15.129,
+      3.501,
+      1.712
+    ],
+    "frame": "gripper_frame_link"
+  },
+  "tcp_candidate_note": "按标记摆位下两次试提的悬空中心取均值。两次估值差值是同一平台摆位复测差，绝对误差与其他摆位下的普适性待验证。",
+  "difference_between_trial_centers_mm": 0.27918747243647135,
+  "earlier_successful_trial": "outputs/gripper-lift/session-20261201-185150/result.json",
+  "difference_from_earlier_unmarked_grasp_mm": 2.611509736663174
+}

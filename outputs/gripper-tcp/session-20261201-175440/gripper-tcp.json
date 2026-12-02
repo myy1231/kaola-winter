@@ -1,0 +1,124 @@
+{
+  "status": "40 mm 蓝块的静态夹持中心与工作开度已实测",
+  "scope": "蓝块由约 12 cm 的平台承托。固定五轴，低力矩张合 F6。夹持后提起、搬运和放置待实测。",
+  "previous_alignment_file": "outputs/field-check/session-20261201-171346/alignment-with-mechanical-reference.json",
+  "camera_intrinsics_file": "config/intrinsics.json",
+  "grip_open": 31.0,
+  "grip_close": 21.85,
+  "holding_range": [
+    22.75725593667546,
+    23.614775725593667
+  ],
+  "geometry": {
+    "tcp_offset_mm": [
+      -15.043,
+      10.099,
+      15.893
+    ]
+  },
+  "gripper_opening_0_100_note": "按现场 F6 记录的校准区间线性换算。夹持判定区间在三次静态反馈的两侧各留 5 tick。",
+  "tcp_definition": "夹稳时的 40 mm 蓝块几何中心，坐标相对于 URDF gripper_frame_link，单位毫米。",
+  "supported_object": {
+    "cube_edge_mm": 40.0,
+    "platform_height_mm_approx": 120.0,
+    "contact_torque_limit_register": 180
+  },
+  "motor_results": {
+    "limits_ticks": [
+      1461,
+      2977
+    ],
+    "open_command_ticks": 1930,
+    "open_feedback_ticks": [
+      1927,
+      1925,
+      1925,
+      1927
+    ],
+    "estimated_open_tip_lateral_separation_mm": 60.934974931525545,
+    "common_close_command_ticks": 1792,
+    "contact_feedback_ticks": [
+      1814,
+      1811,
+      1811
+    ],
+    "contact_feedback_0_100": [
+      23.28496042216359,
+      23.08707124010554,
+      23.08707124010554
+    ],
+    "contact_commands_ticks": [
+      1798,
+      1792,
+      1792
+    ],
+    "empty_at_common_command_feedback_ticks": 1796,
+    "minimum_contact_separation_from_empty_ticks": 15,
+    "threshold_ticks": [
+      1806,
+      1819
+    ],
+    "resting_final": {
+      "tick": 1926,
+      "goal": 1930,
+      "torque": 0,
+      "cap": 500,
+      "load": 0,
+      "current_raw": 0,
+      "temperature": 34,
+      "moving": 0,
+      "status": 0
+    }
+  },
+  "optical_results": {
+    "fit_grasps": [
+      "07",
+      "10"
+    ],
+    "check_grasp": "11",
+    "max_pairwise_center_repeatability_mm": 1.2961580058003819,
+    "check_grasp_center_difference_mm": 0.5211276836885792,
+    "top_corner_rms_px": [
+      1.663702433606726,
+      1.5952973613516155,
+      0.8492587761951265
+    ],
+    "accuracy_note": "差值来自三次静态夹持，包含支持姿态和图像拟合差异。手眼矩阵和蓝块尺寸会影响绝对位置。",
+    "data": "cube-center-observations.json"
+  },
+  "workbench": {
+    "current_image_sample": "13",
+    "board_to_base_candidate": [
+      [
+        -0.15829540240256104,
+        -0.9873916153795838,
+        0.0006028733761053092,
+        525.3342889954033
+      ],
+      [
+        -0.9873908684099749,
+        0.15829606210545175,
+        0.0012765980191144514,
+        -61.13110598133997
+      ],
+      [
+        -0.0013559346616695111,
+        -0.0003931920692322632,
+        -0.9999990034200981,
+        -0.026271216374027517
+      ],
+      [
+        0.0,
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "board_reference_origin_shift_since_previous_session_mm": [
+      -2.9258303917831654,
+      -22.593602137091423,
+      0.45016906812443835
+    ],
+    "cube_returned_to_table": true
+  }
+}

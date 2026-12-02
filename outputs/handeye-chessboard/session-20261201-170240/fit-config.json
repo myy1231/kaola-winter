@@ -1,0 +1,41 @@
+{
+  "geometry": {
+    "model_sign": [
+      1,
+      1,
+      1,
+      1,
+      1
+    ],
+    "model_zero_deg": [
+      0,
+      0,
+      0,
+      0,
+      0
+    ]
+  },
+  "reference_status": "nominal encoder-to-URDF mapping, empirical hand-eye fit only",
+  "fit_samples": [
+    "01",
+    "02",
+    "03",
+    "05",
+    "06",
+    "07",
+    "08",
+    "10",
+    "12",
+    "13",
+    "14",
+    "15",
+    "16"
+  ],
+  "check_samples": [
+    "04",
+    "09",
+    "11",
+    "17",
+    "18"
+  ]
+}

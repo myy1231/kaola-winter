@@ -1,0 +1,342 @@
+"""悬停时测量夹爪与目标的相对误差，撤臂后核验蓝块轮廓。"""
+
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+
+from kaola_arm.geometry import geometry_poses, pixel_to_base, poses_at_xy, validate_path
+from kaola_arm.wrist import camera_at, plane_map, stationary, tool_pose
+from kaola_arm.perception import stable_measurement
+from kaola_arm.planning import Step, vector
+from kaola_vision.contour_localization import locate_color
+from kaola_vision.hsv_segmentation import segment_colors
+
+
+def checked_settings(cfg):
+    settings = cfg.get("visual_feedback") or {}
+    tol, limit = vector([settings.get("tolerance_mm"), settings.get("max_correction_mm")],
+                        2, "视觉容差及修正上限 mm")
+    placement_limits(settings)
+    if not 0 < tol < limit:
+        raise ValueError("视觉反馈的容差必须为正并小于修正上限")
+    return settings
+
+
+def placement_limits(settings):
+    low, high = vector(settings.get("blue_area_px2"), 2, "blue_area_px2")
+    margin, = vector([settings.get("inner_margin_px")], 1, "inner_margin_px")
+    if not (0 < low < high and margin >= 0):
+        raise ValueError("蓝块面积范围或内框余量无效")
+    return low, high, margin
+
+
+def target(mask, color, vision=None):
+    item = locate_color(mask, color, vision)
+    if item.contour is None:
+        raise ValueError(f"{color} 候选数量 {item.candidate_count}，无法确认")
+    x, y, w, h = cv2.boundingRect(item.contour)
+    if x == 0 or y == 0 or x+w >= mask.shape[1] or y+h >= mask.shape[0]:
+        raise ValueError(f"{color} 接触画面边缘")
+    return item
+
+
+@dataclass
+class FrameReference:
+    inner: np.ndarray
+    ink: np.ndarray  # 只保留空框自身的红线，按其包围盒裁切。
+    origin: tuple
+    center: np.ndarray
+
+
+def registered_center(mask, ref, vision=None):
+    """用仍可见的框线估计空框的平移。多个匹配或遮挡过多时停止。"""
+    if mask.shape != ref.inner.shape:
+        raise ValueError("前后图像分辨率不同")
+    roi = (vision or {}).get("red", {}).get("roi") or [0, 0, mask.shape[1], mask.shape[0]]
+    x, y, right, bottom = roi
+    search = mask[y:bottom, x:right]
+    h, w = ref.ink.shape
+    if search.shape[0] < h or search.shape[1] < w:
+        raise ValueError("红框参考模板超过搜索区域")
+    scores = cv2.matchTemplate(search, ref.ink, cv2.TM_CCOEFF_NORMED)
+    _, peak, _, (u, v) = cv2.minMaxLoc(scores)
+    # 两处远离的高分峰意味着框的位置无法唯一确定。
+    threshold = 0.72
+    scores[max(0,v-h//4):v+h//4+1, max(0,u-w//4):u+w//4+1] = -1
+    if peak < threshold or scores.max() >= threshold:
+        raise ValueError("可见红框不足或有多个匹配位置")
+    return ref.center + np.array([u+x, v+y]) - ref.origin
+
+
+def align(cfg, phase, initial_uv, opening, holding, move_hover, *, joints, reference=None, cam=None, bounds=None):
+    """每次只在悬停高度修正，达到容差后返回下降和抬升都要使用的两组关节角。"""
+    settings = cfg["visual_feedback"]
+    g = cfg["geometry"]
+    camera, size = g["camera"], cfg["image_size"]
+    plane = g[phase]["plane_z_mm"]
+    initial = pixel_to_base(initial_uv, plane, camera, size)[:2]
+    command = initial.copy()
+    poses = geometry_poses(cfg, phase, initial_uv, bounds=bounds)
+    for attempt in range(4):
+        before = joints()
+        mapping = plane_map(camera, camera_at(cfg, before), plane)
+        color = "blue" if phase == "pick" else "red"
+        vision = cfg.get("vision")
+        def wrist_target(frame):
+            # 先在原图分割，再按目标所在平面投回观察位。腕部无需夹爪标记。
+            raw = segment_colors(frame, vision)[color]
+            mask = cv2.remap(raw, mapping, None, cv2.INTER_NEAREST)
+            if phase == "place":
+                return registered_center(mask, reference, vision)
+            block = target(mask, color, vision)
+            low, high, _ = placement_limits(settings)
+            u, v = block.contour.reshape(-1, 2).T
+            projected = mapping[v, u]
+            if (not np.isfinite(projected).all() or np.any(projected < 1)
+                    or np.any(projected >= np.array(size)-1)):
+                raise ValueError("腕部画面裁切蓝块，无法确认完整中心")
+            if not low <= cv2.contourArea(block.contour) <= high:
+                raise ValueError("悬停时蓝块可见面积异常")
+            return block.center
+        obj, _ = stable_measurement(cfg, wrist_target, cam=cam)
+        after = joints()
+        stationary(before, after, cfg)
+        geometry_poses(cfg, phase, obj, bounds=bounds)
+        tool = tool_pose(g, before)
+        tcp = tool[:3,3] + tool[:3,:3] @ g["tcp_offset_mm"]
+        error = pixel_to_base(obj, plane, camera, size)[:2] - tcp[:2]
+        if np.linalg.norm(error) <= settings["tolerance_mm"]:
+            validate_path(cfg, after, poses[1], label=f"{phase} 悬停到下降", bounds=bounds)
+            return poses
+        if attempt == 3:
+            raise ValueError("三次视觉修正后仍未对准，已停止下降")
+        command += error
+        if max(np.linalg.norm(error), np.linalg.norm(command - initial)) > settings["max_correction_mm"]:
+            raise ValueError("视觉修正超出标定上限 mm")
+        poses = poses_at_xy(cfg, phase, command, bounds=bounds)
+        validate_path(cfg, after, poses[0], label=f"{phase} 悬停微调", bounds=bounds)
+        validate_path(cfg, poses[0], poses[1], label=f"{phase} 微调后下降", bounds=bounds)
+        move_hover(Step("悬停微调", poses[0], opening, holding))
+
+
+def inner_region(red_mask, vision=None):
+    """只接受红色笔画实际围成的内孔，外接矩形不能证明蓝块入框。"""
+    red = target(red_mask, "red", vision)
+    outer = np.zeros_like(red_mask)
+    cv2.drawContours(outer, [red.contour], -1, 255, cv2.FILLED)
+    ink = outer & red_mask
+    # 从画面外侧灌入背景，断线时外部背景可流入框心。
+    background = cv2.copyMakeBorder(ink, 1, 1, 1, 1, cv2.BORDER_CONSTANT)
+    cv2.floodFill(background, None, (0, 0), 255, flags=4)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(
+        cv2.bitwise_not(background[1:-1, 1:-1]), connectivity=4)
+    holes = [i for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] >= red_mask.size * 0.0005]
+    if len(holes) != 1:
+        raise ValueError("红框需要一个完整、可辨认的内孔")
+    return (labels == holes[0]).astype(np.uint8), red
+
+
+def empty_reference(frame, vision=None):
+    masks = segment_colors(frame, vision)
+    # 初始空框可连接窄反光缝，记录模板时保留原始红色作为后续匹配证据。
+    closed = cv2.morphologyEx(masks["red"], cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    inner, red = inner_region(closed, vision)
+    outer = np.zeros_like(inner)
+    cv2.drawContours(outer, [red.contour], -1, 255, cv2.FILLED)
+    block = target(masks["blue"], "blue", vision)
+    blue = np.zeros_like(inner)
+    cv2.drawContours(blue, [block.contour], -1, 1, cv2.FILLED)
+    if np.any(outer & blue):
+        raise ValueError("请在蓝块与红框分离时采集空框参考图")
+    x, y, w, h = cv2.boundingRect(red.contour)
+    ink = (outer & masks["red"])[y:y+h, x:x+w].copy()
+    return FrameReference(inner, ink, (x, y), np.asarray(red.center))
+
+
+def fully_inside(frame, reference, settings, vision=None, *, footprint):
+    masks = segment_colors(frame, vision)
+    blue = target(masks["blue"], "blue", vision)
+    low, high, margin = placement_limits(settings)
+    if not low <= cv2.contourArea(blue.contour) <= high:
+        raise ValueError("可见蓝块面积异常，无法确认完整轮廓")
+    visible = np.zeros_like(reference.inner)
+    cv2.drawContours(visible, [blue.contour], -1, 1, cv2.FILLED)
+    camera, top_z, table_z = footprint
+    if top_z <= table_z:
+        raise ValueError("腕部验收需要蓝块顶面高度高于放置平面（两区桌面需等高）")
+    # 斜视时蓝块顶面与底面在图像中有视差。将可见轮廓按顶面高度回投，
+    # 再沿基座 Z 投到桌面。与原轮廓合并作保守检验，边缘样本可能被拒收。
+    contour = cv2.convexHull(blue.contour).reshape(-1,2)
+    xyz = np.array([pixel_to_base(p, top_z, camera, camera["image_size"]) for p in contour])
+    xyz[:,2] = table_z
+    uv = cv2.projectPoints(xyz, camera["rvec"], camera["t_mm"],
+                           np.asarray(camera["K"], float), np.asarray(camera["dist"],float))[0]
+    uv = uv.reshape(-1,2)
+    if not np.isfinite(uv).all() or np.any(uv < 0) or np.any(uv >= camera["image_size"]):
+        return False
+    hull = cv2.convexHull(np.vstack((contour, np.rint(uv).astype(np.int32))))
+    cv2.fillConvexPoly(visible, hull, 1)
+    center = registered_center(masks["red"], reference, vision)
+    delta = center - reference.center
+    shift = np.float32([[1, 0, delta[0]], [0, 1, delta[1]]])
+    empty = cv2.warpAffine(reference.inner, shift, visible.shape[::-1], flags=cv2.INTER_NEAREST)
+    if np.any(visible & (1 - empty)):
+        return False  # 框已定位，蓝块跨出抓前内孔，即使压断红线也可明确判失败。
+    inner, current = inner_region(masks["red"], vision)
+    if np.linalg.norm(center - current.center) > 3:
+        raise ValueError("当前内孔与空框参考位置不一致")
+    distance = cv2.distanceTransform(inner & empty, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+    return bool(np.all(distance[visible != 0] > margin))
+
+
+def verify_live(cfg, reference, cam=None, *, footprint, check_view=None):
+    def measure(frame):
+        return [float(fully_inside(frame, reference, cfg["visual_feedback"], cfg.get("vision"), footprint=footprint))]
+
+    result, _ = stable_measurement(cfg, measure, jitter=0, cam=cam)
+    if check_view is not None:
+        check_view()
+    if not result[0]:
+        raise ValueError("放置未通过：蓝块压线、越界或未达到内框余量")
+    print("放置通过：连续五帧确认蓝块完整进入红框", flush=True)
+
+
+def refine_stage1_pick(cfg, hover_joints, frame, *, bounds=None, measured_cube=None):
+    """在粉色框上方悬停位用近景实拍图精修蓝块 3D 位姿，重新生成下降与抬升关节角。
+
+    核心作用：在高位观察位（距桌约 257 mm）初定位存在数毫米投影误差，
+    悬停到距桌 90 mm 后重测（仍限定在粉色框内部，彻底屏蔽蓝色夹爪），
+    实机验证可将水平对准误差收敛到 1 mm 以内。
+    """
+    from kaola_arm.geometry import topdown_pose
+    from kaola_arm.planning import pick_settings
+    from kaola_vision.pipeline import analyze_frame, fit_cube_pose_3d
+
+    camera = camera_at(cfg, hover_joints)
+    vision = cfg.get("vision")
+    task = cfg["stage1_task"]
+    g = cfg["geometry"]
+    support_z = g["table_z_mm"] if measured_cube is None else measured_cube["support_z_mm"]
+    cube_edge = float(task.get("cube_edge_mm", 40.0))
+
+    # 关键步骤 1：在悬停画面中先找粉色框，再严格裁剪出粉色框内的蓝块掩膜。
+    # 悬停高度（90 mm）下 40 mm 蓝块面积通常 > 20,000 px²，提高面积下限到 0.008（约 7,300 px²）
+    # 可过滤掉夹爪尖端偶发探入粉色框底缘的小块同色蓝色像素，避免触发双候选误报。
+    hover_vision = dict(vision or {})
+    hover_blue = dict(hover_vision.get("blue") or {})
+    hover_blue["min_area_fraction"] = max(float(hover_blue.get("min_area_fraction", 0.002)), 0.008)
+    hover_vision["blue"] = hover_blue
+    _, masks, results = analyze_frame(frame, hover_vision, colors=("pink", "blue"))
+    if results["pink"].contour is None or results["blue"].center is None:
+        raise ValueError("悬停精修时未能同时识别粉色框与框内蓝块")
+
+    # 关键步骤 2：不依赖棋盘格，利用悬停时的腕部相机位姿 + 桌面高度拟合蓝块 3D 中心与偏航角。
+    blue_mask = masks["blue"]
+    if measured_cube is not None:
+        from kaola_vision.triangulation import full_cube_contour
+        contour = full_cube_contour(frame, results["blue"].contour, hover_vision)
+        blue_mask = np.zeros_like(blue_mask)
+        cv2.drawContours(blue_mask, [contour], -1, 255, -1)
+    cube_3d = fit_cube_pose_3d(blue_mask, camera, support_z, cube_edge_mm=cube_edge)
+    cx, cy = cube_3d["center_xy_mm"]
+    cyaw = cube_3d["yaw_deg"]
+
+    tcp = vector(g["tcp_offset_mm"], 3, "tcp_offset_mm")
+    open_delta = np.asarray((cfg.get("gripper_ticks") or {}).get("open_tcp_offset_delta_mm", [-5.0, 0.0, 0.0]), float)
+    open_tcp = tcp + open_delta
+    pick_cfg = pick_settings(cfg, measured_cube)
+    tilt = float(task.get("pick_approach_tilt_deg", 25.0))
+
+    # 关键步骤 3：从当前悬停构型平滑求解预抓取位、抓取深度与抬升位，保持腕部姿态连续。
+    q_pre, chosen_yaw = topdown_pose(
+        cfg, [cx, cy, pick_cfg.get("pregrasp_z_mm", pick_cfg["work_z_mm"] + 36.0)],
+        tilt, cyaw, tcp_offset_mm=open_tcp, bounds=bounds, seed=hover_joints,
+    )
+    q_grasp, _ = topdown_pose(
+        cfg, [cx, cy, pick_cfg["work_z_mm"]], tilt, chosen_yaw,
+        tcp_offset_mm=open_tcp, bounds=bounds, seed=q_pre,
+    )
+    q_lift, _ = topdown_pose(
+        cfg, [cx, cy, pick_cfg.get("lift_z_mm", pick_cfg["hover_z_mm"])],
+        tilt, chosen_yaw, tcp_offset_mm=tcp, bounds=bounds, seed=q_grasp,
+    )
+    return {"cube_3d": cube_3d, "pick_pre": q_pre, "pick_work": q_grasp, "pick_lift": q_lift}
+
+
+def verify_stage1_transfer(frame, cfg, camera):
+    """第一阶段放后验收：检查粉色框已取空，且蓝色物块完整落于橙色框内侧桌面上。
+
+    注意：两框位置不固定，每次验收都从当前观察位照片实时检测粉色框与橙色框外轮廓，
+    再分别统计各自内部区域的蓝色像素面积与落点偏心距。
+    """
+    from kaola_arm.geometry import frame_pose_3d
+    from kaola_vision.contour_localization import clean_mask, frame_interior_mask, locate_color
+
+    vision = cfg.get("vision")
+    task = cfg.get("stage1_task") or {}
+    g = cfg["geometry"]
+    table_z = float(g["table_z_mm"])
+    frame_mid_z = table_z + float(task.get("frame_height_mm", 10.0)) / 2.0
+    cube_edge = float(task.get("cube_edge_mm", 40.0))
+    frame_inner = float(task.get("frame_inner_mm", 100.0))
+
+    # 关键步骤 1：分割粉、橙、蓝三色，先定位两个动态方框并分别生成内部区域掩膜。
+    masks = segment_colors(frame, vision, colors=("pink", "orange", "blue"))
+    pink_res = locate_color(masks["pink"], "pink", vision)
+    if pink_res.contour is None:
+        raise ValueError("放后复检未能识别粉色框")
+    pink_filled = frame_interior_mask(pink_res.contour, masks["pink"].shape, shrink_px=0)
+    pink_inner = frame_interior_mask(pink_res.contour, masks["pink"].shape, shrink_px=9)
+
+    orange_mask = cv2.bitwise_and(masks["orange"], cv2.bitwise_not(pink_filled))
+    orange_res = locate_color(orange_mask, "orange", vision)
+    if orange_res.contour is None:
+        raise ValueError("放后复检未能识别橙色框")
+    orange_inner = frame_interior_mask(orange_res.contour, masks["orange"].shape, shrink_px=9)
+
+    # 关键步骤 2：检查粉色框内是否已清空（排除残留蓝块），并提取橙色框内的蓝块轮廓。
+    blue_in_pink = clean_mask(cv2.bitwise_and(masks["blue"], pink_inner), kernel_size=5)
+    pink_blue_px = int((blue_in_pink > 0).sum())
+
+    blue_in_orange = clean_mask(cv2.bitwise_and(masks["blue"], orange_inner), kernel_size=5)
+    orange_contours, _ = cv2.findContours(blue_in_orange, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not orange_contours:
+        return {
+            "passed": False,
+            "reason": "橙色框内未检测到蓝色物块",
+            "blue_pixels_in_pink_frame": pink_blue_px,
+            "blue_area_in_orange_frame_px": 0.0,
+        }
+
+    cnt = max(orange_contours, key=cv2.contourArea)
+    area_px = float(cv2.contourArea(cnt))
+    moments = cv2.moments(cnt)
+    if moments["m00"] <= 0:
+        return {
+            "passed": False,
+            "reason": "橙色框内蓝色轮廓面积无效",
+            "blue_pixels_in_pink_frame": pink_blue_px,
+            "blue_area_in_orange_frame_px": round(area_px, 1),
+        }
+    uv = [moments["m10"] / moments["m00"], moments["m01"] / moments["m00"]]
+
+    # 关键步骤 3：将橙色框与框内蓝块反投影到基座桌面，核验蓝块中心是否落在安全净余量内。
+    orange_3d = frame_pose_3d(orange_res.contour, camera, frame_mid_z)
+    cube_xyz = pixel_to_base(uv, table_z + cube_edge * 0.625, camera, camera["image_size"])
+    ox, oy = orange_3d["center_xy_mm"]
+    offset_mm = float(np.hypot(cube_xyz[0] - ox, cube_xyz[1] - oy))
+    # 100 mm 内框放入 40 mm 物块，理论最大允许中心偏移为 (100 - 40)/2 = 30 mm，留 5 mm 余量取 25 mm。
+    max_offset_mm = max(5.0, (frame_inner - cube_edge) / 2.0 - 5.0)
+    low_area, high_area = (cfg.get("visual_feedback") or {}).get("blue_area_px2", [8000.0, 60000.0])
+
+    passed = (pink_blue_px < 200) and (low_area <= area_px <= high_area) and (offset_mm <= max_offset_mm)
+    return {
+        "passed": bool(passed),
+        "blue_pixels_in_pink_frame": pink_blue_px,
+        "blue_area_in_orange_frame_px": round(area_px, 1),
+        "orange_frame_center_mm": orange_3d["center_xy_mm"],
+        "placed_cube_center_mm": [round(float(cube_xyz[0]), 1), round(float(cube_xyz[1]), 1)],
+        "placement_offset_mm": round(offset_mm, 1),
+        "max_allowed_offset_mm": round(max_offset_mm, 1),
+    }

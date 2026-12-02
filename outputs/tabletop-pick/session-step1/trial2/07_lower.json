@@ -1,0 +1,263 @@
+{
+  "cmd": "move",
+  "start_goals": [
+    2150,
+    2152,
+    1942,
+    2795,
+    764
+  ],
+  "target_goals": [
+    2145,
+    2243,
+    2111,
+    2580,
+    763
+  ],
+  "steps": 43,
+  "end_ticks": [
+    2149,
+    2249,
+    2113,
+    2585,
+    760
+  ],
+  "end_goals": [
+    2145,
+    2243,
+    2111,
+    2580,
+    763
+  ],
+  "droop_ticks": [
+    4,
+    6,
+    2,
+    5,
+    -3
+  ],
+  "servos": {
+    "F1": {
+      "min_limit": 761,
+      "max_limit": 3454,
+      "torque": 1,
+      "goal": 2145,
+      "torque_limit": 1000,
+      "tick": 2149,
+      "load": 28,
+      "load_raw": 28,
+      "voltage_0.1v": 119,
+      "temp_c": 31,
+      "fault": 0,
+      "moving": 0
+    },
+    "F2": {
+      "min_limit": 810,
+      "max_limit": 3313,
+      "torque": 1,
+      "goal": 2243,
+      "torque_limit": 1000,
+      "tick": 2249,
+      "load": 36,
+      "load_raw": 36,
+      "voltage_0.1v": 118,
+      "temp_c": 36,
+      "fault": 0,
+      "moving": 0
+    },
+    "F3": {
+      "min_limit": 887,
+      "max_limit": 3103,
+      "torque": 1,
+      "goal": 2111,
+      "torque_limit": 1000,
+      "tick": 2113,
+      "load": 20,
+      "load_raw": 20,
+      "voltage_0.1v": 118,
+      "temp_c": 33,
+      "fault": 0,
+      "moving": 0
+    },
+    "F4": {
+      "min_limit": 862,
+      "max_limit": 3245,
+      "torque": 1,
+      "goal": 2580,
+      "torque_limit": 1000,
+      "tick": 2585,
+      "load": 32,
+      "load_raw": 32,
+      "voltage_0.1v": 118,
+      "temp_c": 31,
+      "fault": 0,
+      "moving": 0
+    },
+    "F5": {
+      "min_limit": 0,
+      "max_limit": 4095,
+      "torque": 1,
+      "goal": 763,
+      "torque_limit": 1000,
+      "tick": 760,
+      "load": 24,
+      "load_raw": 1048,
+      "voltage_0.1v": 119,
+      "temp_c": 31,
+      "fault": 0,
+      "moving": 0
+    },
+    "F6": {
+      "min_limit": 1461,
+      "max_limit": 2977,
+      "torque": 1,
+      "goal": 1792,
+      "torque_limit": 220,
+      "tick": 1815,
+      "load": 104,
+      "load_raw": 104,
+      "voltage_0.1v": 118,
+      "temp_c": 34,
+      "fault": 0,
+      "moving": 0
+    }
+  },
+  "trace_tail": [
+    {
+      "t": 1.579,
+      "step": 28,
+      "goals": [
+        2147,
+        2211,
+        2052,
+        2655,
+        763
+      ],
+      "ticks": [
+        2149,
+        2216,
+        2056,
+        2665,
+        760
+      ],
+      "loads": [
+        20,
+        36,
+        32,
+        44,
+        24
+      ],
+      "f6_tick": 1815,
+      "f6_load": 104
+    },
+    {
+      "t": 1.806,
+      "step": 32,
+      "goals": [
+        2146,
+        2220,
+        2068,
+        2635,
+        763
+      ],
+      "ticks": [
+        2149,
+        2226,
+        2071,
+        2645,
+        760
+      ],
+      "loads": [
+        24,
+        40,
+        32,
+        40,
+        24
+      ],
+      "f6_tick": 1815,
+      "f6_load": 104
+    },
+    {
+      "t": 2.03,
+      "step": 36,
+      "goals": [
+        2146,
+        2228,
+        2083,
+        2615,
+        763
+      ],
+      "ticks": [
+        2149,
+        2233,
+        2086,
+        2626,
+        760
+      ],
+      "loads": [
+        24,
+        36,
+        28,
+        48,
+        24
+      ],
+      "f6_tick": 1815,
+      "f6_load": 104
+    },
+    {
+      "t": 2.255,
+      "step": 40,
+      "goals": [
+        2145,
+        2237,
+        2099,
+        2595,
+        763
+      ],
+      "ticks": [
+        2149,
+        2244,
+        2100,
+        2605,
+        760
+      ],
+      "loads": [
+        28,
+        48,
+        20,
+        40,
+        24
+      ],
+      "f6_tick": 1815,
+      "f6_load": 104
+    },
+    {
+      "t": 2.43,
+      "step": 43,
+      "goals": [
+        2145,
+        2243,
+        2111,
+        2580,
+        763
+      ],
+      "ticks": [
+        2149,
+        2248,
+        2112,
+        2589,
+        760
+      ],
+      "loads": [
+        28,
+        40,
+        0,
+        36,
+        24
+      ],
+      "f6_tick": 1815,
+      "f6_load": 104
+    }
+  ],
+  "image": null
+}

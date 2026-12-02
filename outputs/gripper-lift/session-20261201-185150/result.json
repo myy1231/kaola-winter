@@ -1,0 +1,86 @@
+{
+  "result": "在蓝块侧面靠近中部夹持，短程试提和回放平台通过。",
+  "cube_edge_mm": 40,
+  "method": "用腕部相机和固定棋盘估算蓝块四个底角相对平台的升高，平台面以起始蓝块底面为参考。",
+  "prior_trial_checks": [
+    {
+      "moving_axis": "F4",
+      "samples": [
+        "03",
+        "04",
+        "05",
+        "06"
+      ],
+      "full_separation_verified": false
+    },
+    {
+      "moving_axis": "F2",
+      "samples": [
+        "08",
+        "09",
+        "10",
+        "11"
+      ],
+      "full_separation_verified": false
+    }
+  ],
+  "successful_trial": {
+    "moving_axis": "F2",
+    "samples": {
+      "supported": "14",
+      "lifted": [
+        "15",
+        "16"
+      ],
+      "returned": "17",
+      "reopened": "18"
+    },
+    "shoulder_start_ticks": 989,
+    "shoulder_lifted_ticks": 943,
+    "lifted_hold_telemetry_span_s": 2.878,
+    "command_open_ticks": 1930,
+    "command_close_ticks": 1792,
+    "clamp_torque_limit_register": 180,
+    "clamp_feedback_ticks": [
+      1815
+    ],
+    "clamp_load_ticks": [
+      104
+    ],
+    "lowest_corner_rise_mm_estimates": [
+      5.745300396559259,
+      5.5749332116513415
+    ],
+    "center_rise_mm_estimates": [
+      7.631850342332257,
+      7.616648179829781
+    ],
+    "center_change_between_lifted_views_mm": 0.1337250493868374,
+    "observed_tool_relative_cube_center_when_lifted_mm": [
+      -15.135,
+      4.245,
+      4.215
+    ],
+    "optical_data": "centered-optical-check.json",
+    "motion_data": [
+      "centered-up.jsonl",
+      "centered-down.jsonl"
+    ],
+    "released_state": {
+      "tick": 1927,
+      "goal": 1930,
+      "torque": 0,
+      "cap": 500,
+      "load": 0,
+      "current_raw": 0,
+      "temperature": 34,
+      "moving": 0,
+      "status": 0
+    }
+  },
+  "notes": [
+    "最早的腕部试提出现约 1° 跟随误差，临时测试脚本放宽了步骤间的跟随判定，命令幅度、行程、负载、故障和夹爪反馈检查仍生效。",
+    "同一闭合目标在前两次也给出持物反馈，但蓝块仅翘起一边。夹爪编码器无法单独证明物体已脱离平台。",
+    "悬空试次的夹持点沿蓝块侧面更靠近中心，记录的悬空中心可用于下一轮重复标定。桌面抓取和长距离搬运尚待实测。"
+  ]
+}

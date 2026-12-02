@@ -1,0 +1,498 @@
+"""LeRobot 0.4.4 的 SO-101 从臂接口；离线规划无需安装本模块的硬件依赖。"""
+
+from contextlib import contextmanager
+from dataclasses import replace
+import sys
+import time
+
+import numpy as np
+
+from .feedback import align, checked_settings, refine_stage1_pick, verify_live, verify_stage1_transfer
+from .geometry import check_joint_pose, joint_bounds, validate_path
+from .perception import capture_scene, stable_measurement
+from .wrist import camera_at, stationary
+from .planning import JOINTS, MOTORS, Step, vector
+
+TRACKING_ERROR_DEG = 8.0
+JOINT_STEP_DEG = 0.6
+RELATIVE_TARGET_DEG = 9.0
+MOTOR_ACCELERATION = 20
+
+
+@contextmanager
+def session(cfg):
+    """先打开总线并比对校准文件；读取姿态时不改变力矩状态。"""
+    if not all(isinstance(cfg[k], str) and cfg[k].strip() for k in ("port", "robot_id")):
+        raise ValueError("请填写实际串口 port 和校准时使用的 robot_id")
+    from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
+
+    robot = SO101Follower(SO101FollowerConfig(
+        port=cfg["port"], id=cfg["robot_id"], use_degrees=True, disable_torque_on_disconnect=False,
+        # 夹住蓝块时，实测开度与持续闭爪指令之间需要保留差值。
+        max_relative_target={**dict.fromkeys(JOINTS, RELATIVE_TARGET_DEG), "gripper": 100.0},
+    ))
+    if not robot.calibration:
+        raise ValueError(f"请先使用 lerobot-calibrate 完成校准：{robot.calibration_fpath}")
+    try:
+        robot.bus.connect()
+        if not robot.is_calibrated:
+            raise ValueError("电机与本机校准文件不匹配")
+        yield robot
+    finally:
+        if robot.bus.is_connected:
+            robot.bus.disconnect(disable_torque=False)
+
+
+def read_joint_bounds(robot):
+    """读取实际 EEPROM 行程，并换算成 LeRobot 的五轴反馈角度。"""
+    bus = robot.bus
+    saved, actual = bus.calibration, bus.read_calibration()
+    if not saved or set(saved) != set(MOTORS) or set(actual) != set(MOTORS):
+        raise ValueError("需要完整的从臂校准文件与实测电机限位")
+    ranges = []
+    for motor in MOTORS:
+        config = bus.motors[motor]
+        last_tick = bus.model_resolution_table[config.model] - 1
+        live, local = actual[motor], saved[motor]
+        if (live.id != config.id or live.id != local.id or live.homing_offset != local.homing_offset
+                or (live.range_min, live.range_max) != (local.range_min, local.range_max)):
+            raise ValueError(f"{motor} EEPROM 行程或零位与本机校准文件不匹配")
+        if not 0 <= live.range_min < live.range_max <= last_tick:
+            raise ValueError(f"{motor} EEPROM 行程无效")
+        if motor in JOINTS:
+            if config.norm_mode.value != "degrees":
+                raise ValueError(f"{motor} 需要使用 LeRobot 角度模式")
+            # LeRobot 0.4.4 的 DEGREES 以校准区间中点为零，Homing_Offset 已由舵机应用。
+            midpoint = (local.range_min + local.range_max) / 2
+            ranges.append([(tick - midpoint) * 360 / last_tick for tick in (live.range_min, live.range_max)])
+    return np.asarray(ranges).T
+
+
+def read_pose(robot):
+    obs = robot.get_observation()
+    return vector([obs[f"{motor}.pos"] for motor in MOTORS], 6, "关节反馈")
+
+
+def _decode_ticks(bus, positions):
+    decoded = bus._normalize({bus.motors[name].id: pos for name, pos in positions.items()})
+    return vector([decoded[bus.motors[name].id] for name in MOTORS], len(MOTORS), "关节位置")
+
+
+def motor_snapshot(robot, *, check_raw=True):
+    """一次读取相同的原始刻度和解码姿态，不访问相机。"""
+    bus = robot.bus
+    ticks = bus.sync_read("Present_Position", normalize=False)
+    if check_raw:
+        _check_raw_limits(bus, ticks)
+    return _decode_ticks(bus, ticks), ticks
+
+
+def _check_raw_limits(bus, ticks):
+    for motor, tick in ticks.items():
+        limit = bus.calibration[motor]
+        if not limit.range_min <= tick <= limit.range_max:
+            raise ValueError(f"{motor} 的原始位置超出 EEPROM 行程")
+
+
+def checked_pose(pose, bounds, label):
+    pose = vector(pose, len(MOTORS), label)
+    check_joint_pose(pose[:5], bounds, label)
+    if not 0 <= pose[-1] <= 100:
+        raise ValueError(f"{label}的夹爪开度需要在 0 到 100 之间")
+    return pose
+
+
+def quantized_goal(robot, pose, bounds, *, opening_bounds=(0., 100.)):
+    """用 LeRobot 0.4.4 的编码器换算检查最终写入的整数指令。"""
+    bus = robot.bus
+    pose = checked_pose(pose, bounds, "下发目标")
+    low, high = np.r_[bounds[0], opening_bounds[0]], np.r_[bounds[1], opening_bounds[1]]
+    if not low[-1] - 1e-9 <= pose[-1] <= high[-1] + 1e-9:
+        raise ValueError("下发目标的夹爪开度超出本次允许范围")
+    encoded = bus._unnormalize({bus.motors[motor].id: pos for motor, pos in zip(MOTORS, pose.tolist(), strict=True)})
+    ticks = {motor: encoded[bus.motors[motor].id] for motor in MOTORS}
+    result = _decode_ticks(bus, ticks)
+    outside = (result < low - 1e-9) | (result > high + 1e-9)
+    if np.any(outside):
+        # 驱动转整数时向下截断；试相邻的上一个原始刻度，再检查全部限制。
+        for motor, adjust in zip(MOTORS, outside, strict=True):
+            ticks[motor] += int(adjust)
+        result = _decode_ticks(bus, ticks)
+    _check_raw_limits(bus, ticks)
+    checked_pose(result, bounds, "编码后的目标")
+    if not low[-1] - 1e-9 <= result[-1] <= high[-1] + 1e-9:
+        raise ValueError("编码后的夹爪开度超出本次允许范围")
+    return result, ticks
+
+
+def send_pose(robot, pose, bounds, *, actual=None, cfg=None):
+    pose = checked_pose(pose, bounds, "下发目标")
+    actual = motor_snapshot(robot)[0] if actual is None else actual
+    actual = checked_pose(actual, bounds, "当前关节反馈")
+    if np.max(np.abs(pose[:5] - actual[:5])) > RELATIVE_TARGET_DEG:
+        raise RuntimeError(f"下发目标与当前关节相差超过 {RELATIVE_TARGET_DEG:g} 度")
+    relative_bounds = (np.maximum(bounds[0], actual[:5] - RELATIVE_TARGET_DEG),
+                       np.minimum(bounds[1], actual[:5] + RELATIVE_TARGET_DEG))
+    sent, ticks = quantized_goal(robot, pose, relative_bounds)
+    if cfg is not None:
+        validate_path(cfg, actual[:5], sent[:5], label="下发目标", bounds=bounds)
+    # 直接写入已校验的刻度，避免 send_action 二次读取反馈后重新裁剪目标。
+    robot.bus.sync_write("Goal_Position", ticks, normalize=False)
+    return sent
+
+
+def check_tracking(step, actual, command, carrying, holding_range):
+    if np.max(np.abs(command[:5] - actual[:5])) > TRACKING_ERROR_DEG:
+        raise RuntimeError(f"{step.name} 关节跟随误差超过 {TRACKING_ERROR_DEG:g} 度")
+    grip_low, grip_high = holding_range
+    if carrying and not grip_low <= actual[-1] <= grip_high:
+        raise RuntimeError(f"{step.name} 持物开度异常")
+
+
+def _goal_with_gravity_feedforward(target_joints, direction, cfg, bounds):
+    """按运动方向（下行顺重力 / 上行抗重力）叠加实测重力静差前馈补偿。
+
+    原理：STS3215 在桌面伸展位存在方向相关的稳态静差（下行约 3–8 tick，上行 F2/F3 约 28–35 tick）；
+    将期望物理关节角减去对应方向静差后再下发，可使实际停点落回 1–2 tick 精度内，且严格裁剪在软件限位内。
+    """
+    ff_cfg = cfg.get("gravity_feedforward_ticks") or {}
+    if not direction or direction not in ff_cfg:
+        return target_joints
+    ff_deg = np.asarray(ff_cfg[direction], dtype=float) * (360.0 / 4095.0)
+    return np.clip(target_joints - ff_deg, bounds[0], bounds[1])
+
+
+def move(robot, step, cfg, was_holding, *, bounds=None):
+    """以 20 Hz 插值，检查实际反馈；持物时夹爪会被蓝块挡在闭合目标之前。"""
+    if bounds is None:
+        bounds = joint_bounds(cfg, read_joint_bounds(robot))
+    start = checked_pose(motor_snapshot(robot)[0], bounds, "当前关节反馈")
+    command_joints = _goal_with_gravity_feedforward(step.joints, getattr(step, "direction", ""), cfg, bounds)
+    target = checked_pose(np.r_[command_joints, step.opening], bounds, step.name)
+    validate_path(cfg, start[:5], target[:5], label=step.name, bounds=bounds)
+    carrying = was_holding and step.holding
+    if carrying:
+        # 搬运期间持续保持闭爪命令，避免每次换路点重新放松夹持。
+        start[-1] = target[-1]
+    holding_range = cfg["holding_range"]
+    grip_low, grip_high = holding_range
+    # 五个关节最多 12 度/秒，夹爪最多 30 个开度单位/秒。
+    count = max(1, int(np.ceil(max(abs(target - start) / np.array([JOINT_STEP_DEG] * 5 + [1.5])))))
+    previous = start
+    for tick in range(1, count + 1):
+        command = start + (target - start) * (tick / count)
+        actual, _ = motor_snapshot(robot)
+        check_tracking(step, actual, previous, carrying, holding_range)
+        previous = send_pose(robot, command, bounds, actual=actual, cfg=cfg)
+        time.sleep(0.05)
+
+    # 连续几次到位才切换阶段；STS3215 无积分项，存在 1–3° 重力/静摩擦稳态静差（上限由 check_tracking 约束）。
+    # 当连续四帧关节几乎不再变化（Δ ≤ 0.25°）且已停在期望物理位姿合理静差内即判定稳态到位：
+    # - 施加方向前馈的搬运步允许 ≤ 4.5°；
+    # - 未加前馈的观察位/原地张爪步允许 ≤ 3.0°（与 check_home / view_tolerance_deg 保持一致）。
+    deadline = time.monotonic() + 2
+    settled = 0
+    last_actual = None
+    actual = start
+    has_ff = bool(cfg.get("gravity_feedforward_ticks") and getattr(step, "direction", ""))
+    still_tol = 4.5 if has_ff else 3.0
+    while time.monotonic() < deadline:
+        actual = checked_pose(motor_snapshot(robot)[0], bounds, "当前关节反馈")
+        check_tracking(step, actual, previous, carrying, holding_range)
+        validate_path(cfg, actual[:5], actual[:5], label=step.name, bounds=bounds)
+        grip_ok = grip_low <= actual[-1] <= grip_high if step.holding else abs(actual[-1] - target[-1]) <= 3
+        near_target = max(abs(actual[:5] - target[:5])) <= 2.0
+        still_near_physical = (
+            last_actual is not None
+            and max(abs(actual[:5] - last_actual[:5])) <= 0.25
+            and max(abs(actual[:5] - step.joints)) <= still_tol
+        )
+        settled = settled + 1 if (near_target or still_near_physical) and grip_ok else 0
+        last_actual = actual
+        if settled >= 4:
+            return
+        time.sleep(0.05)
+    diffs = np.abs(actual[:5] - step.joints)
+    worst_idx = int(np.argmax(diffs))
+    raise RuntimeError(
+        f"{step.name} 到位超时（最大关节误差 {JOINTS[worst_idx]} {diffs[worst_idx]:.2f}°，"
+        f"夹爪偏差 {actual[-1] - target[-1]:+.2f}%），请检查关节或夹爪反馈"
+    )
+
+
+def check_home(current, home, bounds):
+    check_joint_pose(home, bounds, "标定起始姿态")
+    actual = vector(current[:5], len(JOINTS), "实际起始姿态")
+    check_joint_pose(actual, bounds, "实际起始姿态")
+    if max(abs(actual - home)) > 3:
+        raise ValueError("请先将从臂置于已标定的起始姿态（各关节误差不超过 3 度）")
+
+
+MAX_SERVO_TEMP_C = 55
+MAX_ARM_LOAD = 550
+
+
+def load_magnitude(raw_load):
+    """将 Present_Load 换算为非负负载幅值（0–1000）。
+
+    LeRobot 0.4.4 的 FeetechMotorsBus.read(..., normalize=False) 已对 bit 10 做了符号位解码，
+    负方向负载直接返回负整数（如 -40）；若直接按无符号寄存器做 `& 0x3FF` 会因补码绕回成 984 引发误报。
+    同时兼容未解码的原始 11 位符号-幅值寄存器读数（≥ 1024）。
+    """
+    value = int(raw_load)
+    if value < 0:
+        return -value
+    return value & 0x3FF if value >= 1024 else value
+
+
+def check_servo_health(robot, *, check_load=True):
+    """读取六台舵机的温度、硬件故障标志和当前负载，任一超限立刻中止保护。"""
+    bus = robot.bus
+    for motor in MOTORS:
+        status = bus.read("Status", motor, normalize=False)
+        temp = bus.read("Present_Temperature", motor, normalize=False)
+        raw_load = bus.read("Present_Load", motor, normalize=False)
+        load = load_magnitude(raw_load)
+        if status != 0:
+            raise RuntimeError(f"{motor} 报硬件故障状态 Status={status}")
+        if temp >= MAX_SERVO_TEMP_C:
+            raise RuntimeError(f"{motor} 温度过高（{temp}°C ≥ {MAX_SERVO_TEMP_C}°C），已中止动作")
+        if check_load and motor in JOINTS and load >= MAX_ARM_LOAD:
+            raise RuntimeError(f"{motor} 负载过高（{load} ≥ {MAX_ARM_LOAD}，原始值 {raw_load}），疑似碰撞或堵转")
+
+
+_check_servo_health = check_servo_health
+
+
+def _configure_stage1_keep_torque(robot, check_pose, cfg):
+    """第一阶段高位悬空起点的安全初始化：保持 F1–F5 持续上电不掉臂，仅以低力矩上限启用夹爪 F6。
+
+    原因：高位观察位 home_deg 位于桌面高空（无桌面支撑），若先 disable_torque() 再重新上电，
+    机械臂会在断力瞬间因重力下坠。已处于位置模式并上电保持的 F1–F5 仅刷新 SRAM 参数即可。
+    """
+    bus = robot.bus
+    current, ticks = motor_snapshot(robot)
+    check_pose(current)
+    _check_servo_health(robot)
+
+    arm_ready = all(
+        bus.read("Operating_Mode", m, normalize=False) == 0
+        and bus.read("Torque_Enable", m, normalize=False) == 1
+        for m in JOINTS
+    )
+    if not arm_ready:
+        # 若五轴尚未上电（例如刚通电由操作者托举在观察位），走完整初始化流程。
+        configure_position_control(robot, check_pose)
+    else:
+        # F1–F5 保持持续上电，只更新 SRAM 加速度与目标位置，绝不卸力。
+        for m in JOINTS:
+            bus.write("Acceleration", m, MOTOR_ACCELERATION)
+            bus.write("Goal_Position", m, ticks[m], normalize=False, num_retry=3)
+
+    # 夹爪 F6 统一采用实测验证的低力矩上限（默认 220），夹稳蓝块又不伤舵机和 3D 打印夹指。
+    close_cap = int((cfg.get("gripper_ticks") or {}).get("close_torque_limit", 220))
+    if not 120 <= close_cap <= 500:
+        raise ValueError(f"gripper_ticks.close_torque_limit={close_cap} 超出安全范围 [120, 500]")
+    bus.write("Torque_Limit", "gripper", close_cap)
+    bus.write("Acceleration", "gripper", MOTOR_ACCELERATION)
+    bus.write("Goal_Position", "gripper", ticks["gripper"], normalize=False, num_retry=3)
+    bus.write("Torque_Enable", "gripper", 1)
+
+
+def _release_gripper_only(robot):
+    """任务结束回到高位观察位后，保持 F1–F5 上电稳停，只给夹爪 F6 卸力并恢复默认力矩上限 500。"""
+    robot.bus.write("Torque_Enable", "gripper", 0)
+    robot.bus.write("Torque_Limit", "gripper", 500)
+
+
+def configure_position_control(robot, check_pose):
+    """在有支撑的起点配置 0.4.4 从臂参数，最后才启用力矩。"""
+    bus = robot.bus
+
+    def checked_snapshot():
+        current, ticks = motor_snapshot(robot)
+        check_pose(current)
+        return ticks
+
+    checked_snapshot()
+    bus.disable_torque(num_retry=5)
+    bus.configure_motors(maximum_acceleration=MOTOR_ACCELERATION, acceleration=MOTOR_ACCELERATION)
+    # 与 LeRobot 0.4.4 SOFollower.configure 的 STS3215 设置一致；
+    # 上游方法返回前已经上力矩，这里需要在两步之间写入当前实测位置。
+    for motor in MOTORS:
+        bus.write("Operating_Mode", motor, 0)  # Feetech POSITION
+        bus.write("P_Coefficient", motor, 16)
+        bus.write("I_Coefficient", motor, 0)
+        bus.write("D_Coefficient", motor, 32)
+    for register, value in (("Max_Torque_Limit", 500), ("Protection_Current", 250), ("Overload_Torque", 25)):
+        bus.write(register, "gripper", value)
+    ticks = checked_snapshot()
+    for motor in MOTORS:
+        bus.write("Goal_Position", motor, ticks[motor], normalize=False, num_retry=3)
+    bus.enable_torque(num_retry=5)
+
+
+def start_position_control(robot, home, cfg, *, bounds=None):
+    if bounds is None:
+        bounds = joint_bounds(cfg, read_joint_bounds(robot))
+
+    def check_start(pose):
+        checked_pose(pose, bounds, "起始姿态")
+        check_home(pose, home, bounds)
+        validate_path(cfg, pose[:5], home, label="起始姿态", bounds=bounds)
+
+    if cfg.get("stage1_task"):
+        _configure_stage1_keep_torque(robot, check_start, cfg)
+    else:
+        configure_position_control(robot, check_start)
+
+
+@contextmanager
+def hold_on_motion_error(robot, bounds):
+    try:
+        yield
+    except (Exception, KeyboardInterrupt):
+        # 停在当前反馈位置，保持原夹爪命令。通信中断时只能交给操作者接管。
+        try:
+            actual, ticks = motor_snapshot(robot, check_raw=False)
+            check_joint_pose(actual[:5], bounds, "中断后的关节反馈")
+            joint_ticks = {name: ticks[name] for name in JOINTS}
+            _check_raw_limits(robot.bus, joint_ticks)
+            robot.bus.sync_write("Goal_Position", joint_ticks, normalize=False, num_retry=3)
+            print("动作中断，已请求关节保持，夹爪保持原命令。请支撑从臂后接管。", file=sys.stderr)
+        except Exception as error:
+            print(f"保持命令失败，请立即接管：{error}", file=sys.stderr)
+        raise
+
+
+def capture_second_view(robot, cam, cfg, first_q, bounds):
+    """在同一高位改变底座转角，取第二帧及实测位姿，然后恢复第一观察位。"""
+    home = vector(cfg["home_deg"], 5, "高位观察姿态")
+    check_home(first_q, home, bounds)
+    second = vector(first_q, 5, "首帧实测角度").copy()
+    offset = float(cfg["stage1_task"]["second_view_pan_offset_deg"])
+    if not np.isfinite(offset) or offset == 0.:
+        raise ValueError("第二视角需要有限且非零的底座偏转角")
+    second[0] += offset
+    validate_path(cfg, first_q, second, label="高位双视角", bounds=bounds)
+    current = read_pose(robot)
+    stationary(first_q, current[:5], cfg)
+    opening = float(current[5])
+    with hold_on_motion_error(robot, bounds):
+        start_position_control(robot, home, cfg, bounds=bounds)
+        move(robot, Step("第二观察位", second, opening), cfg, False, bounds=bounds)
+        check_servo_health(robot)
+        before = read_pose(robot)[:5]
+        _, frame = capture_scene(cfg, cam, colors=("pink", "blue"))
+        after = read_pose(robot)[:5]
+        stationary(before, after, cfg)
+        move(robot, Step("恢复高位观察位", first_q, opening), cfg, False, bounds=bounds)
+        stationary(first_q, read_pose(robot)[:5], cfg)
+        check_servo_health(robot)
+        _release_gripper_only(robot)
+    return frame, camera_at(cfg, after)
+
+
+def execute(robot, steps, cfg, centers, reference, *, cam=None, feedback=True,
+            observation_joints=None, bounds=None, measured_cube=None):
+    if feedback:
+        checked_settings(cfg)
+    if bounds is None:
+        bounds = joint_bounds(cfg, read_joint_bounds(robot))
+    observation_joints = vector(observation_joints, 5, "抓前观察位")
+    check_home(observation_joints, steps[0].joints, bounds)
+    actual = read_pose(robot)
+    check_home(actual, steps[0].joints, bounds)
+    stationary(observation_joints, actual[:5], cfg)
+    motion_steps = steps[:-1] if feedback else steps
+    previous = actual[:5]
+    for step in motion_steps:
+        target = checked_pose(np.r_[step.joints, step.opening], bounds, step.name)
+        validate_path(cfg, previous, target[:5], label=step.name, bounds=bounds)
+        previous = target[:5]
+    if feedback:
+        final = checked_pose(np.r_[steps[-1].joints, steps[-1].opening], bounds, steps[-1].name)
+        validate_path(cfg, previous, observation_joints, label="恢复抓前观察位", bounds=bounds)
+        validate_path(cfg, observation_joints, final[:5], label="返回起点", bounds=bounds)
+    start_position_control(robot, steps[0].joints, cfg, bounds=bounds)
+    with hold_on_motion_error(robot, bounds):
+        was_holding = False
+        corrected = {}
+        # 闭环腕部任务最后先回抓前观察位；验收之后再走原计划的停靠段。
+        stage1 = bool(cfg.get("stage1_task"))
+        for step in motion_steps:
+            if step.waypoint in corrected:
+                step = replace(step, joints=corrected[step.waypoint])
+            print(step.name, flush=True)
+            move(robot, step, cfg, was_holding, bounds=bounds)
+            if stage1:
+                _check_servo_health(robot)
+            was_holding = step.holding
+            # 第一阶段模式：到达粉色框上方悬停位时，拍近景图对蓝块做 3D 精修并更新后续下探/抬升路点。
+            if feedback and stage1 and step.waypoint == "pick_hover" and "pick_work" not in corrected:
+                before_q = read_pose(robot)[:5]
+                _, hover_frame = stable_measurement(cfg, lambda f: [0.0], jitter=1, cam=cam)
+                after_q = read_pose(robot)[:5]
+                stationary(before_q, after_q, cfg)
+                refined = refine_stage1_pick(cfg, after_q, hover_frame, bounds=bounds, measured_cube=measured_cube)
+                # 关键安全校验：精修后的下探与抬升路点必须重新通过桌面净空与限位检查，且不可偏离初值过大。
+                max_corr = float((cfg.get("visual_feedback") or {}).get("max_correction_mm", 25.0))
+                init_xy = None
+                if measured_cube is not None:
+                    init_xy = measured_cube["center_xy_mm"]
+                elif centers and "blue" in centers:
+                    from .geometry import pixel_to_base
+                    init_xy = pixel_to_base(
+                        centers["blue"], cfg["geometry"]["pick"]["plane_z_mm"],
+                        cfg["geometry"]["camera"], cfg["image_size"],
+                    )[:2]
+                if init_xy is not None:
+                    shift_mm = float(np.linalg.norm(np.asarray(refined["cube_3d"]["center_xy_mm"]) - init_xy))
+                    if shift_mm > max_corr:
+                        raise ValueError(f"悬停精修偏差过大（{shift_mm:.1f} mm > {max_corr:.1f} mm），已停止下探")
+                validate_path(cfg, after_q, refined["pick_pre"], label="悬停精修→预抓取", bounds=bounds)
+                validate_path(cfg, refined["pick_pre"], refined["pick_work"], label="精修预抓取→下探", bounds=bounds)
+                validate_path(cfg, refined["pick_work"], refined["pick_lift"], label="精修抓取→抬升", bounds=bounds)
+                place_hover = next((s.joints for s in motion_steps if s.waypoint == "place_hover"), None)
+                if place_hover is not None:
+                    validate_path(cfg, refined["pick_lift"], place_hover, label="精修抬升→搬运", bounds=bounds)
+                for key in ("pick_pre", "pick_work", "pick_lift"):
+                    corrected[key] = refined[key]
+                print("悬停精修蓝块 3D 位姿:", refined["cube_3d"], flush=True)
+            # 兼容旧版红框闭环微调逻辑。
+            elif feedback and not stage1 and step.waypoint in ("pick_hover", "place_hover") and step.waypoint not in corrected:
+                phase = step.waypoint.split("_")[0]
+                color = "blue" if phase == "pick" else "red"
+                hover, work = align(cfg, phase, centers[color], step.opening, step.holding,
+                                    lambda adjustment: move(robot, adjustment, cfg, was_holding, bounds=bounds),
+                                    joints=lambda: read_pose(robot)[:5], reference=reference, cam=cam, bounds=bounds)
+                corrected[step.waypoint] = hover
+                corrected[phase + "_work"] = work
+        if feedback:
+            # 抓前实际读数可与名义 home 有偏差。精确复现视角后验收，随后回停靠点。
+            observe = replace(steps[-1], name="恢复抓前观察位", joints=observation_joints)
+            move(robot, observe, cfg, False, bounds=bounds)
+            stationary(observation_joints, read_pose(robot)[:5], cfg)
+            if stage1:
+                after_q = read_pose(robot)[:5]
+                _, post_frame = stable_measurement(cfg, lambda f: [0.0], jitter=1, cam=cam)
+                stationary(after_q, read_pose(robot)[:5], cfg)
+                verdict = verify_stage1_transfer(post_frame, cfg, camera_at(cfg, after_q))
+                if not verdict["passed"]:
+                    raise ValueError(f"放置未通过：{verdict}")
+                print(f"放置通过：粉色框已清空，蓝块完整落入橙色框内（偏心 {verdict['placement_offset_mm']} mm）",
+                      flush=True)
+            else:
+                g = cfg["geometry"]
+                footprint = (camera_at(cfg, read_pose(robot)[:5]), g["pick"]["plane_z_mm"], g["place"]["plane_z_mm"])
+                verify_live(cfg, reference, cam=cam, footprint=footprint,
+                            check_view=lambda: stationary(observation_joints, read_pose(robot)[:5], cfg))
+            move(robot, steps[-1], cfg, False, bounds=bounds)
+    if stage1:
+        # 第一阶段的高位观察位悬空无支撑：任务结束后 F1–F5 保持上电稳停，只给夹爪 F6 卸力并恢复力矩上限 500。
+        _release_gripper_only(robot)
+    else:
+        # 旧版有支撑起点模式：最后一段 move 已连续确认返回有支撑的起点，此时才整体卸力。
+        robot.bus.disable_torque(num_retry=5)
+    if not feedback:
+        print("开环动作已结束，放置结果未经视觉核验")

@@ -1,0 +1,1 @@
+{"operation": "open", "body_ticks": [2175, 991, 2754, 2815, 1054], "before": {"tick": 1811, "goal": 1792, "torque": 1, "cap": 180, "load": 88, "current_raw": 4, "temperature": 33, "moving": 0, "status": 0}, "position": {"tick": 1927, "goal": 1930, "torque": 1, "cap": 180, "load": 20, "current_raw": 0, "temperature": 33, "moving": 0, "status": 0}}

@@ -1,0 +1,81 @@
+{
+  "date": "2026-12-01",
+  "status": "PASSED_3_OF_3",
+  "summary": "采用 25° 近似俯视进给 + F5 偏航角自动对齐 + 宽开口(2150 tick) -5mm 固定指避让偏置 + 重力静差前馈，全程不依赖棋盘格，仅靠腕部外参和关节编码器反馈，连续 3 次自主完成桌面蓝块抓取、垂直抬升约 47mm、悬停 >5s 零滑脱、轻放回桌并回悬停位。",
+  "verified_parameters": {
+    "approach_tilt_from_vertical_deg": 25.0,
+    "wrist_roll_alignment": "auto-aligned to blue cube side faces",
+    "open_jaw_tick": 2150,
+    "open_tcp_offset_delta_mm": [-5.0, 0.0, 0.0],
+    "calibrated_closed_tcp_mm": [-15.129, 3.501, 1.712],
+    "grasp_height_above_table_mm": 18.0,
+    "pregrasp_height_above_table_mm": 55.0,
+    "lift_height_above_table_mm": 65.0,
+    "hover_height_above_table_mm": 90.0,
+    "close_goal_tick": 1792,
+    "close_torque_limit": 220,
+    "gravity_feedforward_down_ticks": [6, 5, 3, 8, -2],
+    "gravity_feedforward_up_ticks": [1, 35, 28, -2, -3],
+    "chessboard_required_at_runtime": false
+  },
+  "trials": [
+    {
+      "trial": 1,
+      "cube_fit_base_mm": [314.4, -67.1],
+      "cube_yaw_deg": 45.5,
+      "close_f6_tick": 1816,
+      "close_f6_load": 108,
+      "hold_span_s": 5.533,
+      "hold_f6_tick_range": [1816, 1816],
+      "slip_detected": false,
+      "images": {
+        "before_close": "04_before_close.png",
+        "after_close": "05_after_close.png",
+        "lifted_start": "06_lifted_1.png",
+        "lifted_end": "06_hold_b.png",
+        "hover_after": "09_hover_after_t1.png"
+      }
+    },
+    {
+      "trial": 2,
+      "cube_fit_base_mm": [318.13, -63.72],
+      "cube_yaw_deg": 52.0,
+      "close_f6_tick": 1815,
+      "close_f6_load": 104,
+      "hold_span_s": 5.234,
+      "hold_f6_tick_range": [1815, 1815],
+      "slip_detected": false,
+      "images": {
+        "before_close": "trial2/03_before_close.png",
+        "after_close": "trial2/04_after_close.png",
+        "lifted_start": "trial2/05_lifted_start.png",
+        "lifted_end": "trial2/06_hold_b.png",
+        "hover_after": "trial2/09_hover.png"
+      }
+    },
+    {
+      "trial": 3,
+      "cube_fit_base_mm": [322.01, -58.21],
+      "cube_yaw_deg": 59.5,
+      "close_f6_tick": 1816,
+      "close_f6_load": 108,
+      "hold_span_s": 5.177,
+      "hold_f6_tick_range": [1816, 1816],
+      "slip_detected": false,
+      "images": {
+        "before_close": "trial3/03_before_close.png",
+        "after_close": "trial3/04_after_close.png",
+        "lifted_start": "trial3/05_lifted_start.png",
+        "lifted_end": "trial3/06_hold_b.png",
+        "hover_after": "trial3/09_hover.png"
+      }
+    }
+  ],
+  "ending_robot_state": {
+    "arm_ticks_f1_to_f5": [2137, 2213, 1838, 2917, 829],
+    "f1_to_f5_torque": 1,
+    "f6_tick": 2147,
+    "f6_torque": 0,
+    "f6_torque_limit": 500
+  }
+}

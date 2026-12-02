@@ -1,0 +1,4 @@
+# WSL2/Ubuntu, Python 3.12。LeRobot 自带 headless OpenCV，任务入口无需图形窗口。
+lerobot[feetech]==0.4.4
+numpy>=2,<3
+scipy>=1.15,<2
