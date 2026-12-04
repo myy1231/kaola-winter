@@ -25,7 +25,7 @@ from kaola_arm.follower import (
     read_joint_bounds,
     session,
 )
-from kaola_arm.geometry import check_joint_pose, forward, load_camera, model_mapping, validate_path
+from kaola_arm.geometry import check_joint_pose, forward, load_camera, model_mapping, park_bounds, validate_path
 from kaola_arm.planning import JOINTS, MOTORS, vector
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,7 +33,6 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PARK_DEG = (-6.5, -104.0, 92.0, 82.0, -90.46)
 DEFAULT_PARK_GRIPPER = 5.0
 
-PARK_HW_MARGIN_DEG = 2.0
 PARK_STEP_DEG = 0.5          # 20 Hz 下每轴最大 10°/s，柔和慢速归位
 PARK_GRIP_STEP = 1.5
 PARK_ACCEL = 15
@@ -50,16 +49,6 @@ def park_target(cfg):
     if not 0.0 <= gripper <= 100.0:
         raise ValueError(f"park_gripper={gripper} 必须在 0 到 100 之间")
     return joints, gripper
-
-
-def park_bounds(hardware_bounds):
-    """基于舵机真实 EEPROM 行程内缩安全余量，作为归位停靠的硬件边界。"""
-    hw = np.asarray(hardware_bounds, dtype=float)
-    low = hw[0] + PARK_HW_MARGIN_DEG
-    high = hw[1] - PARK_HW_MARGIN_DEG
-    if np.any(low >= high):
-        raise ValueError("舵机 EEPROM 行程过窄，无法计算安全归位边界")
-    return low, high
 
 
 def _tcp_z_mm(cfg, joints_deg):

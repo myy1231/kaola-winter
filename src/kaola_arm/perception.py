@@ -127,7 +127,16 @@ def scene_colors(cfg=None):
     return ("blue", "red")
 
 
-def detect(frame, vision=None, colors=None):
+class SceneNotFound(ValueError):
+    """画面中缺少可稳定定位的目标，可以到另一观察位重试。"""
+
+    def __init__(self, message, *, color=None, frame=None):
+        super().__init__(message)
+        self.color = color
+        self.frame = frame
+
+
+def detect(frame, vision=None, colors=None, *, require_complete_frames=False):
     """单帧检测目标像素中心；第一阶段模式下蓝块自动限定在粉色框内部。"""
     if colors is None:
         colors = ("pink", "blue", "orange") if (vision and "pink" in vision) else ("blue", "red")
@@ -138,8 +147,50 @@ def detect(frame, vision=None, colors=None):
     _, _, results = analyze_frame(frame, vision, colors=seg_colors)
     for name in colors:
         if results[name].center is None:
-            raise ValueError(f"{name} 定位失败，{describe(results[name])}")
+            raise SceneNotFound(f"{name} 定位失败，{describe(results[name])}", color=name)
+        if require_complete_frames and name in ("pink", "orange"):
+            x, y, w, h = cv2.boundingRect(results[name].contour)
+            if x == 0 or y == 0 or x + w == frame.shape[1] or y + h == frame.shape[0]:
+                raise SceneNotFound(f"{name} 框边缘超出画面")
     return {name: results[name].center for name in colors}
+
+
+def _frame_pose_and_center(result, camera, z, task):
+    from .geometry import frame_pose_3d, touches_image_border
+
+    pose = frame_pose_3d(result.contour, camera, z, outer_mm=task.get("frame_outer_mm"))
+    center = result.center
+    if touches_image_border(result.contour, camera["image_size"]):
+        xyz = np.array([*pose["center_xy_mm"], z])
+        uv = cv2.projectPoints(xyz, camera["rvec"], camera["t_mm"],
+                               np.asarray(camera["K"]), np.asarray(camera["dist"]))[0]
+        center = tuple(uv.ravel())
+    return pose, center
+
+
+def check_observation_frame(frame, centers, cfg, camera, check_rim):
+    """在连续五帧稳定后核对裁切双框的尺寸，以及本次测高需要的首帧顶沿。"""
+    from .geometry import ClippedFrameError, touches_image_border
+    from kaola_vision.pink_reference import RimNotFound, rim_camera, rim_points
+
+    task = cfg["stage1_task"]
+    table = cfg["geometry"]["table_z_mm"]
+    z = table + task.get("frame_height_mm", 10.) / 2
+    _, _, results = analyze_frame(frame, cfg.get("vision"), colors=("pink", "orange"))
+    for name, result in results.items():
+        clipped = touches_image_border(result.contour, frame.shape[1::-1])
+        reference = name == "pink" and check_rim
+        if clipped or reference:
+            if list(frame.shape[1::-1]) != list(camera["image_size"]):
+                raise ValueError("相机标定分辨率与观察图像不符")
+            try:
+                pose, center = _frame_pose_and_center(result, camera, z, task)
+                if reference:
+                    rim_camera(frame, result.contour, camera, rim_points(pose, task, table))
+            except (ClippedFrameError, RimNotFound) as error:
+                raise SceneNotFound(f"{name} {error}", color=name, frame=frame) from error
+            if clipped:
+                centers[name] = center
 
 
 def _locate_blue_in_pink_column(frame, pink_3d, camera, vision, table_z, task):
@@ -201,7 +252,7 @@ def _locate_blue_in_pink_column(frame, pink_3d, camera, vision, table_z, task):
     return candidates[0] if len(candidates) == 1 else None
 
 
-def detect_stage1_scene(frame, cfg, camera, *, second_view=None):
+def detect_stage1_scene(frame, cfg, camera, *, second_view=None, on_table=False):
     """从观察位解析双框，提供第二视角时使用三角测量定位蓝块（不依赖棋盘格、不依赖固定框坐标）。
 
     返回：
@@ -210,8 +261,6 @@ def detect_stage1_scene(frame, cfg, camera, *, second_view=None):
     - orange_frame_3d: 橙色框在基座系下的动态中心、实测尺寸与朝向
     - blue_cube_3d: 粉色框内 40 mm 蓝块的 3D 中心 (cx, cy) 与侧面偏航角 yaw
     """
-    from .geometry import frame_pose_3d
-
     vision = cfg.get("vision")
     task = cfg.get("stage1_task") or {}
     table_z = float(cfg["geometry"]["table_z_mm"])
@@ -223,8 +272,8 @@ def detect_stage1_scene(frame, cfg, camera, *, second_view=None):
         if results[name].center is None or results[name].contour is None:
             raise ValueError(f"{name} 定位失败，{describe(results[name])}")
 
-    pink_3d = frame_pose_3d(results["pink"].contour, camera, frame_mid_z)
-    orange_3d = frame_pose_3d(results["orange"].contour, camera, frame_mid_z)
+    pink_3d, pink_center = _frame_pose_and_center(results["pink"], camera, frame_mid_z, task)
+    orange_3d, orange_center = _frame_pose_and_center(results["orange"], camera, frame_mid_z, task)
     blue_center = results["blue"].center
     blue_contour = results["blue"].contour
     if second_view is not None and (blue_center is None or blue_contour is None):
@@ -235,7 +284,12 @@ def detect_stage1_scene(frame, cfg, camera, *, second_view=None):
         raise ValueError(f"blue 定位失败，{describe(results['blue'])}")
 
     if second_view is None:
-        blue_3d = fit_cube_pose_3d(masks["blue"], camera, table_z, cube_edge_mm=cube_edge)
+        from kaola_vision.hsv_segmentation import color_exclusion_mask
+        excluded = color_exclusion_mask(masks["blue"].shape, (vision or {}).get("blue"))
+        valid_mask = None if excluded is None else cv2.bitwise_not(excluded)
+        blue_3d = fit_cube_pose_3d(
+            masks["blue"], camera, table_z, cube_edge_mm=cube_edge, valid_mask=valid_mask,
+        )
     else:
         from kaola_vision.triangulation import full_cube_contour, triangulate_cube
 
@@ -249,7 +303,19 @@ def detect_stage1_scene(frame, cfg, camera, *, second_view=None):
             raise ValueError("第二视角未能唯一定位粉色框内的蓝块")
         contour_a = full_cube_contour(frame, blue_contour, vision)
         contour_b = full_cube_contour(frame_b, contour_b, vision)
-        blue_3d = triangulate_cube((frame, contour_a, camera), (frame_b, contour_b, cam_b), cube_edge)
+        reference = task.get("height_reference", "kinematics")
+        if reference == "pink_frame":
+            from kaola_vision.pink_reference import pink_cameras, rim_points
+            world = rim_points(pink_3d, task, table_z)
+            camera, cam_b = pink_cameras((frame, results["pink"].contour, camera),
+                                         (frame_b, detections["pink"].contour, cam_b), world)
+        elif reference != "kinematics":
+            raise ValueError("未知的双视角测高参照")
+        blue_3d = triangulate_cube(
+            (frame, contour_a, camera), (frame_b, contour_b, cam_b), cube_edge,
+            support_plane=table_z if on_table else None,
+        )
+        blue_3d["height_reference"] = reference
         # 抬高后蓝块与粉框的二维投影可能错位，再在桌面 XY 内核对抓取归属。
         angle = np.deg2rad(pink_3d["angle_deg"])
         dx, dy = np.subtract(blue_3d["center_xy_mm"], pink_3d["center_xy_mm"])
@@ -258,7 +324,7 @@ def detect_stage1_scene(frame, cfg, camera, *, second_view=None):
         if max(abs(along), abs(across)) > float(task.get("frame_inner_mm", 100.0)) / 2:
             raise ValueError("双视角重建的蓝块中心在粉色框内开口之外")
     return {
-        "centers": {"pink": results["pink"].center, "blue": blue_center, "orange": results["orange"].center},
+        "centers": {"pink": pink_center, "blue": blue_center, "orange": orange_center},
         "pink_frame_3d": pink_3d,
         "orange_frame_3d": orange_3d,
         "blue_cube_3d": blue_3d,
@@ -308,11 +374,11 @@ def camera_session(cfg):
         cam.release()
 
 
-def stable_measurement(cfg, measure, jitter=3, cam=None):
+def stable_measurement(cfg, measure, jitter=3, cam=None, *, retry_on=ValueError):
     """每轮从新帧开始。任一目标丢失、歧义或连续五帧抖动超限时重新计数。"""
     if cam is None:
         with camera_session(cfg) as opened:
-            return stable_measurement(cfg, measure, jitter, opened)
+            return stable_measurement(cfg, measure, jitter, opened, retry_on=retry_on)
     # 丢弃运动期间可能积压的缓冲帧，保证用于决策的画面确实是停稳后拍到的最新帧。
     buffers = cam.get(cv2.CAP_PROP_BUFFERSIZE)
     flush = int(buffers) if isinstance(buffers, (int, float)) and 1 <= buffers <= 64 else 4
@@ -320,7 +386,7 @@ def stable_measurement(cfg, measure, jitter=3, cam=None):
         if not cam.grab():
             raise RuntimeError("摄像头刷新失败")
     history = []
-    reason = "目标不稳定"
+    reason = SceneNotFound("目标不稳定")
     for _ in range(100):
         ok, frame = cam.read()
         if not ok:
@@ -329,9 +395,11 @@ def stable_measurement(cfg, measure, jitter=3, cam=None):
             raise ValueError(f"摄像头返回 {frame.shape[1::-1]}，与标定分辨率不同")
         try:
             values = np.asarray(measure(frame), dtype=float)
-        except ValueError as error:
+        except retry_on as error:
             history.clear()
-            reason = str(error)
+            if isinstance(error, SceneNotFound):
+                error.frame = frame
+            reason = error
             continue
         history.append(values)
         history = history[-5:]
@@ -339,18 +407,18 @@ def stable_measurement(cfg, measure, jitter=3, cam=None):
             median = np.median(history, axis=0)
             if np.linalg.norm(history - median, axis=-1).max() <= jitter:
                 return median, frame
-            reason = "连续五帧的视觉测量不一致"
-    raise ValueError(reason)
+            reason = SceneNotFound("连续五帧的视觉测量不一致")
+    raise reason
 
 
-def capture_scene(cfg, cam=None, colors=None):
+def capture_scene(cfg, cam=None, colors=None, *, require_complete_frames=False):
     colors = scene_colors(cfg) if colors is None else tuple(colors)
 
     def measure(frame):
-        centers = detect(frame, cfg.get("vision"), colors)
+        centers = detect(frame, cfg.get("vision"), colors, require_complete_frames=require_complete_frames)
         return [centers[color] for color in colors]
 
-    median, frame = stable_measurement(cfg, measure, cam=cam)
+    median, frame = stable_measurement(cfg, measure, cam=cam, retry_on=SceneNotFound)
     return dict(zip(colors, median)), frame
 
 

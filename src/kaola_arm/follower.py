@@ -2,16 +2,22 @@
 
 from contextlib import contextmanager
 from dataclasses import replace
+import json
 import sys
 import time
 
+import cv2
 import numpy as np
 
 from .feedback import align, checked_settings, refine_stage1_pick, verify_live, verify_stage1_transfer
-from .geometry import check_joint_pose, joint_bounds, validate_path
-from .perception import capture_scene, stable_measurement
+from .geometry import check_joint_pose, joint_bounds, park_bounds, pixel_to_base, validate_path
+from .observation import MAX_REOBSERVATIONS, choose_recovery_joints, frame_recovery_targets
+from .perception import SceneNotFound, capture_scene, check_observation_frame, stable_measurement
+from .run_recording import current_recording
 from .wrist import camera_at, stationary
 from .planning import JOINTS, MOTORS, Step, vector
+from kaola_vision.pipeline import analyze_frame
+from kaola_vision.pink_reference import RimNotFound, rim_camera
 
 TRACKING_ERROR_DEG = 8.0
 JOINT_STEP_DEG = 0.6
@@ -162,8 +168,9 @@ def _goal_with_gravity_feedforward(target_joints, direction, cfg, bounds):
     return np.clip(target_joints - ff_deg, bounds[0], bounds[1])
 
 
-def move(robot, step, cfg, was_holding, *, bounds=None):
+def move(robot, step, cfg, was_holding, *, bounds=None, monitor_health=False):
     """以 20 Hz 插值，检查实际反馈；持物时夹爪会被蓝块挡在闭合目标之前。"""
+    recording = current_recording.get()
     if bounds is None:
         bounds = joint_bounds(cfg, read_joint_bounds(robot))
     start = checked_pose(motor_snapshot(robot)[0], bounds, "当前关节反馈")
@@ -179,9 +186,16 @@ def move(robot, step, cfg, was_holding, *, bounds=None):
     # 五个关节最多 12 度/秒，夹爪最多 30 个开度单位/秒。
     count = max(1, int(np.ceil(max(abs(target - start) / np.array([JOINT_STEP_DEG] * 5 + [1.5])))))
     previous = start
+    if recording is not None:
+        recording.write("move_start", step=step.name, target_joints_deg=np.asarray(step.joints).tolist(),
+                        target_gripper_percent=float(step.opening), holding=bool(step.holding))
     for tick in range(1, count + 1):
+        if monitor_health and tick % 10 == 0:
+            check_servo_health(robot)
         command = start + (target - start) * (tick / count)
-        actual, _ = motor_snapshot(robot)
+        actual, ticks = motor_snapshot(robot)
+        if recording is not None:
+            recording.motion(step.name, "moving", actual, ticks, previous)
         check_tracking(step, actual, previous, carrying, holding_range)
         previous = send_pose(robot, command, bounds, actual=actual, cfg=cfg)
         time.sleep(0.05)
@@ -197,7 +211,10 @@ def move(robot, step, cfg, was_holding, *, bounds=None):
     has_ff = bool(cfg.get("gravity_feedforward_ticks") and getattr(step, "direction", ""))
     still_tol = 4.5 if has_ff else 3.0
     while time.monotonic() < deadline:
-        actual = checked_pose(motor_snapshot(robot)[0], bounds, "当前关节反馈")
+        actual, ticks = motor_snapshot(robot)
+        if recording is not None:
+            recording.motion(step.name, "settling", actual, ticks, previous)
+        actual = checked_pose(actual, bounds, "当前关节反馈")
         check_tracking(step, actual, previous, carrying, holding_range)
         validate_path(cfg, actual[:5], actual[:5], label=step.name, bounds=bounds)
         grip_ok = grip_low <= actual[-1] <= grip_high if step.holding else abs(actual[-1] - target[-1]) <= 3
@@ -248,11 +265,15 @@ def load_magnitude(raw_load):
 def check_servo_health(robot, *, check_load=True):
     """读取六台舵机的温度、硬件故障标志和当前负载，任一超限立刻中止保护。"""
     bus = robot.bus
+    recording = current_recording.get()
     for motor in MOTORS:
         status = bus.read("Status", motor, normalize=False)
         temp = bus.read("Present_Temperature", motor, normalize=False)
         raw_load = bus.read("Present_Load", motor, normalize=False)
         load = load_magnitude(raw_load)
+        if recording is not None:
+            recording.write("servo_health", motor=motor, status=int(status), temperature_c=int(temp),
+                            load_signed=int(raw_load), load_magnitude=load)
         if status != 0:
             raise RuntimeError(f"{motor} 报硬件故障状态 Status={status}")
         if temp >= MAX_SERVO_TEMP_C:
@@ -275,12 +296,11 @@ def _configure_stage1_keep_torque(robot, check_pose, cfg):
     check_pose(current)
     _check_servo_health(robot)
 
-    arm_ready = all(
-        bus.read("Operating_Mode", m, normalize=False) == 0
-        and bus.read("Torque_Enable", m, normalize=False) == 1
-        for m in JOINTS
-    )
-    if not arm_ready:
+    powered = [m for m in JOINTS if bus.read("Torque_Enable", m, normalize=False)]
+    if powered and (len(powered) != len(JOINTS) or
+                    any(bus.read("Operating_Mode", m, normalize=False) != 0 for m in powered)):
+        raise RuntimeError("五轴力矩或位置模式不一致，请先支撑从臂并检查舵机状态")
+    if not powered:
         # 若五轴尚未上电（例如刚通电由操作者托举在观察位），走完整初始化流程。
         configure_position_control(robot, check_pose)
     else:
@@ -365,7 +385,154 @@ def hold_on_motion_error(robot, bounds):
         raise
 
 
-def choose_second_view_joints(cfg, first_q, bounds, *, target_uv=None):
+def _lift_bounds(cfg, current, lift, bounds, hardware_bounds):
+    """只有从已标定停靠位向高位抬升的这一段可以经过折叠区。"""
+    if np.all(current >= bounds[0]) and np.all(current <= bounds[1]):
+        return bounds
+    parked_limits = park_bounds(hardware_bounds)
+    park = check_joint_pose(cfg["park_deg"], parked_limits, "折叠停靠位").copy()
+    park[0] = lift[0]  # 折叠时底座可在工作范围内转动，离开折叠区时保持该角度。
+    # 停靠卸力会再折叠数度。只在标定抬升线段的 5° 邻域接管，并保留 EEPROM 余量。
+    park_tolerance = 5.0
+    transit = lift - park
+    length_sq = transit @ transit
+    progress = np.clip((current - park) @ transit / length_sq, 0, 1) if length_sq else 0.
+    if np.max(np.abs(current - (park + progress * transit))) > park_tolerance:
+        raise ValueError("当前姿态超出工作限位，也不在已标定的停靠位抬升路径内")
+    return (np.maximum(parked_limits[0], np.minimum(bounds[0], park - park_tolerance)),
+            np.minimum(parked_limits[1], np.maximum(bounds[1], park + park_tolerance)))
+
+
+def _retry_observation(robot, cfg, bounds, observed, visited, error, capture, *,
+                       colors, targets=None, first_q=None, target_xyz=None, return_to=None):
+    """按新照片重新选路，直至原判定通过或用尽补拍机会。"""
+    opening = float(observed[-1])
+    for attempt in range(1, MAX_REOBSERVATIONS + 1):
+        if error.color not in colors:
+            break
+        prediction = None
+        if error.frame is not None:
+            prediction = frame_recovery_targets(error.frame, cfg, observed[:5], error.color, colors)
+        prediction = prediction or targets
+        if prediction is None:
+            break
+        q = choose_recovery_joints(cfg, observed[:5], bounds, prediction, visited,
+                                   first_q=first_q, target_xyz=target_xyz, return_to=return_to)
+        if q is None:
+            raise SceneNotFound(f"{error}，没有符合视野与运动要求的补拍路径",
+                                color=error.color, frame=error.frame) from error
+        label = f"补拍观察位 {attempt}/{MAX_REOBSERVATIONS}"
+        print(f"{label}，{error}，目标角度 {q.round(1).tolist()}", flush=True)
+        visited.append(q)
+        move(robot, Step(label, q, opening), cfg, False, bounds=bounds, monitor_health=True)
+        check_servo_health(robot)
+        before = read_pose(robot)
+        check_home(before, q, bounds)
+        try:
+            return capture(before)
+        except SceneNotFound as miss:
+            observed = read_pose(robot)
+            stationary(before[:5], observed[:5], cfg)
+            error = miss
+    raise error
+
+
+def _capture_first_view(robot, cam, cfg, before, check_rim, colors=("pink", "orange")):
+    centers, frame = capture_scene(cfg, cam, colors)
+    observed = read_pose(robot)
+    stationary(before[:5], observed[:5], cfg)
+    check_observation_frame(frame, centers, cfg, camera_at(cfg, observed[:5]), check_rim)
+    return centers, frame, observed
+
+
+def capture_first_view(robot, cam, cfg, bounds, colors, *, check_rim=False):
+    """从已就位的高位拍首帧；未配置固定观察位搜索时也能按缺边补拍。"""
+    before = read_pose(robot)
+    check_home(before, cfg["home_deg"], bounds)
+
+    def capture(pose):
+        return _capture_first_view(robot, cam, cfg, pose, check_rim, colors)
+
+    try:
+        return capture(before)
+    except SceneNotFound as error:
+        observed = read_pose(robot)
+        stationary(before[:5], observed[:5], cfg)
+        if error.color not in ("pink", "orange"):
+            raise
+        check_home(observed, cfg["home_deg"], bounds)
+        with hold_on_motion_error(robot, bounds):
+            start_position_control(robot, observed[:5], cfg, bounds=bounds)
+            result = _retry_observation(robot, cfg, bounds, observed, [observed[:5]], error, capture,
+                                        colors=("pink", "orange"))
+            _release_gripper_only(robot)
+            return result
+
+
+def search_observation(robot, cam, cfg, bounds, hardware_bounds, *, check_rim=False):
+    """先原地抬升，再依次检查四个高位。成功时返回双框中心、同帧图像和实测姿态。"""
+    home = check_joint_pose(cfg["home_deg"], bounds, "第一观察位")
+    offsets = cfg["stage1_task"]["observation_offsets_deg"]
+    if len(offsets) != 3:
+        raise ValueError("observation_offsets_deg 需要三个相对第一观察位的五轴偏移")
+    views = [home] + [home + vector(offset, 5, "观察位偏移") for offset in offsets]
+    if len(np.unique(views, axis=0)) != 4:
+        raise ValueError("四个观察位必须不同")
+    for i, (start, end) in enumerate(zip(views, views[1:]), 2):
+        validate_path(cfg, start, end, label=f"前往观察位 {i}", bounds=bounds)
+
+    pose = read_pose(robot)
+    opening = float(pose[-1])
+    current = pose[:5]
+    lift = home.copy()
+    lift[0] = current[0]  # 保持底座朝向，先抬起腕部，再水平转动。
+    lift_bounds = _lift_bounds(cfg, current, lift, bounds, hardware_bounds)
+    validate_path(cfg, current, lift, label="启动抬升", bounds=lift_bounds)
+    validate_path(cfg, lift, home, label="进入第一观察位", bounds=bounds)
+    with hold_on_motion_error(robot, lift_bounds):
+        start_position_control(robot, current, cfg, bounds=lift_bounds)
+        move(robot, Step("启动抬升", lift, opening), cfg, False, bounds=lift_bounds, monitor_health=True)
+        check_servo_health(robot)
+
+    visited = []
+    last_error = None
+    with hold_on_motion_error(robot, bounds):
+        for index, view in enumerate(views, 1):
+            label = f"观察位 {index}/4"
+            print(label, flush=True)
+            if index != 1 or lift[0] != home[0]:
+                move(robot, Step(label, view, opening), cfg, False, bounds=bounds, monitor_health=True)
+            check_servo_health(robot)
+            before = read_pose(robot)
+            check_home(before, view, bounds)
+            visited.append(view)
+            try:
+                result = _capture_first_view(robot, cam, cfg, before, check_rim)
+            except SceneNotFound as error:
+                observed = read_pose(robot)
+                stationary(before[:5], observed[:5], cfg)
+                last_error = error
+                print(f"{label} 未确认双框：{error}", flush=True)
+                continue
+            check_home(result[2], view, bounds)
+            _release_gripper_only(robot)
+            return result
+        try:
+            result = _retry_observation(
+                robot, cfg, bounds, observed, visited, last_error,
+                lambda before: _capture_first_view(robot, cam, cfg, before, check_rim),
+                colors=("pink", "orange"),
+            )
+        except SceneNotFound as error:
+            last_error = error
+        else:
+            _release_gripper_only(robot)
+            return result
+        _release_gripper_only(robot)
+    raise SceneNotFound(f"not found：未能稳定定位双框，{last_error}") from last_error
+
+
+def choose_second_view_joints(cfg, first_q, bounds, *, target_uv=None, rim=None):
     """按配置偏转量在 ±offset 间选择第二观察位；提供首帧目标像素时优先转向视野居中一侧。"""
     q0 = vector(first_q, 5, "首帧实测角度")
     offset = float(cfg["stage1_task"]["second_view_pan_offset_deg"])
@@ -385,11 +552,8 @@ def choose_second_view_joints(cfg, first_q, bounds, *, target_uv=None):
         valid.append(cand)
     if not valid:
         raise last_error
-    if target_uv is None or len(valid) == 1 or not (cfg.get("geometry") or {}).get("camera"):
+    if target_uv is None or (len(valid) == 1 and rim is None) or not (cfg.get("geometry") or {}).get("camera"):
         return valid[0]
-
-    import cv2
-    from .geometry import pixel_to_base
 
     cam1 = camera_at(cfg, q0)
     task = cfg.get("stage1_task") or {}
@@ -397,53 +561,107 @@ def choose_second_view_joints(cfg, first_q, bounds, *, target_uv=None):
     try:
         ref_pt = pixel_to_base(target_uv, ref_z, cam1, cfg["image_size"])
     except ValueError:
+        if rim is not None:
+            raise
         return valid[0]
 
     width, height = cfg["image_size"]
-    best_cand, best_cost = valid[0], float("inf")
+    points = ref_pt.reshape(1, 3) if rim is None else np.vstack((ref_pt, rim[:4]))
+    best_cand, best_cost = None, float("inf")
     for cand in valid:
         cam2 = camera_at(cfg, cand)
         R = cv2.Rodrigues(np.asarray(cam2["rvec"], float))[0]
         t = np.asarray(cam2["t_mm"], float).reshape(3)
-        if float(R[2] @ ref_pt + t[2]) <= 0:
+        if np.min(points @ R[2] + t[2]) <= 0:
             continue
-        uv2 = cv2.projectPoints(
-            ref_pt.reshape(1, 1, 3), cam2["rvec"], cam2["t_mm"],
+        projected = cv2.projectPoints(
+            points, cam2["rvec"], cam2["t_mm"],
             np.asarray(cam2["K"], float), np.asarray(cam2["dist"], float),
-        )[0].ravel()
+        )[0].reshape(-1, 2)
+        rim_cost = 0.
+        if rim is not None:
+            inside = ((projected >= 1) & (projected < [width - 1, height - 1])).all(axis=1)
+            # 优先选择更多外角可见的一侧。两角可见时仍允许实拍后核对边段。
+            if not inside[0] or inside[1:].sum() < 2:
+                continue
+            rim_cost = width * (~inside[1:]).sum()
+        uv2 = projected[0]
         outside = max(0.0, -float(uv2[0]), float(uv2[0]) - width, -float(uv2[1]), float(uv2[1]) - height)
-        cost = outside * 100.0 + abs(float(uv2[0]) - width / 2.0)
+        cost = rim_cost + outside * 100.0 + abs(float(uv2[0]) - width / 2.0)
         if cost < best_cost:
             best_cost = cost
             best_cand = cand
+    if best_cand is None:
+        raise SceneNotFound("第二观察位无法同时看到目标与足够的粉框顶沿", color="pink")
     return best_cand
 
 
-def capture_second_view(robot, cam, cfg, first_q, bounds, *, target_uv=None):
-    """在同一高位改变底座转角，取第二帧及实测位姿，然后恢复第一观察位。"""
+def capture_second_view(robot, cam, cfg, first_q, bounds, *, target_uv=None, rim=None):
+    """拍摄第二帧并核验参考边段，缺边时补拍，最后恢复第一观察位。"""
+    recording = current_recording.get()
     home = vector(cfg["home_deg"], 5, "高位观察姿态")
     check_home(first_q, home, bounds)
-    second = choose_second_view_joints(cfg, first_q, bounds, target_uv=target_uv)
     current = read_pose(robot)
     stationary(first_q, current[:5], cfg)
     opening = float(current[5])
+    checked_rim = rim is not None and len(rim) == 8
+
+    def capture(before):
+        capture_error = None
+        try:
+            _, frame = capture_scene(cfg, cam, colors=("pink", "blue"))
+        except SceneNotFound as error:
+            if not checked_rim or error.color != "blue" or error.frame is None:
+                raise
+            capture_error, frame = error, error.frame
+        after = read_pose(robot)[:5]
+        stationary(before[:5], after, cfg)
+        if recording is not None:
+            recording.frame("second-view", frame, after)
+        camera = camera_at(cfg, after)
+        if checked_rim:
+            pink = analyze_frame(frame, cfg.get("vision"), colors=("pink",))[2]["pink"]
+            try:
+                rim_camera(frame, pink.contour, camera, rim)
+            except RimNotFound as error:
+                raise SceneNotFound(str(error), color="pink", frame=frame) from error
+        if capture_error is not None:
+            raise capture_error
+        return frame, dict(camera, observed_joints_deg=after.tolist())
+
     with hold_on_motion_error(robot, bounds):
         start_position_control(robot, home, cfg, bounds=bounds)
-        move(robot, Step("第二观察位", second, opening), cfg, False, bounds=bounds)
-        check_servo_health(robot)
-        before = read_pose(robot)[:5]
-        _, frame = capture_scene(cfg, cam, colors=("pink", "blue"))
-        after = read_pose(robot)[:5]
-        stationary(before, after, cfg)
+        visited = [first_q]
+        try:
+            second = choose_second_view_joints(cfg, first_q, bounds, target_uv=target_uv, rim=rim)
+            move(robot, Step("第二观察位", second, opening), cfg, False, bounds=bounds)
+            check_servo_health(robot)
+            visited.append(second)
+            current = read_pose(robot)
+            check_home(current, second, bounds)
+            result = capture(current)
+        except SceneNotFound as error:
+            if not checked_rim or error.color != "pink":
+                raise
+            after = read_pose(robot)
+            stationary(current[:5], after[:5], cfg)
+            z = cfg["geometry"]["table_z_mm"] + cfg["stage1_task"].get("cube_edge_mm", 40.)
+            target_xyz = (pixel_to_base(target_uv, z, camera_at(cfg, first_q), cfg["image_size"])
+                          if target_uv is not None else np.r_[rim[:4, :2].mean(axis=0), z])
+            result = _retry_observation(
+                robot, cfg, bounds, after, visited, error, capture, colors=("pink",),
+                targets=(rim[:4], []), first_q=first_q, target_xyz=target_xyz,
+            )
         move(robot, Step("恢复高位观察位", first_q, opening), cfg, False, bounds=bounds)
         stationary(first_q, read_pose(robot)[:5], cfg)
         check_servo_health(robot)
         _release_gripper_only(robot)
-    return frame, camera_at(cfg, after)
+    return result
 
 
 def execute(robot, steps, cfg, centers, reference, *, cam=None, feedback=True,
-            observation_joints=None, bounds=None, measured_cube=None):
+            observation_joints=None, bounds=None, measured_cube=None, pair_dir=None):
+    recording = current_recording.get()
     if feedback:
         checked_settings(cfg)
     if bounds is None:
@@ -483,6 +701,14 @@ def execute(robot, steps, cfg, centers, reference, *, cam=None, feedback=True,
                 _, hover_frame = stable_measurement(cfg, lambda f: [0.0], jitter=1, cam=cam)
                 after_q = read_pose(robot)[:5]
                 stationary(before_q, after_q, cfg)
+                if recording is not None:
+                    recording.frame("pick-hover", hover_frame, after_q)
+                if pair_dir is not None:
+                    if not cv2.imwrite(str(pair_dir / "hover.png"), hover_frame):
+                        raise OSError(f"悬停原图保存失败 {pair_dir / 'hover.png'}")
+                    (pair_dir / "hover_joints.json").write_text(
+                        json.dumps(after_q.tolist()) + "\n", encoding="utf-8"
+                    )
                 refined = refine_stage1_pick(cfg, after_q, hover_frame, bounds=bounds, measured_cube=measured_cube)
                 # 关键安全校验：精修后的下探与抬升路点必须重新通过桌面净空与限位检查，且不可偏离初值过大。
                 max_corr = float((cfg.get("visual_feedback") or {}).get("max_correction_mm", 25.0))
@@ -490,7 +716,6 @@ def execute(robot, steps, cfg, centers, reference, *, cam=None, feedback=True,
                 if measured_cube is not None:
                     init_xy = measured_cube["center_xy_mm"]
                 elif centers and "blue" in centers:
-                    from .geometry import pixel_to_base
                     init_xy = pixel_to_base(
                         centers["blue"], cfg["geometry"]["pick"]["plane_z_mm"],
                         cfg["geometry"]["camera"], cfg["image_size"],
@@ -523,10 +748,27 @@ def execute(robot, steps, cfg, centers, reference, *, cam=None, feedback=True,
             move(robot, observe, cfg, False, bounds=bounds)
             stationary(observation_joints, read_pose(robot)[:5], cfg)
             if stage1:
-                after_q = read_pose(robot)[:5]
-                _, post_frame = stable_measurement(cfg, lambda f: [0.0], jitter=1, cam=cam)
-                stationary(after_q, read_pose(robot)[:5], cfg)
-                verdict = verify_stage1_transfer(post_frame, cfg, camera_at(cfg, after_q))
+                def capture_verdict(before):
+                    _, post_frame = stable_measurement(cfg, lambda f: [0.0], jitter=1, cam=cam)
+                    actual = read_pose(robot)[:5]
+                    stationary(before[:5], actual, cfg)
+                    if recording is not None:
+                        recording.frame("post-place", post_frame, actual)
+                    result = verify_stage1_transfer(post_frame, cfg, camera_at(cfg, actual))
+                    if color := result.get("frame_edges_missing"):
+                        raise SceneNotFound(result["reason"], color=color, frame=post_frame)
+                    return result
+
+                after = read_pose(robot)
+                try:
+                    verdict = capture_verdict(after)
+                except SceneNotFound as error:
+                    observed = read_pose(robot)
+                    stationary(after[:5], observed[:5], cfg)
+                    verdict = _retry_observation(robot, cfg, bounds, observed, [observation_joints],
+                                                 error, capture_verdict, colors=("pink", "orange"),
+                                                 return_to=observation_joints)
+                    move(robot, observe, cfg, False, bounds=bounds, monitor_health=True)
                 if not verdict["passed"]:
                     raise ValueError(f"放置未通过：{verdict}")
                 print(f"放置通过：粉色框已清空，蓝块完整落入橙色框内（偏心 {verdict['placement_offset_mm']} mm）",

@@ -95,16 +95,20 @@ def fit_cube_pose_3d(
     table_z_mm: float,
     *,
     cube_edge_mm: float = 40.0,
+    valid_mask: np.ndarray | None = None,
 ) -> dict:
     """不依赖棋盘格，利用当前腕部相机位姿 + 桌面高度拟合 40 mm 蓝块的 3D 位置与偏航角。
 
     核心原理（已在实机连续验证通过）：
     1. 先取蓝块掩膜的质心，沿相机射线反投影到蓝块顶面附近平面（table_z + 0.9 * edge），得到初始粗位置；
     2. 构造边长为 cube_edge_mm 的正方体 8 个 3D 顶点，给定候选 (cx, cy, yaw) 后用 cv2.projectPoints
-       投影到当前图像，求投影凸包与实测 blue_mask 的交并比（IoU）；
+       投影到当前图像，求投影凸包与实测 blue_mask 的交并比（IoU）；若提供 valid_mask，则只在
+       非遮挡区域评估 IoU，避免固定夹指轻微遮挡蓝块边角时引入偏移；
     3. 经过“粗网格搜索 → 细网格精搜”最大化 IoU，同时解出基座系下的精确中心 (cx, cy) 和侧面朝向 yaw，
        供后续第 5 轴（wrist_roll）自动对准蓝块平面，避免斜咬边角。
     """
+    if valid_mask is not None and valid_mask.shape != blue_mask.shape:
+        raise ValueError("valid_mask 分辨率必须与 blue_mask 一致")
     contours, _ = cv2.findContours(blue_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
         raise ValueError("蓝块掩膜为空，无法拟合 3D 位姿")
@@ -141,6 +145,8 @@ def fit_cube_pose_3d(
     x0, y0 = max(0, bx - pad), max(0, by - pad)
     x1, y1 = min(blue_mask.shape[1], bx + bw + pad), min(blue_mask.shape[0], by + bh + pad)
     crop_bool = mask_bool[y0:y1, x0:x1]
+    crop_valid = None if valid_mask is None else (valid_mask > 0)[y0:y1, x0:x1]
+    obs_bool = crop_bool if crop_valid is None else (crop_bool & crop_valid)
     crop_h, crop_w = crop_bool.shape
     canvas = np.zeros((crop_h, crop_w), np.uint8)
 
@@ -153,8 +159,11 @@ def fit_cube_pose_3d(
         hull = cv2.convexHull(proj_crop.astype(np.float32)).astype(np.int32)
         canvas.fill(0)
         cv2.fillConvexPoly(canvas, hull, 1)
-        inter = np.logical_and(canvas > 0, crop_bool).sum()
-        union = np.logical_or(canvas > 0, crop_bool).sum()
+        pred_bool = canvas > 0
+        if crop_valid is not None:
+            pred_bool = pred_bool & crop_valid
+        inter = np.logical_and(pred_bool, obs_bool).sum()
+        union = np.logical_or(pred_bool, obs_bool).sum()
         return float(inter / max(union, 1))
 
     # 步骤 2：由于正方体具有 90° 旋转对称性，只需在 [0°, 90°) 内做“粗搜 + 细搜”。

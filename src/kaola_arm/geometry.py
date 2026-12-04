@@ -22,12 +22,12 @@ def numbers(value, shape, name):
     return arr
 
 
-def pixel_to_base(pixel, plane_z, camera, image_size):
+def pixel_to_base(pixel, plane_z, camera, image_size, *, allow_outside=False):
     """去畸变后得到相机射线，将它变换到基座系，与 z=plane_z 的平面相交。"""
     if list(image_size) != list(camera["image_size"]):
         raise ValueError("相机标定分辨率与检测图像不符")
     uv = vector(pixel, 2, "像素坐标")
-    if np.any(uv < 0) or np.any(uv >= image_size):
+    if not allow_outside and (np.any(uv < 0) or np.any(uv >= image_size)):
         raise ValueError("目标像素在图像外")
     K = numbers(camera["K"], (3, 3), "K")
     dist = np.asarray(camera["dist"], dtype=float)
@@ -111,6 +111,15 @@ def joint_bounds(cfg, hardware_bounds=None):
     if np.any(low >= high):
         joint = JOINTS[np.argmax(low >= high)]
         raise ValueError(f"{joint} 关节限位取交集并扣除余量后无可用角度")
+    return low, high
+
+
+def park_bounds(hardware_bounds):
+    """折叠停靠区按实际 EEPROM 行程两端各留 2°。"""
+    hardware_low, hardware_high = numbers(hardware_bounds, (2, len(JOINTS)), "舵机 EEPROM 限位")
+    low, high = hardware_low + 2.0, hardware_high - 2.0
+    if np.any(low >= high):
+        raise ValueError("舵机 EEPROM 行程过窄，无法计算安全归位边界")
     return low, high
 
 
@@ -230,12 +239,61 @@ def poses_at_xy(cfg, phase, xy, *, bounds=None):
     return solutions
 
 
-def frame_pose_3d(contour, camera, plane_z_mm):
+def touches_image_border(contour, image_size):
+    x, y, w, h = cv2.boundingRect(contour)
+    return min(x, y, image_size[0] - x - w, image_size[1] - y - h) <= 1
+
+
+class ClippedFrameError(ValueError):
+    """裁切轮廓的可见边段不足以恢复方框。"""
+
+
+def _clipped_square_pose(contour, camera, plane_z_mm, side):
+    """由一条完整边和两条相邻的可见边段，在水平面恢复方框中心。"""
+    hull = cv2.convexHull(contour)
+    polygon = cv2.approxPolyDP(hull, .012 * cv2.arcLength(hull, True), True).reshape(-1, 2)
+    xy = np.array([pixel_to_base(p, plane_z_mm, camera, camera["image_size"])[:2] for p in polygon])
+    # 忽略沿图像裁切线生成的假边。真实边段可以有一个端点落在画面边界。
+    limit = np.asarray(camera["image_size"]) - 1
+    borders = np.column_stack((polygon <= 2, polygon >= limit - 2))
+    real = ~(borders & np.roll(borders, -1, axis=0)).any(axis=1)
+    delta = np.roll(xy, -1, axis=0) - xy
+    lengths = np.linalg.norm(delta, axis=1)
+    mids = xy + .5 * delta
+    best = None
+    for i in np.flatnonzero(real & (abs(lengths - side) <= .12 * side)):
+        along = delta[i] / lengths[i]
+        normal = np.array([-along[1], along[0]])
+        if (xy.mean(axis=0) - mids[i]) @ normal < 0:
+            normal *= -1
+        across = (mids - mids[i]) @ along
+        adjacent = real & (lengths > .30 * side) & (abs(delta @ along) < .18 * lengths)
+        errors = [abs(across[adjacent] - sign * side / 2) for sign in (-1, 1)]
+        if any(not len(err) or err.min() > .09 * side for err in errors):
+            continue
+        center = mids[i] + normal * side / 2
+        extent = np.max(np.abs((xy - center) @ np.column_stack((along, normal))))
+        if extent > .60 * side:
+            continue
+        cost = abs(lengths[i] - side) + sum(err.min() for err in errors)
+        if best is None or cost < best[0]:
+            best = cost, center, np.degrees(np.arctan2(along[1], along[0])) % 90.
+    if best is None:
+        raise ClippedFrameError("裁切方框的可见边段不足以核对已知边长及中心")
+    return {"center_xy_mm": best[1].round(2).tolist(), "size_mm": [side, side],
+            "angle_deg": round(float(best[2]), 2)}
+
+
+def frame_pose_3d(contour, camera, plane_z_mm, *, outer_mm=None):
     """将方框外轮廓反投影到桌面工作平面，动态求取方框在基座系下的中心、尺寸与偏航角。
 
     由于粉色框和橙色框在桌面上的位置不固定，每次抓取前都调用本函数从当前画面实时计算，
     绝不在配置文件中写死两框的桌面坐标。
     """
+    if touches_image_border(contour, camera["image_size"]):
+        if outer_mm is None or not np.isfinite(outer_mm) or outer_mm <= 0:
+            raise ValueError("裁切方框需要有效的已知外边长")
+        return _clipped_square_pose(contour, camera, plane_z_mm, float(outer_mm))
     pts_uv = np.asarray(contour, dtype=float).reshape(-1, 2)
     pts_3d = np.array([pixel_to_base(uv, plane_z_mm, camera, camera["image_size"]) for uv in pts_uv])
     rect = cv2.minAreaRect(pts_3d[:, :2].astype(np.float32))

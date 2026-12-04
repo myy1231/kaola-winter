@@ -3,3 +3,4 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+/outputs/task1-so101-runs/

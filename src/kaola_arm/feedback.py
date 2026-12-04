@@ -7,10 +7,10 @@ import numpy as np
 
 from kaola_arm.geometry import geometry_poses, pixel_to_base, poses_at_xy, validate_path
 from kaola_arm.wrist import camera_at, plane_map, stationary, tool_pose
-from kaola_arm.perception import stable_measurement
+from kaola_arm.perception import SceneNotFound, stable_measurement
 from kaola_arm.planning import Step, vector
 from kaola_vision.contour_localization import locate_color
-from kaola_vision.hsv_segmentation import segment_colors
+from kaola_vision.hsv_segmentation import color_exclusion_mask, segment_colors
 
 
 def checked_settings(cfg):
@@ -230,7 +230,10 @@ def refine_stage1_pick(cfg, hover_joints, frame, *, bounds=None, measured_cube=N
     hover_vision["blue"] = hover_blue
     _, masks, results = analyze_frame(frame, hover_vision, colors=("pink", "blue"))
     if results["pink"].contour is None or results["blue"].center is None:
-        raise ValueError("悬停精修时未能同时识别粉色框与框内蓝块")
+        reason = (f"粉框候选 {results['pink'].candidate_count} 个，无法限定蓝块搜索区域"
+                  if results["pink"].contour is None
+                  else f"已识别粉框，框内蓝块候选 {results['blue'].candidate_count} 个")
+        raise ValueError(f"悬停精修时未能同时识别粉色框与框内蓝块：{reason}")
 
     # 关键步骤 2：不依赖棋盘格，利用悬停时的腕部相机位姿 + 桌面高度拟合蓝块 3D 中心与偏航角。
     blue_mask = masks["blue"]
@@ -239,7 +242,11 @@ def refine_stage1_pick(cfg, hover_joints, frame, *, bounds=None, measured_cube=N
         contour = full_cube_contour(frame, results["blue"].contour, hover_vision)
         blue_mask = np.zeros_like(blue_mask)
         cv2.drawContours(blue_mask, [contour], -1, 255, -1)
-    cube_3d = fit_cube_pose_3d(blue_mask, camera, support_z, cube_edge_mm=cube_edge)
+    excluded = color_exclusion_mask(blue_mask.shape, hover_blue)
+    valid_mask = None if excluded is None else cv2.bitwise_not(excluded)
+    cube_3d = fit_cube_pose_3d(
+        blue_mask, camera, support_z, cube_edge_mm=cube_edge, valid_mask=valid_mask,
+    )
     cx, cy = cube_3d["center_xy_mm"]
     cyaw = cube_3d["yaw_deg"]
 
@@ -271,7 +278,7 @@ def verify_stage1_transfer(frame, cfg, camera):
     注意：两框位置不固定，每次验收都从当前观察位照片实时检测粉色框与橙色框外轮廓，
     再分别统计各自内部区域的蓝色像素面积与落点偏心距。
     """
-    from kaola_arm.geometry import frame_pose_3d
+    from kaola_arm.geometry import ClippedFrameError, frame_pose_3d, touches_image_border
     from kaola_vision.contour_localization import clean_mask, frame_interior_mask, locate_color
 
     vision = cfg.get("vision")
@@ -286,14 +293,29 @@ def verify_stage1_transfer(frame, cfg, camera):
     masks = segment_colors(frame, vision, colors=("pink", "orange", "blue"))
     pink_res = locate_color(masks["pink"], "pink", vision)
     if pink_res.contour is None:
-        raise ValueError("放后复检未能识别粉色框")
+        raise SceneNotFound("放后复检未能识别粉色框", color="pink", frame=frame)
     pink_filled = frame_interior_mask(pink_res.contour, masks["pink"].shape, shrink_px=0)
     pink_inner = frame_interior_mask(pink_res.contour, masks["pink"].shape, shrink_px=9)
+
+    if touches_image_border(pink_res.contour, camera["image_size"]):
+        # 若盲区大到足以藏下整块，不能凭可见部分没有蓝色就报告清空。
+        try:
+            pink = frame_pose_3d(pink_res.contour, camera, frame_mid_z, outer_mm=task.get("frame_outer_mm"))
+        except ClippedFrameError as error:
+            raise SceneNotFound(f"复检粉框：{error}", color="pink", frame=frame) from error
+        half = (frame_inner - cube_edge) / 2
+        corners = cv2.boxPoints((tuple(pink["center_xy_mm"]), (2 * half, 2 * half), pink["angle_deg"]))
+        xyz = np.column_stack((corners, np.full(4, frame_mid_z)))
+        uv = cv2.projectPoints(xyz, camera["rvec"], camera["t_mm"],
+                               np.asarray(camera["K"]), np.asarray(camera["dist"]))[0].reshape(4, 2)
+        if np.any(uv < 4) or np.any(uv >= np.asarray(camera["image_size"]) - 4):
+            return {"passed": False, "reason": "粉色框可放置蓝块的区域超出画面，无法核验清空",
+                    "frame_edges_missing": "pink"}
 
     orange_mask = cv2.bitwise_and(masks["orange"], cv2.bitwise_not(pink_filled))
     orange_res = locate_color(orange_mask, "orange", vision)
     if orange_res.contour is None:
-        raise ValueError("放后复检未能识别橙色框")
+        raise SceneNotFound("放后复检未能识别橙色框", color="orange", frame=frame)
     orange_inner = frame_interior_mask(orange_res.contour, masks["orange"].shape, shrink_px=9)
 
     # 关键步骤 2：检查粉色框内是否已清空（排除残留蓝块），并提取橙色框内的蓝块轮廓。
@@ -311,6 +333,9 @@ def verify_stage1_transfer(frame, cfg, camera):
         }
 
     cnt = max(orange_contours, key=cv2.contourArea)
+    if touches_image_border(cnt, camera["image_size"]):
+        return {"passed": False, "reason": "橙框内的蓝块被画面裁切，无法核验落点",
+                "frame_edges_missing": "orange"}
     area_px = float(cv2.contourArea(cnt))
     moments = cv2.moments(cnt)
     if moments["m00"] <= 0:
@@ -323,7 +348,10 @@ def verify_stage1_transfer(frame, cfg, camera):
     uv = [moments["m10"] / moments["m00"], moments["m01"] / moments["m00"]]
 
     # 关键步骤 3：将橙色框与框内蓝块反投影到基座桌面，核验蓝块中心是否落在安全净余量内。
-    orange_3d = frame_pose_3d(orange_res.contour, camera, frame_mid_z)
+    try:
+        orange_3d = frame_pose_3d(orange_res.contour, camera, frame_mid_z, outer_mm=task.get("frame_outer_mm"))
+    except ClippedFrameError as error:
+        raise SceneNotFound(f"复检橙框：{error}", color="orange", frame=frame) from error
     cube_xyz = pixel_to_base(uv, table_z + cube_edge * 0.625, camera, camera["image_size"])
     ox, oy = orange_3d["center_xy_mm"]
     offset_mm = float(np.hypot(cube_xyz[0] - ox, cube_xyz[1] - oy))

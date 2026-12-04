@@ -48,6 +48,8 @@
       "roi": null,
       "min_area_fraction": 0.002,
       "max_area_fraction": 0.25,
+      "exclude_image_size": null,
+      "exclude_polygons": null,
       "hsv": [
         [
           [

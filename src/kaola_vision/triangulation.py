@@ -1,7 +1,7 @@
 """静止、水平放置的正方体：用两个已标定的腕部视角重建三维位姿（基座系，mm）。
 
-主路径提取顶面四角并做双视角三角化与正方形刚体拟合；当三面明暗复杂、均匀漫射光照
-或角点略圆导致无法稳定分割顶面四边形时，自动回退到双视角三维轮廓（Silhouette）联合优化。
+提取顶面四角并做双视角三角化与正方形刚体拟合。小夹角时用完整轮廓复核角点解；
+无法获得有效角点时，使用双视角三维轮廓联合优化。
 """
 
 from dataclasses import dataclass
@@ -12,6 +12,8 @@ import numpy as np
 from scipy.optimize import minimize
 
 MIN_RAY_ANGLE_DEG = 5.0
+COMPARE_BELOW_ANGLE_DEG = 10.0
+MIN_SILHOUETTE_IOU_GAIN = 0.02
 MIN_CORNER_IOU = 0.78
 MIN_SILHOUETTE_IOU = 0.80
 
@@ -267,7 +269,7 @@ def _match(views, pixels, normalized, edge):
     return score, pose
 
 
-def _triangulate_silhouette(views, edge):
+def _triangulate_silhouette(views, edge, *, support_plane=None):
     """不依赖顶面明暗分割：通过质心射线三角化初值 + 双视角三维轮廓联合优化求解位姿。"""
     a, b = views
     pt4 = cv2.triangulatePoints(
@@ -287,7 +289,9 @@ def _triangulate_silhouette(views, edge):
         return a.silhouette_iou(cube), b.silhouette_iou(cube)
 
     coarse = []
-    for sz in np.linspace(p0[2] - 1.2 * edge, p0[2] + 0.3 * edge, 13):
+    heights = ([support_plane] if support_plane is not None else
+               np.linspace(p0[2] - 1.2 * edge, p0[2] + 0.3 * edge, 13))
+    for sz in heights:
         z_mid = sz + 0.65 * edge
         xy_a = a.centroid_xy_at_z(z_mid)
         xy_b = b.centroid_xy_at_z(z_mid)
@@ -314,21 +318,25 @@ def _triangulate_silhouette(views, edge):
 
     polished = []
     for _, cx0, cy0, sz0, yaw0 in seeds:
+        # 贴桌模式仅优化 X、Y、yaw，始终在同一个物理平面上比较两幅投影。
+        if support_plane is None:
+            initial = [cx0, cy0, sz0, yaw0]
+            increments = [0.1 * edge, 0.1 * edge, 0.15 * edge, 8.]
+        else:
+            initial = [cx0, cy0, yaw0]
+            increments = [0.1 * edge, 0.1 * edge, 8.]
+
         def loss(params):
-            i0, i1 = eval_ious(params[0], params[1], params[2], params[3])
+            sz = params[2] if support_plane is None else support_plane
+            i0, i1 = eval_ious(params[0], params[1], sz, params[-1])
             return -(0.5 * (i0 + i1) + 0.5 * min(i0, i1))
 
-        simplex = np.array([
-            [cx0, cy0, sz0, yaw0],
-            [cx0 + 0.1 * edge, cy0, sz0, yaw0],
-            [cx0, cy0 + 0.1 * edge, sz0, yaw0],
-            [cx0, cy0, sz0 + 0.15 * edge, yaw0],
-            [cx0, cy0, sz0, yaw0 + 8.0],
-        ], dtype=float)
-        res = minimize(loss, [cx0, cy0, sz0, yaw0], method="Nelder-Mead",
+        simplex = np.vstack((initial, initial + np.diag(increments)))
+        res = minimize(loss, initial, method="Nelder-Mead",
                        options={"initial_simplex": simplex, "xatol": 0.15, "fatol": 1e-4, "maxiter": 200})
-        cx, cy, sz, yaw = (float(v) for v in res.x)
-        yaw = yaw % 90.0
+        cx, cy = map(float, res.x[:2])
+        sz = float(res.x[2]) if support_plane is None else support_plane
+        yaw = float(res.x[-1]) % 90.0
         top, cube = _cube_vertices(cx, cy, sz, yaw, edge)
         min_angle = _min_ray_angle_deg(views, top)
         if min_angle < MIN_RAY_ANGLE_DEG:
@@ -351,7 +359,7 @@ def _triangulate_silhouette(views, edge):
             "min_ray_angle_deg": min_angle,
             "max_reprojection_error_px": boundary_err,
             "silhouette_iou": float(overlap),
-            "method": "silhouette",
+            "method": "silhouette" if support_plane is None else "table_silhouette",
         }
         polished.append((score, pose))
 
@@ -367,11 +375,28 @@ def _triangulate_silhouette(views, edge):
     return best
 
 
-def triangulate_cube(first, second, edge_mm):
+def triangulate_cube(first, second, edge_mm, *, support_plane=None):
     """每个视角输入 (原始 BGR 图, 框内蓝块轮廓, camera_at 返回的相机)，输出基座系位姿。"""
     if not np.isfinite(edge_mm) or edge_mm <= 0:
         raise ValueError("蓝块边长必须为正")
     views = (_View.from_frame(*first), _View.from_frame(*second))
+    free = _free_cube_pose(views, edge_mm)
+    if support_plane is None:
+        return free
+    if not np.isfinite(support_plane):
+        raise ValueError("已知支撑面高度必须为有限数")
+    raw_height = free["top_z_mm"] - support_plane
+    if free["support_z_mm"] - support_plane > 5.0:
+        raise ValueError(f"自由测高为 {raw_height:.1f} mm，蓝块可能垫高，请核查贴桌条件")
+    tabletop = _triangulate_silhouette(views, edge_mm, support_plane=support_plane)
+    if tabletop is None:
+        raise ValueError(f"贴桌模型与双视角轮廓不符，自由测高为 {raw_height:.1f} mm")
+    tabletop["free_top_z_mm"] = free["top_z_mm"]
+    tabletop["free_method"] = free["method"]
+    return tabletop
+
+
+def _free_cube_pose(views, edge_mm):
     matches = []
     for (uv_a, xy_a), (uv_b, xy_b) in product(views[0].faces, views[1].faces):
         # 两个视角都从上方观察水平顶面，沿轮廓的绕行方向一致，起始角点未知。
@@ -388,6 +413,18 @@ def triangulate_cube(first, second, edge_mm):
             yaw_delta = abs((best["yaw_deg"] - alternative["yaw_deg"] + 45) % 90 - 45)
             if score - best_score < 1. and (distance > 0.1 * edge_mm or yaw_delta > 10.):
                 raise ValueError("双视角角点对应存在多个位姿解")
+        if best["min_ray_angle_deg"] < COMPARE_BELOW_ANGLE_DEG:
+            silhouette = _triangulate_silhouette(views, edge_mm)
+            if silhouette is not None:
+                # 两条路径的像素误差定义不同。用同一对实拍轮廓、同一最差视图 IoU 比较。
+                gain = silhouette["silhouette_iou"] - best["silhouette_iou"]
+                chosen = silhouette if gain >= MIN_SILHOUETTE_IOU_GAIN else best
+                return dict(chosen, small_angle_comparison={
+                    "corners_top_z_mm": best["top_z_mm"],
+                    "silhouette_top_z_mm": silhouette["top_z_mm"],
+                    "corners_iou": best["silhouette_iou"],
+                    "silhouette_iou": silhouette["silhouette_iou"],
+                })
         return best
 
     fallback = _triangulate_silhouette(views, edge_mm)

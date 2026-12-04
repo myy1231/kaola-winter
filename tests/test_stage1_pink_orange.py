@@ -45,6 +45,64 @@ class Stage1PinkOrangeTest(unittest.TestCase):
         # 蓝块中心应落在粉色框内部（约 595, 235），绝不会受到底部蓝色夹爪干扰。
         np.testing.assert_allclose(results["blue"].center, (595.0, 235.0), atol=5.0)
 
+    def test_fixed_jaw_intruding_into_pink_frame_and_touching_cube_is_excluded(self):
+        """固定夹指尖端伸入粉色框并与蓝块粘连时，排除多边形应隔离夹指并保持 3D 精修无偏。"""
+        from kaola_vision.hsv_segmentation import color_exclusion_mask
+        from kaola_vision.pipeline import fit_cube_pose_3d
+        from kaola_vision.triangulation import full_cube_contour
+
+        # 1) 构造与实拍悬停图一致的场景：蓝色固定夹指尖端伸入粉框并与蓝块左下角直接粘连。
+        frame = np.full((720, 1280, 3), (175, 190, 200), np.uint8)
+        cv2.rectangle(frame, (440, 250), (880, 620), (160, 100, 210), 26)
+        cv2.rectangle(frame, (586, 360), (754, 528), (210, 160, 40), -1)
+        jaw = np.array([[586, 482], [566, 480], [312, 719], [538, 719], [588, 540]], np.int32)
+        cv2.fillPoly(frame, [jaw], (155, 105, 25))
+
+        # 未配置排除多边形时，复现夹指与蓝块粘连导致矩形度不足、候选为 0 的问题。
+        no_excl_vision = json.loads(json.dumps(self.cfg["vision"]))
+        no_excl_vision["blue"].pop("exclude_polygons", None)
+        no_excl_vision["blue"].pop("exclude_image_size", None)
+        _, _, bad_results = analyze_frame(frame, no_excl_vision, colors=("pink", "blue"))
+        self.assertEqual(bad_results["blue"].candidate_count, 0)
+
+        # 启用 local.json 中的固定夹指排除多边形后，检测与 full_cube_contour 均能准确找回蓝块。
+        _, _, ok_results = analyze_frame(frame, self.cfg["vision"], colors=("pink", "blue"))
+        self.assertEqual(ok_results["blue"].candidate_count, 1)
+        np.testing.assert_allclose(ok_results["blue"].center, (670.0, 444.0), atol=6.0)
+        recovered = full_cube_contour(frame, ok_results["blue"].contour, self.cfg["vision"])
+        self.assertGreater(cv2.contourArea(recovered), 25000.0)
+
+        # 2) 验证遮挡感知 3D 拟合：即使夹指遮挡蓝块左下角 35 px，传入 valid_mask 后仍无偏收敛。
+        cam_hover = camera_at(self.cfg, self.hover_joints)
+        table_z = float(self.cfg["geometry"]["table_z_mm"])
+        half = 20.0
+        true_cx, true_cy, true_yaw = 312.0, -6.0, 20.0
+        rad = np.deg2rad(true_yaw)
+        rot = np.array([[np.cos(rad), -np.sin(rad)], [np.sin(rad), np.cos(rad)]])
+        sq = (np.array([[-half, -half], [half, -half], [half, half], [-half, half]]) @ rot.T) + [true_cx, true_cy]
+        pts3 = np.vstack((np.column_stack((sq, np.full(4, table_z + 40.0))),
+                          np.column_stack((sq, np.full(4, table_z)))))
+        proj = cv2.projectPoints(pts3, cam_hover["rvec"], cam_hover["t_mm"],
+                                 np.asarray(cam_hover["K"]), np.asarray(cam_hover["dist"]))[0].reshape(-1, 2)
+        full_mask = np.zeros((720, 1280), np.uint8)
+        cv2.fillConvexPoly(full_mask, cv2.convexHull(proj.astype(np.float32)).astype(np.int32), 255)
+        bx, by, bw, bh = cv2.boundingRect(full_mask)
+        occluder = np.zeros((720, 1280), np.uint8)
+        cv2.rectangle(occluder, (bx - 10, by + bh - 55), (bx + 45, by + bh + 10), 255, -1)
+        occluded_mask = cv2.bitwise_and(full_mask, cv2.bitwise_not(occluder))
+        fitted = fit_cube_pose_3d(
+            occluded_mask, cam_hover, table_z, cube_edge_mm=40.0, valid_mask=cv2.bitwise_not(occluder),
+        )
+        np.testing.assert_allclose(fitted["center_xy_mm"], [true_cx, true_cy], atol=1.5)
+        self.assertGreater(fitted["iou"], 0.92)
+
+        # 3) 验证分辨率不匹配时跳过排除多边形，以及非法配置被拒绝。
+        self.assertIsNone(color_exclusion_mask((480, 640), self.cfg["vision"]["blue"]))
+        with self.assertRaisesRegex(ValueError, "exclude_image_size"):
+            color_exclusion_mask((720, 1280), {"exclude_image_size": [1280], "exclude_polygons": [[[0, 0], [1, 0], [1, 1]]]})
+        with self.assertRaisesRegex(ValueError, "exclude_polygons"):
+            color_exclusion_mask((720, 1280), {"exclude_polygons": [[[0, 0], [1, 1]]]})
+
     def test_real_stage1_scene_plan_refine_and_verify(self):
         """使用现场实拍双框照片验证：动态检测 → 俯视轨迹规划 → 悬停精修 → 放后验收。"""
         obs_path = ROOT / "outputs/stage1-pick-place/00_observe.png"

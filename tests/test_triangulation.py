@@ -1,8 +1,9 @@
 """双视角真实帧、已知抬高量及退化观测回归。"""
-from contextlib import ExitStack, nullcontext, redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 import sys
+from tempfile import TemporaryDirectory
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -14,7 +15,7 @@ from kaola_arm.feedback import refine_stage1_pick
 from kaola_arm.geometry import forward, joint_bounds, load_camera, model_mapping
 from kaola_arm.follower import capture_second_view, choose_second_view_joints
 import run_pick_place
-from kaola_arm.perception import detect_stage1_scene
+from kaola_arm.perception import check_observation_frame, detect_stage1_scene
 from kaola_arm.planning import make_plan
 from kaola_arm.wrist import camera_at
 from kaola_vision.pipeline import analyze_frame
@@ -23,7 +24,7 @@ from kaola_vision.triangulation import full_cube_contour
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def raised_scene(camera, support_z, edge, yaw_deg):
+def raised_scene(camera, support_z, edge, yaw_deg, *, pink_center=(312., 0.), orange_center=(310., -150.)):
     """以已知基座几何独立投影场景，用于验证从两帧还原未知支撑面。"""
     frame = np.full((720, 1280, 3), (175, 190, 200), np.uint8)
     corners = np.array([[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]])
@@ -34,12 +35,12 @@ def raised_scene(camera, support_z, edge, yaw_deg):
                                    np.asarray(camera["K"]), np.asarray(camera["dist"]))[0]
         return pixels.reshape(-1, 2).round().astype(np.int32)
 
-    for center, color in [([312., 0.], (160, 100, 210)), ([310., -150.], (60, 100, 195))]:
-        cv2.fillConvexPoly(frame, project(center + corners * 60., 2.6), color)
-        cv2.fillConvexPoly(frame, project(center + corners * 50., 2.6), (175, 190, 200))
+    for center, color in [(pink_center, (160, 100, 210)), (orange_center, (60, 100, 195))]:
+        cv2.fillConvexPoly(frame, project(center + corners * 60., 7.6), color)
+        cv2.fillConvexPoly(frame, project(center + corners * 50., 7.6), (175, 190, 200))
     y = np.deg2rad(yaw_deg)
     edges = (corners * (edge / 2)) @ np.array([[np.cos(y), np.sin(y)], [-np.sin(y), np.cos(y)]])
-    xy = edges + [312., 0.]
+    xy = edges + pink_center
     top = project(xy, support_z + edge)
     hull = cv2.convexHull(np.vstack((project(xy, support_z), top)))
     cv2.fillConvexPoly(frame, hull, (140, 78, 15))
@@ -65,9 +66,125 @@ class TriangulationTests(unittest.TestCase):
             self.skipTest("缺少归档实拍样本")
         a = camera_at(self.cfg, [-6.20, -52.53, 31.74, 85.67, -90.71])
         b = camera_at(self.cfg, [-7.65, -0.40, -0.44, 72.83, -95.15])
+        # 归档的近景照片裁切粉框，重放该历史运动学基线。
+        self.cfg["stage1_task"]["height_reference"] = "kinematics"
         cube = detect_stage1_scene(first, self.cfg, a, second_view=(second, b))["blue_cube_3d"]
         np.testing.assert_allclose(cube["center_xyz_mm"], [312.5, -6.8, 17.6], atol=3.)
         self.assertLess(cube["max_reprojection_error_px"], 4.)
+
+    def test_table_fit_keeps_free_height_with_camera_z_bias(self):
+        table = self.cfg["geometry"]["table_z_mm"]
+        frames = [raised_scene(cam, table, 40., 17.) for cam in self.cameras]
+        for image in frames:
+            # 顶面与侧面同色，确保重现截图中的轮廓拟合分支。
+            image[(image == [205, 133, 32]).all(axis=2)] = [140, 78, 15]
+        biased = []
+        for cam in self.cameras:
+            rotation = cv2.Rodrigues(cam["rvec"])[0]
+            biased.append(dict(cam, t_mm=cam["t_mm"] + 8.8 * rotation[:, 2]))
+        self.cfg["stage1_task"]["height_reference"] = "kinematics"
+        cube = detect_stage1_scene(frames[0], self.cfg, biased[0], second_view=(frames[1], biased[1]),
+                                   on_table=True)["blue_cube_3d"]
+        self.assertEqual(cube["free_method"], "silhouette")
+        self.assertAlmostEqual(cube["free_top_z_mm"] - table, 31.2, delta=1.)
+        self.assertEqual(cube["support_z_mm"], table)
+        self.assertAlmostEqual(cube["top_z_mm"] - table, 40.)
+        self.assertGreater(cube["silhouette_iou"], 0.9)
+
+    def test_pink_reference_measures_unknown_support_with_biased_camera_height(self):
+        table = self.cfg["geometry"]["table_z_mm"]
+        self.cfg["stage1_task"]["height_reference"] = "pink_frame"
+        biased = []
+        for cam in self.cameras:
+            rotation = cv2.Rodrigues(cam["rvec"])[0]
+            biased.append(dict(cam, t_mm=cam["t_mm"] + 8.8 * rotation[:, 2]))
+        for support in (table, table + 20.):
+            a, b = [raised_scene(cam, support, 40., 17.) for cam in self.cameras]
+            cube = detect_stage1_scene(a, self.cfg, biased[0], second_view=(b, biased[1]))["blue_cube_3d"]
+            self.assertEqual(cube["height_reference"], "pink_frame")
+            self.assertAlmostEqual(cube["support_z_mm"], support, delta=2.)
+
+    def test_clipped_pink_in_both_views_and_clipped_placement_frame(self):
+        table = self.cfg["geometry"]["table_z_mm"]
+        support = table + 20.
+        frames = []
+        for index, cam in enumerate(self.cameras):
+            frame = raised_scene(cam, support, 40., 17.)
+            results = analyze_frame(frame, self.cfg["vision"], colors=("pink", "orange"))[2]
+            x, _, w, _ = cv2.boundingRect(results["pink"].contour)
+            left = x + round(w * (.17 if index == 0 else .10))
+            right = frame.shape[1]
+            if index == 0:
+                x, _, w, _ = cv2.boundingRect(results["orange"].contour)
+                right = x + round(.83 * w)
+            cropped = frame[:, left:right].copy()
+            K = np.array(cam["K"])
+            K[0, 2] -= left
+            rotation = cv2.Rodrigues(cam["rvec"])[0]
+            biased = dict(cam, K=K, image_size=list(cropped.shape[1::-1]),
+                          t_mm=cam["t_mm"] + 8.8 * rotation[:, 2])
+            frames.append((cropped, biased))
+        first, camera = frames[0]
+        centers = {}
+        check_observation_frame(first, centers, self.cfg, camera, check_rim=True)
+        scene = detect_stage1_scene(first, self.cfg, camera, second_view=frames[1])
+        np.testing.assert_allclose(scene["pink_frame_3d"]["center_xy_mm"], [312., 0.], atol=3.)
+        np.testing.assert_allclose(scene["orange_frame_3d"]["center_xy_mm"], [310., -150.], atol=3.)
+        for color in ("pink", "orange"):
+            np.testing.assert_allclose(centers[color], scene["centers"][color])
+        self.assertEqual(scene["blue_cube_3d"]["height_reference"], "pink_frame")
+        self.assertAlmostEqual(scene["blue_cube_3d"]["support_z_mm"], support, delta=2.)
+
+    def test_rim_fit_rejects_one_strip_and_wrong_size_clipped_box(self):
+        from kaola_arm.geometry import frame_pose_3d
+        from kaola_vision.pink_reference import rim_camera, rim_points
+
+        camera = self.cameras[0]
+        task = self.cfg["stage1_task"]
+        table = self.cfg["geometry"]["table_z_mm"]
+        image = raised_scene(camera, table, 40., 17.)
+        contour = analyze_frame(image, self.cfg["vision"], colors=("pink",))[2]["pink"].contour
+        pose = frame_pose_3d(contour, camera, table + 5.)
+        x, y, w, h = cv2.boundingRect(contour)
+        image[y + h // 4:] = 180
+        with self.assertRaisesRegex(ValueError, "至少三侧"):
+            rim_camera(image, contour, camera, rim_points(pose, task, table))
+
+        # 裁切线能与色块组成矩形，但其实际可见宽度远小于 120 mm。
+        fragment = np.array([[[0, 280]], [[65, 280]], [[65, 375]], [[0, 375]]], np.int32)
+        with self.assertRaisesRegex(ValueError, "已知边长"):
+            frame_pose_3d(fragment, camera, table + 5., outer_mm=120.)
+
+    def test_raised_cube_conflicts_with_table_mode(self):
+        table = self.cfg["geometry"]["table_z_mm"]
+        a, b = [raised_scene(cam, table + 20., 40., 17.) for cam in self.cameras]
+        with self.assertRaisesRegex(ValueError, "可能垫高"):
+            detect_stage1_scene(a, self.cfg, self.cameras[0], second_view=(b, self.cameras[1]), on_table=True)
+
+    def test_ray_angle_and_outline_agreement_select_free_pose(self):
+        self.cfg["stage1_task"]["height_reference"] = "kinematics"
+        support = self.cfg["geometry"]["table_z_mm"] + 20.
+        for pan, yaw, shift_px, expected in [(9., 17., 0, "corners"), (9., 0., 4, "silhouette"),
+                                              (18., 17., 0, "corners")]:
+            with self.subTest(pan=pan, yaw=yaw):
+                q = self.home.copy()
+                q[0] += pan
+                a, b = self.cameras[0], camera_at(self.cfg, q)
+                first, second = [raised_scene(cam, support, 40., yaw) for cam in (a, b)]
+                if shift_px:
+                    # 第二张照片的顶面明暗分界偏移，蓝块外轮廓保持不变。
+                    top = (second == [205, 133, 32]).all(axis=2)
+                    block = top | (second == [140, 78, 15]).all(axis=2)
+                    second[top] = [140, 78, 15]
+                    second[np.roll(top, shift_px, axis=0) & block] = [205, 133, 32]
+                cube = detect_stage1_scene(first, self.cfg, a, second_view=(second, b))["blue_cube_3d"]
+                self.assertEqual(cube["method"], expected)
+                self.assertAlmostEqual(cube["support_z_mm"], support, delta=2.)
+                if pan == 9.:
+                    comparison = cube["small_angle_comparison"]
+                    self.assertEqual(cube["top_z_mm"], comparison[f"{expected}_top_z_mm"])
+                else:
+                    self.assertNotIn("small_angle_comparison", cube)
 
     def test_raised_cube_and_grasp_height(self):
         support = self.cfg["geometry"]["table_z_mm"] + 20.
@@ -118,7 +235,9 @@ class TriangulationTests(unittest.TestCase):
         release.assert_called_once()
 
     def test_live_entry_measures_before_grasp_even_in_open_loop(self):
-        frames = [raised_scene(cam, 17.6, 40., 27.) for cam in self.cameras]
+        selected = self.home + self.cfg["stage1_task"]["observation_offsets_deg"][0]
+        cameras = [camera_at(self.cfg, q) for q in (selected, selected + self.second - self.home)]
+        frames = [raised_scene(cam, 17.6, 40., 27.) for cam in cameras]
         for command in (["measure"], ["run"], ["run", "--open-loop"]):
             with self.subTest(command=command), ExitStack() as stack:
                 stack.enter_context(patch.object(sys, "argv", ["run_pick_place", *command]))
@@ -127,18 +246,46 @@ class TriangulationTests(unittest.TestCase):
                     return stack.enter_context(patch.object(run_pick_place, name, **kwargs))
                 mock_call("camera_session", return_value=nullcontext(object()))
                 mock_call("session", return_value=nullcontext(object()))
-                mock_call("read_pose", return_value=np.r_[self.home, 45.])
-                mock_call("capture_scene", return_value=({}, frames[0]))
+                search = mock_call("search_observation", return_value=(
+                    {"pink": (500., 200.), "orange": (1050., 230.)}, frames[0], np.r_[selected, 45.]))
                 mock_call("read_joint_bounds", return_value=None)
-                acquisition = mock_call("capture_second_view", return_value=(frames[1], self.cameras[1]))
+                acquisition = mock_call("capture_second_view", return_value=(frames[1], cameras[1]))
                 execute = mock_call("execute")
                 run_pick_place.main()
+                search.assert_called_once()
                 acquisition.assert_called_once()
+                np.testing.assert_allclose(acquisition.call_args.args[3], selected)
                 if command == ["measure"]:
                     execute.assert_not_called()
                 else:
+                    steps = execute.call_args.args[1]
+                    for q in (steps[0].joints, steps[-1].joints, execute.call_args.kwargs["observation_joints"]):
+                        np.testing.assert_allclose(q, selected)
                     self.assertAlmostEqual(execute.call_args.kwargs["measured_cube"]["support_z_mm"], 17.6, delta=2.)
                     self.assertEqual(execute.call_args.kwargs["feedback"], "--open-loop" not in command)
+
+    def test_save_pair_before_reconstruction_failure(self):
+        frames = [raised_scene(cam, 17.6, 40., 27.) for cam in self.cameras]
+        with TemporaryDirectory() as temp, ExitStack() as stack:
+            dest = Path(temp) / "capture"
+            argv = ["run_pick_place", "measure", "--on-table", "--save-pair", str(dest)]
+            stack.enter_context(patch.object(sys, "argv", argv))
+            stack.enter_context(redirect_stdout(StringIO()))
+            err = stack.enter_context(redirect_stderr(StringIO()))
+            for name in ("camera_session", "session"):
+                stack.enter_context(patch.object(run_pick_place, name, return_value=nullcontext(object())))
+            stack.enter_context(patch.object(run_pick_place, "read_joint_bounds", return_value=None))
+            stack.enter_context(patch.object(run_pick_place, "search_observation", return_value=(
+                {"pink": (500., 200.), "orange": (1050., 230.)}, frames[0], np.r_[self.home, 45.])))
+            second_cam = dict(self.cameras[1], observed_joints_deg=self.second.tolist())
+            stack.enter_context(patch.object(run_pick_place, "capture_second_view", return_value=(frames[1], second_cam)))
+            with self.assertRaises(SystemExit):
+                run_pick_place.main()
+            self.assertIn("可能垫高", err.getvalue())
+            self.assertEqual(json.loads((dest / "joints.json").read_text()),
+                             {"first": self.home.tolist(), "second": self.second.tolist()})
+            for view, frame in zip(("first", "second"), frames):
+                np.testing.assert_array_equal(cv2.imread(str(dest / f"{view}.png")), frame)
 
     def test_coincident_views_rejected(self):
         first = raised_scene(self.cameras[0], 0., 40., 15.)
@@ -161,8 +308,8 @@ class TriangulationTests(unittest.TestCase):
                 )[0].reshape(-1, 2).round().astype(np.int32)
 
             for center, color in [(pink_xy, (160, 100, 210)), (orange_xy, (60, 100, 195))]:
-                cv2.fillConvexPoly(frame, proj(np.column_stack((np.asarray(center) + corners * 60., np.full(4, 2.6)))), color)
-                cv2.fillConvexPoly(frame, proj(np.column_stack((np.asarray(center) + corners * 50., np.full(4, 2.6)))), (175, 190, 200))
+                cv2.fillConvexPoly(frame, proj(np.column_stack((np.asarray(center) + corners * 60., np.full(4, 7.6)))), color)
+                cv2.fillConvexPoly(frame, proj(np.column_stack((np.asarray(center) + corners * 50., np.full(4, 7.6)))), (175, 190, 200))
             y = np.deg2rad(yaw_deg)
             xy = (corners * 20.) @ np.array([[np.cos(y), np.sin(y)], [-np.sin(y), np.cos(y)]]) + np.asarray(cube_xy)
             top3 = np.column_stack((xy, np.full(4, support + 40.)))
@@ -208,8 +355,8 @@ class TriangulationTests(unittest.TestCase):
                 )[0].reshape(-1, 2).round().astype(np.int32)
 
             for center, color in [(pink_xy, (160, 100, 210)), (orange_xy, (60, 100, 195))]:
-                cv2.fillConvexPoly(frame, proj(np.column_stack((np.asarray(center) + corners * 60., np.full(4, 2.6)))), color)
-                cv2.fillConvexPoly(frame, proj(np.column_stack((np.asarray(center) + corners * 50., np.full(4, 2.6)))), (175, 190, 200))
+                cv2.fillConvexPoly(frame, proj(np.column_stack((np.asarray(center) + corners * 60., np.full(4, 7.6)))), color)
+                cv2.fillConvexPoly(frame, proj(np.column_stack((np.asarray(center) + corners * 50., np.full(4, 7.6)))), (175, 190, 200))
             y = np.deg2rad(yaw_deg)
             xy = (corners * 20.) @ np.array([[np.cos(y), np.sin(y)], [-np.sin(y), np.cos(y)]]) + np.asarray(cube_xy)
             top = proj(np.column_stack((xy, np.full(4, support_z + 40.))))

@@ -85,7 +85,13 @@
   "camera_mount": "wrist",
   "view_tolerance_deg": 3.0,
   "stage1_task": {
+    "observation_offsets_deg": [
+      [0, -18, 2, 0, 0],
+      [-16, -12, 0, 0, 0],
+      [16, -12, 0, 0, 0]
+    ],
     "second_view_pan_offset_deg": 18.0,
+    "height_reference": "pink_frame",
     "note": "粉色框与橙色框的桌面位置不固定，每次运行均在观察位由相机动态识别；此处仅保存不变的尺寸与颜色规则。",
     "source_frame_color": "pink",
     "target_object_color": "blue",
@@ -179,6 +185,25 @@
       "roi": null,
       "min_area_fraction": 0.002,
       "max_area_fraction": 0.25,
+      "exclude_image_size": [
+        1280,
+        720
+      ],
+      "exclude_polygons": [
+        [
+          [592, 480],
+          [585, 473],
+          [566, 472],
+          [528, 492],
+          [306, 705],
+          [298, 719],
+          [545, 719],
+          [557, 617],
+          [572, 606],
+          [577, 564],
+          [593, 548]
+        ]
+      ],
       "hsv": [
         [
           [
@@ -210,6 +235,10 @@
             255,
             255
           ]
+        ],
+        [
+          [129, 26, 140],
+          [158, 255, 255]
         ]
       ]
     },
@@ -229,6 +258,10 @@
             255,
             255
           ]
+        ],
+        [
+          [0, 29, 145],
+          [12, 255, 255]
         ]
       ]
     }
