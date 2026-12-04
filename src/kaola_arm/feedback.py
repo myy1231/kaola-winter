@@ -217,7 +217,8 @@ def refine_stage1_pick(cfg, hover_joints, frame, *, bounds=None, measured_cube=N
     vision = cfg.get("vision")
     task = cfg["stage1_task"]
     g = cfg["geometry"]
-    support_z = g["table_z_mm"] if measured_cube is None else measured_cube["support_z_mm"]
+    table_z = float(g["table_z_mm"])
+    support_z = table_z if measured_cube is None else max(table_z, float(measured_cube["support_z_mm"]))
     cube_edge = float(task.get("cube_edge_mm", 40.0))
 
     # 关键步骤 1：在悬停画面中先找粉色框，再严格裁剪出粉色框内的蓝块掩膜。

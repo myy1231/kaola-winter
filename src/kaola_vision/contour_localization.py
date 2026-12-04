@@ -134,9 +134,55 @@ def locate_blue_in_frame(
     """只在指定方框（粉色抓取框）内部搜索蓝色物块，返回定位结果与过滤后的蓝块掩膜。
 
     核心作用：SO-101 的 3D 打印夹爪本身也是蓝色，如果不先用粉色框内区域做掩膜裁剪，
-    腕部相机画面底部的蓝色夹爪会与蓝色物块混淆。
+    腕部相机画面底部的蓝色夹爪会与蓝色物块混淆。当蓝块被垫高或贴近粉框内壁时，
+    其 2D 投影可能部分越过框边导致裁切片段矩形度下降，此时回退校验与框内有明显重叠且
+    不触及画面边缘的完整蓝块轮廓，既恢复抬高物块又继续屏蔽触底的蓝色夹爪。
     """
     interior = frame_interior_mask(frame_contour, blue_mask.shape, shrink_px=shrink_px)
     masked_blue = clean_mask(cv2.bitwise_and(blue_mask, interior), kernel_size=5)
     result = locate_color(masked_blue, "blue", vision)
-    return result, masked_blue
+    if result.candidate_count != 0:
+        return result, masked_blue
+
+    # 回退路径：检查不触及图像边界的完整蓝块轮廓，避免框边斜切误杀抬高/贴边物块。
+    settings = (vision or {}).get("blue", {})
+    min_area = blue_mask.size * settings.get("min_area_fraction", MIN_AREA_FRACTION)
+    max_area = blue_mask.size * settings.get("max_area_fraction", 1.0)
+    roi = settings.get("roi")
+    full_blue = clean_mask(blue_mask, kernel_size=5)
+    h_img, w_img = full_blue.shape[:2]
+    contours, _ = cv2.findContours(full_blue, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    candidates = []
+    for contour in contours:
+        x, y, w, h = cv2.boundingRect(contour)
+        if x <= 0 or y <= 0 or x + w >= w_img or y + h >= h_img:
+            continue
+        area = cv2.contourArea(contour)
+        if area < min_area or area > max_area:
+            continue
+        if roi is not None and (x < roi[0] or y < roi[1] or x + w > roi[2] or y + h > roi[3]):
+            continue
+        rectangle = cv2.minAreaRect(contour)
+        center, (rw, rh), _ = rectangle
+        box_area = rw * rh
+        if box_area <= 0 or area / box_area < MIN_RECTANGULARITY:
+            continue
+        cand_mask = np.zeros((h, w), np.uint8)
+        cv2.drawContours(cand_mask, [contour - np.array([x, y], np.int32)], -1, 255, -1)
+        overlap = int(np.count_nonzero(cand_mask & interior[y:y + h, x:x + w]))
+        if overlap >= max(200, int(0.15 * area)):
+            candidates.append((center, rectangle, contour))
+
+    if len(candidates) != 1:
+        return Localization(candidate_count=len(candidates)), masked_blue
+
+    center, rectangle, contour = candidates[0]
+    recovered_mask = np.zeros_like(masked_blue)
+    cv2.drawContours(recovered_mask, [contour], -1, 255, -1)
+    return Localization(
+        candidate_count=1,
+        center=center,
+        box=cv2.boxPoints(rectangle),
+        contour=contour,
+        angle_deg=float(rectangle[2]),
+    ), recovered_mask

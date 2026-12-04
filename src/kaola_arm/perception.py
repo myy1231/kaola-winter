@@ -142,6 +142,65 @@ def detect(frame, vision=None, colors=None):
     return {name: results[name].center for name in colors}
 
 
+def _locate_blue_in_pink_column(frame, pink_3d, camera, vision, table_z, task):
+    """垫高蓝块因透视视差完全移出 2D 粉框时，在粉框正上方 3D 竖直棱柱投影区内检索唯一不触边蓝块。"""
+    from kaola_vision.contour_localization import MIN_AREA_FRACTION, MIN_RECTANGULARITY, clean_mask
+    from kaola_vision.hsv_segmentation import segment_colors
+
+    rvec = np.asarray(camera["rvec"], float).reshape(3)
+    t_mm = np.asarray(camera["t_mm"], float).reshape(3)
+    R = cv2.Rodrigues(rvec)[0]
+    cam_origin = -R.T @ t_mm
+    max_z = min(float(cam_origin[2]) - 40.0, table_z + 140.0)
+    if max_z <= table_z:
+        return None
+
+    half = float(task.get("frame_inner_mm", 100.0)) / 2.0
+    ang = np.deg2rad(pink_3d["angle_deg"])
+    c, s = np.cos(ang), np.sin(ang)
+    rot = np.array([[c, -s], [s, c]])
+    base_xy = (np.array([[-half, -half], [half, -half], [half, half], [-half, half]]) @ rot.T) + pink_3d["center_xy_mm"]
+    prism = np.vstack((
+        np.column_stack((base_xy, np.full(4, table_z))),
+        np.column_stack((base_xy, np.full(4, max_z))),
+    ))
+    if np.min(prism @ R[2] + t_mm[2]) <= 0:
+        return None
+    uv = cv2.projectPoints(prism, rvec, t_mm, np.asarray(camera["K"], float),
+                           np.asarray(camera["dist"], float))[0].reshape(-1, 2)
+    h_img, w_img = frame.shape[:2]
+    column_mask = np.zeros((h_img, w_img), np.uint8)
+    hull = cv2.convexHull(np.rint(uv).astype(np.int32))
+    cv2.fillConvexPoly(column_mask, hull, 255)
+
+    blue = clean_mask(segment_colors(frame, vision, colors=("blue",))["blue"], kernel_size=5)
+    settings = (vision or {}).get("blue", {})
+    min_area = blue.size * settings.get("min_area_fraction", MIN_AREA_FRACTION)
+    max_area = blue.size * settings.get("max_area_fraction", 1.0)
+    roi = settings.get("roi")
+    contours, _ = cv2.findContours(blue, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    candidates = []
+    for contour in contours:
+        x, y, w, h = cv2.boundingRect(contour)
+        if x <= 0 or y <= 0 or x + w >= w_img or y + h >= h_img:
+            continue
+        area = cv2.contourArea(contour)
+        if area < min_area or area > max_area:
+            continue
+        if roi is not None and (x < roi[0] or y < roi[1] or x + w > roi[2] or y + h > roi[3]):
+            continue
+        rect = cv2.minAreaRect(contour)
+        _, (rw, rh), _ = rect
+        if rw * rh <= 0 or area / (rw * rh) < MIN_RECTANGULARITY:
+            continue
+        cand_mask = np.zeros((h, w), np.uint8)
+        cv2.drawContours(cand_mask, [contour - np.array([x, y], np.int32)], -1, 255, -1)
+        overlap = int(np.count_nonzero(cand_mask & column_mask[y:y + h, x:x + w]))
+        if overlap >= max(200, int(0.25 * area)):
+            candidates.append((rect[0], contour))
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def detect_stage1_scene(frame, cfg, camera, *, second_view=None):
     """从观察位解析双框，提供第二视角时使用三角测量定位蓝块（不依赖棋盘格、不依赖固定框坐标）。
 
@@ -160,12 +219,21 @@ def detect_stage1_scene(frame, cfg, camera, *, second_view=None):
     cube_edge = float(task.get("cube_edge_mm", 40.0))
 
     _, masks, results = analyze_frame(frame, vision, colors=("pink", "orange", "blue"))
-    for name in ("pink", "orange", "blue"):
+    for name in ("pink", "orange"):
         if results[name].center is None or results[name].contour is None:
             raise ValueError(f"{name} 定位失败，{describe(results[name])}")
 
     pink_3d = frame_pose_3d(results["pink"].contour, camera, frame_mid_z)
     orange_3d = frame_pose_3d(results["orange"].contour, camera, frame_mid_z)
+    blue_center = results["blue"].center
+    blue_contour = results["blue"].contour
+    if second_view is not None and (blue_center is None or blue_contour is None):
+        recovered = _locate_blue_in_pink_column(frame, pink_3d, camera, vision, table_z, task)
+        if recovered is not None:
+            blue_center, blue_contour = recovered
+    if blue_center is None or blue_contour is None:
+        raise ValueError(f"blue 定位失败，{describe(results['blue'])}")
+
     if second_view is None:
         blue_3d = fit_cube_pose_3d(masks["blue"], camera, table_z, cube_edge_mm=cube_edge)
     else:
@@ -175,8 +243,11 @@ def detect_stage1_scene(frame, cfg, camera, *, second_view=None):
         _, _, detections = analyze_frame(frame_b, vision, colors=("pink", "blue"))
         contour_b = detections["blue"].contour
         if contour_b is None:
+            recovered_b = _locate_blue_in_pink_column(frame_b, pink_3d, cam_b, vision, table_z, task)
+            contour_b = recovered_b[1] if recovered_b is not None else None
+        if contour_b is None:
             raise ValueError("第二视角未能唯一定位粉色框内的蓝块")
-        contour_a = full_cube_contour(frame, results["blue"].contour, vision)
+        contour_a = full_cube_contour(frame, blue_contour, vision)
         contour_b = full_cube_contour(frame_b, contour_b, vision)
         blue_3d = triangulate_cube((frame, contour_a, camera), (frame_b, contour_b, cam_b), cube_edge)
         # 抬高后蓝块与粉框的二维投影可能错位，再在桌面 XY 内核对抓取归属。
@@ -187,7 +258,7 @@ def detect_stage1_scene(frame, cfg, camera, *, second_view=None):
         if max(abs(along), abs(across)) > float(task.get("frame_inner_mm", 100.0)) / 2:
             raise ValueError("双视角重建的蓝块中心在粉色框内开口之外")
     return {
-        "centers": {name: results[name].center for name in ("pink", "blue", "orange")},
+        "centers": {"pink": results["pink"].center, "blue": blue_center, "orange": results["orange"].center},
         "pink_frame_3d": pink_3d,
         "orange_frame_3d": orange_3d,
         "blue_cube_3d": blue_3d,

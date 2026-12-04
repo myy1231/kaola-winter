@@ -165,7 +165,8 @@ def main():
                 # 核心流程：从观察位画面动态解析粉色框、粉色框内蓝块 3D 位姿、橙色框中心与朝向，
                 # 全程不写死两框位置、不依赖棋盘格。
                 if args.command in ("run", "measure") and use_second_pose:
-                    second_view = capture_second_view(robot, cam, cfg, q, bounds)
+                    target_uv = centers.get("blue") if centers.get("blue") is not None else centers.get("pink")
+                    second_view = capture_second_view(robot, cam, cfg, q, bounds, target_uv=target_uv)
                 elif args.command == "plan" and args.second_image:
                     second_view = load_frame(args.second_image), camera_at(cfg, args.second_joints)
                 if second_view is None:

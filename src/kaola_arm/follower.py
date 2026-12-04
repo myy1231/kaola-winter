@@ -365,16 +365,65 @@ def hold_on_motion_error(robot, bounds):
         raise
 
 
-def capture_second_view(robot, cam, cfg, first_q, bounds):
-    """在同一高位改变底座转角，取第二帧及实测位姿，然后恢复第一观察位。"""
-    home = vector(cfg["home_deg"], 5, "高位观察姿态")
-    check_home(first_q, home, bounds)
-    second = vector(first_q, 5, "首帧实测角度").copy()
+def choose_second_view_joints(cfg, first_q, bounds, *, target_uv=None):
+    """按配置偏转量在 ±offset 间选择第二观察位；提供首帧目标像素时优先转向视野居中一侧。"""
+    q0 = vector(first_q, 5, "首帧实测角度")
     offset = float(cfg["stage1_task"]["second_view_pan_offset_deg"])
     if not np.isfinite(offset) or offset == 0.:
         raise ValueError("第二视角需要有限且非零的底座偏转角")
-    second[0] += offset
-    validate_path(cfg, first_q, second, label="高位双视角", bounds=bounds)
+
+    valid = []
+    last_error = None
+    for signed in (offset, -offset):
+        cand = q0.copy()
+        cand[0] += signed
+        try:
+            validate_path(cfg, q0, cand, label="高位双视角", bounds=bounds)
+        except ValueError as err:
+            last_error = err
+            continue
+        valid.append(cand)
+    if not valid:
+        raise last_error
+    if target_uv is None or len(valid) == 1 or not (cfg.get("geometry") or {}).get("camera"):
+        return valid[0]
+
+    import cv2
+    from .geometry import pixel_to_base
+
+    cam1 = camera_at(cfg, q0)
+    task = cfg.get("stage1_task") or {}
+    ref_z = float(cfg["geometry"]["table_z_mm"]) + float(task.get("cube_edge_mm", 40.0))
+    try:
+        ref_pt = pixel_to_base(target_uv, ref_z, cam1, cfg["image_size"])
+    except ValueError:
+        return valid[0]
+
+    width, height = cfg["image_size"]
+    best_cand, best_cost = valid[0], float("inf")
+    for cand in valid:
+        cam2 = camera_at(cfg, cand)
+        R = cv2.Rodrigues(np.asarray(cam2["rvec"], float))[0]
+        t = np.asarray(cam2["t_mm"], float).reshape(3)
+        if float(R[2] @ ref_pt + t[2]) <= 0:
+            continue
+        uv2 = cv2.projectPoints(
+            ref_pt.reshape(1, 1, 3), cam2["rvec"], cam2["t_mm"],
+            np.asarray(cam2["K"], float), np.asarray(cam2["dist"], float),
+        )[0].ravel()
+        outside = max(0.0, -float(uv2[0]), float(uv2[0]) - width, -float(uv2[1]), float(uv2[1]) - height)
+        cost = outside * 100.0 + abs(float(uv2[0]) - width / 2.0)
+        if cost < best_cost:
+            best_cost = cost
+            best_cand = cand
+    return best_cand
+
+
+def capture_second_view(robot, cam, cfg, first_q, bounds, *, target_uv=None):
+    """在同一高位改变底座转角，取第二帧及实测位姿，然后恢复第一观察位。"""
+    home = vector(cfg["home_deg"], 5, "高位观察姿态")
+    check_home(first_q, home, bounds)
+    second = choose_second_view_joints(cfg, first_q, bounds, target_uv=target_uv)
     current = read_pose(robot)
     stationary(first_q, current[:5], cfg)
     opening = float(current[5])
