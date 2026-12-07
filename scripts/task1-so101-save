@@ -6,12 +6,14 @@ project_dir=$(dirname -- "$(dirname -- "$script_path")")
 python_bin="$project_dir/.venv-arm/bin/python"
 entry="$project_dir/src/run_pick_place.py"
 
-if [[ ${1:-} == run ]]; then
+action=run
+if [[ ${1:-} == run || ${1:-} == measure ]]; then
+  action=$1
   shift
 fi
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
-  printf '%s\n\n' 'task1-so101-save [run] [抓放选项]，运行抓放并保存本轮数据。'
-  exec "$python_bin" "$entry" run --help
+  printf '%s\n\n' 'task1-so101-save [run|measure] [选项]，运行抓放或测高并保存本轮数据。'
+  exec "$python_bin" "$entry" "$action" --help
 fi
 
 log_root="$project_dir/outputs/task1-so101-runs"
@@ -19,4 +21,4 @@ mkdir -p -- "$log_root"
 run_dir=$(mktemp -d -- "$log_root/run-$(date +%Y%m%d-%H%M%S)-XXXXXX")
 printf '本轮日志目录 %s\n' "$run_dir"
 
-"$python_bin" -u "$entry" run "$@" --record-dir "$run_dir" 2>&1 | tee -i -- "$run_dir/run.log"
+"$python_bin" -u "$entry" "$action" "$@" --record-dir "$run_dir" 2>&1 | tee -i -- "$run_dir/run.log"

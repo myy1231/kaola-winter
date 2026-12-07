@@ -1,0 +1,2 @@
+# Task 1 YOLO11m-Seg 训练与 GPU 推理依赖（搭配 CUDA 12.8 版 PyTorch 与 headless OpenCV）
+ultralytics-opencv-headless==8.4.227

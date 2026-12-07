@@ -1,15 +1,13 @@
-"""静止、水平放置的正方体：用两个已标定的腕部视角重建三维位姿（基座系，mm）。
-
-提取顶面四角并做双视角三角化与正方形刚体拟合。小夹角时用完整轮廓复核角点解；
-无法获得有效角点时，使用双视角三维轮廓联合优化。
-"""
+"""从两个已标定的腕部视角重建静止方块，在基座系联合估计中心与三维旋转。"""
 
 from dataclasses import dataclass
 from itertools import product
 
 import cv2
 import numpy as np
-from scipy.optimize import minimize
+from scipy.optimize import least_squares, minimize
+
+from .cube_pose import UNIT_CORNERS, cube_geometry
 
 MIN_RAY_ANGLE_DEG = 5.0
 COMPARE_BELOW_ANGLE_DEG = 10.0
@@ -18,24 +16,37 @@ MIN_CORNER_IOU = 0.78
 MIN_SILHOUETTE_IOU = 0.80
 
 
-def full_cube_contour(frame, selected, vision):
+class CubeContourNotFound(ValueError):
+    """未找到与所选目标对应的可用轮廓。"""
+
+
+class CubePoseNotFound(ValueError):
+    """视差、轮廓或角点不足以从这对照片确定唯一刚体位姿。"""
+
+
+def full_cube_contour(frame, selected, vision, *, allow_clipped=False, seg_model=None):
     """用粉框内已选蓝块作为种子，恢复抬高或贴边后在图像上越过框边的完整轮廓。"""
     from .contour_localization import clean_mask
     from .hsv_segmentation import segment_colors
 
-    blue = clean_mask(segment_colors(frame, vision, colors=("blue",))["blue"])
+    raw_blue = (
+        seg_model.segment_colors(frame, vision, colors=("blue",))["blue"]
+        if seg_model is not None
+        else segment_colors(frame, vision, colors=("blue",))["blue"]
+    )
+    blue = clean_mask(raw_blue)
     h_img, w_img = blue.shape[:2]
     selected_mask = np.zeros((h_img, w_img), np.uint8)
     cv2.drawContours(selected_mask, [np.asarray(selected, np.int32)], -1, 255, -1)
     if not np.any(selected_mask):
-        raise ValueError("蓝块轮廓被画面截断或无法与粉框内目标对应")
+        raise CubeContourNotFound("蓝块轮廓被画面截断或无法与粉框内目标对应")
 
     contours, _ = cv2.findContours(blue, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     best_contour = None
     best_overlap = 0
     for contour in contours:
         x, y, w, h = cv2.boundingRect(contour)
-        if x <= 0 or y <= 0 or x + w >= w_img or y + h >= h_img:
+        if not allow_clipped and (x <= 0 or y <= 0 or x + w >= w_img or y + h >= h_img):
             continue
         roi_sel = selected_mask[y:y + h, x:x + w]
         if not np.any(roi_sel):
@@ -48,7 +59,7 @@ def full_cube_contour(frame, selected, vision):
             best_contour = contour
     if best_contour is not None:
         return best_contour
-    raise ValueError("蓝块轮廓被画面截断或无法与粉框内目标对应")
+    raise CubeContourNotFound("蓝块轮廓被画面截断或无法与粉框内目标对应")
 
 
 def _face_candidates(frame, contour):
@@ -155,9 +166,10 @@ class _View:
     observed_area: float
     centroid_norm: np.ndarray
     faces: list
+    rim_mask: np.ndarray | None
 
     @classmethod
-    def from_frame(cls, frame, contour, cam):
+    def from_frame(cls, frame, contour, cam, *, rim_mask=None):
         if list(frame.shape[1::-1]) != list(cam["image_size"]):
             raise ValueError("双视角图片分辨率与相机标定不一致")
         r = np.asarray(cam["rvec"], float).reshape(3)
@@ -175,8 +187,9 @@ class _View:
         for uv in _face_candidates(frame, contour):
             xy = cv2.undistortPoints(uv.reshape(-1, 1, 2), K, dist).reshape(-1, 2)
             faces.append((uv, xy))
+        near_rim = None if rim_mask is None else cv2.dilate(rim_mask, np.ones((7, 7), np.uint8))
         return cls(np.column_stack((R, t)), -R.T @ t, K, dist, r, contour,
-                   observed_hull, observed_area, centroid_norm, faces)
+                   observed_hull, observed_area, centroid_norm, faces, near_rim)
 
     def project(self, xyz):
         return cv2.projectPoints(xyz, self.rotation, self.projection[:, 3],
@@ -194,11 +207,17 @@ class _View:
         """计算投影凸包顶点与观测凸包边界之间的最大对称像素偏差。"""
         predicted = cv2.convexHull(self.project(cube).astype(np.float32))
         obs_poly = cv2.approxPolyDP(self.observed_hull, 0.01 * cv2.arcLength(self.observed_hull, True), True)
-        errs = [abs(cv2.pointPolygonTest(self.observed_hull, (float(p[0]), float(p[1])), True))
-                for p in predicted.reshape(-1, 2)]
-        errs.extend(abs(cv2.pointPolygonTest(predicted, (float(p[0]), float(p[1])), True))
-                    for p in obs_poly.reshape(-1, 2))
-        return float(max(errs)) if errs else float("inf")
+        errors = []
+        for vertices, outline in ((predicted, self.observed_hull), (obs_poly, predicted)):
+            points = vertices.reshape(-1, 2)
+            if self.rim_mask is not None:
+                h, w = self.rim_mask.shape
+                u, v = np.clip(np.rint(points).astype(int), 0, [w - 1, h - 1]).T
+                points = points[self.rim_mask[v, u] == 0]
+            if len(points) < 2:
+                return float("inf")
+            errors.extend(abs(cv2.pointPolygonTest(outline, (float(x), float(y)), True)) for x, y in points)
+        return float(max(errors))
 
     def centroid_xy_at_z(self, z):
         ray = self.projection[:, :3].T @ np.array([self.centroid_norm[0], self.centroid_norm[1], 1.0])
@@ -210,134 +229,36 @@ class _View:
         return (self.origin + depth * ray)[:2]
 
 
-def _fit_horizontal_square(xyz, edge):
-    """将 4 个三角化角点按严格 2D 旋转（det=+1）拟合到边长为 edge 的水平正方形。"""
-    center = xyz.mean(axis=0)
-    centered = xyz[:, :2] - center[:2]
-    # 按实际环绕方向构造模板正方形，再通过 Kabsch 约束 det(R)=+1 杜绝镜像翻转。
-    signed = float(cv2.contourArea(centered.astype(np.float32), oriented=True))
-    base = np.array([[-1, -1], [1, -1], [1, 1], [-1, 1]], float) * (edge / 2.0)
-    if signed < 0:
-        base = base[::-1]
-    u, _, vt = np.linalg.svd(base.T @ centered)
-    rot = u @ np.diag([1.0, float(np.sign(np.linalg.det(u @ vt)) or 1.0)]) @ vt
-    fitted_xy = base @ rot + center[:2]
-    top = np.column_stack((fitted_xy, np.full(4, center[2])))
-    return center, fitted_xy, top
-
-
-def _match(views, pixels, normalized, edge):
+def _fit_on_table(views, edge, support_plane):
+    """仅供显式 --on-table 的已知平面约束，拟合 XY 和偏航。"""
     a, b = views
-    points = cv2.triangulatePoints(a.projection, b.projection, normalized[0].T, normalized[1].T)
-    if np.any(np.abs(points[3]) < 1e-9):
+    xy = [v.centroid_xy_at_z(support_plane + .65 * edge) for v in views]
+    if any(point is None for point in xy):
         return None
-    xyz = (points[:3] / points[3]).T
-    if not np.isfinite(xyz).all():
-        return None
-    min_angle = _min_ray_angle_deg(views, xyz)
-    if min_angle < MIN_RAY_ANGLE_DEG:
-        return None
+    cx, cy = np.mean(xy, axis=0)
+    sz = support_plane
 
-    # 拟合边长已知的水平正方形，排除侧面、交叉匹配及形状畸变的结果。
-    center, fitted_xy, top = _fit_horizontal_square(xyz, edge)
-    if max(np.linalg.norm(xyz - top, axis=1)) > 0.15 * edge:
-        return None
-    cube = np.vstack((top, top - [0, 0, edge]))
-    errors = np.concatenate([np.linalg.norm(v.project(xyz) - uv, axis=1)
-                             for v, uv in zip(views, pixels)])
-    if errors.max() > 4.:
-        return None
-    overlap = min(view.silhouette_iou(cube) for view in views)
-    if overlap < MIN_CORNER_IOU:
-        return None
-    # 在两幅原图上评估完整的正方体；能同时解释顶面与侧面轮廓的解优先。
-    fitted_error = max(np.linalg.norm(v.project(top) - uv, axis=1).mean()
-                       for v, uv in zip(views, pixels))
-    score = float(fitted_error + 20 * (1 - overlap))
-    dx, dy = fitted_xy[1] - fitted_xy[0]
-    pose = {
-        "center_xy_mm": center[:2].tolist(),
-        "center_xyz_mm": (center - [0, 0, edge / 2]).tolist(),
-        "top_z_mm": float(center[2]),
-        "support_z_mm": float(center[2] - edge),
-        "yaw_deg": float(np.rad2deg(np.arctan2(dy, dx)) % 90),
-        "min_ray_angle_deg": min_angle,
-        "max_reprojection_error_px": float(errors.max()),
-        "silhouette_iou": float(overlap),
-        "method": "corners",
-    }
-    return score, pose
+    def loss(params):
+        _, cube = _cube_vertices(*params[:2], sz, params[2], edge)
+        ious = [v.silhouette_iou(cube) for v in views]
+        return -(np.mean(ious) + .5 * min(ious))
 
-
-def _triangulate_silhouette(views, edge, *, support_plane=None):
-    """不依赖顶面明暗分割：通过质心射线三角化初值 + 双视角三维轮廓联合优化求解位姿。"""
-    a, b = views
-    pt4 = cv2.triangulatePoints(
-        a.projection, b.projection,
-        a.centroid_norm.reshape(2, 1), b.centroid_norm.reshape(2, 1),
-    )
-    if abs(pt4[3, 0]) < 1e-9:
-        return None
-    p0 = pt4[:3, 0] / pt4[3, 0]
-    if not np.isfinite(p0).all():
-        return None
-    if _min_ray_angle_deg(views, p0.reshape(1, 3)) < MIN_RAY_ANGLE_DEG:
-        return None
-
-    def eval_ious(cx, cy, sz, yaw):
-        _, cube = _cube_vertices(cx, cy, sz, yaw, edge)
-        return a.silhouette_iou(cube), b.silhouette_iou(cube)
-
-    coarse = []
-    heights = ([support_plane] if support_plane is not None else
-               np.linspace(p0[2] - 1.2 * edge, p0[2] + 0.3 * edge, 13))
-    for sz in heights:
-        z_mid = sz + 0.65 * edge
-        xy_a = a.centroid_xy_at_z(z_mid)
-        xy_b = b.centroid_xy_at_z(z_mid)
-        if xy_a is None or xy_b is None:
-            continue
-        cx, cy = 0.5 * (xy_a + xy_b)
-        for yaw in range(0, 90, 10):
-            iou_a, iou_b = eval_ious(cx, cy, sz, yaw)
-            obj = 0.5 * (iou_a + iou_b) + 0.5 * min(iou_a, iou_b)
-            coarse.append((obj, float(cx), float(cy), float(sz), float(yaw)))
-    if not coarse:
-        return None
-    coarse.sort(key=lambda item: item[0], reverse=True)
-
+    coarse = sorted((loss([cx, cy, yaw]), yaw) for yaw in range(0, 90, 10))
     seeds = []
-    for cand in coarse:
-        if all(
-            abs(cand[3] - s[3]) > 0.2 * edge or abs(((cand[4] - s[4] + 45.0) % 90.0) - 45.0) > 15.0
-            for s in seeds
-        ):
-            seeds.append(cand)
-        if len(seeds) >= 3:
+    for _, yaw in coarse:
+        if all(abs((yaw - previous + 45.) % 90. - 45.) > 15. for previous in seeds):
+            seeds.append(yaw)
+        if len(seeds) == 3:
             break
-
     polished = []
-    for _, cx0, cy0, sz0, yaw0 in seeds:
-        # 贴桌模式仅优化 X、Y、yaw，始终在同一个物理平面上比较两幅投影。
-        if support_plane is None:
-            initial = [cx0, cy0, sz0, yaw0]
-            increments = [0.1 * edge, 0.1 * edge, 0.15 * edge, 8.]
-        else:
-            initial = [cx0, cy0, yaw0]
-            increments = [0.1 * edge, 0.1 * edge, 8.]
-
-        def loss(params):
-            sz = params[2] if support_plane is None else support_plane
-            i0, i1 = eval_ious(params[0], params[1], sz, params[-1])
-            return -(0.5 * (i0 + i1) + 0.5 * min(i0, i1))
-
-        simplex = np.vstack((initial, initial + np.diag(increments)))
+    for yaw in seeds:
+        initial = np.array([cx, cy, yaw])
+        simplex = np.vstack((initial, initial + np.diag([.1 * edge, .1 * edge, 8.])))
         res = minimize(loss, initial, method="Nelder-Mead",
-                       options={"initial_simplex": simplex, "xatol": 0.15, "fatol": 1e-4, "maxiter": 200})
-        cx, cy = map(float, res.x[:2])
-        sz = float(res.x[2]) if support_plane is None else support_plane
-        yaw = float(res.x[-1]) % 90.0
-        top, cube = _cube_vertices(cx, cy, sz, yaw, edge)
+                       options={"initial_simplex": simplex, "xatol": .15, "fatol": 1e-4, "maxiter": 200})
+        px, py, yaw = map(float, res.x)
+        yaw %= 90.
+        top, cube = _cube_vertices(px, py, sz, yaw, edge)
         min_angle = _min_ray_angle_deg(views, top)
         if min_angle < MIN_RAY_ANGLE_DEG:
             continue
@@ -351,15 +272,15 @@ def _triangulate_silhouette(views, edge, *, support_plane=None):
             continue
         score = float(-(0.5 * (iou_a + iou_b) + 0.5 * overlap))
         pose = {
-            "center_xy_mm": [cx, cy],
-            "center_xyz_mm": [cx, cy, sz + edge / 2.0],
+            "center_xy_mm": [px, py],
+            "center_xyz_mm": [px, py, sz + edge / 2.0],
             "top_z_mm": sz + edge,
             "support_z_mm": sz,
             "yaw_deg": yaw,
             "min_ray_angle_deg": min_angle,
             "max_reprojection_error_px": boundary_err,
             "silhouette_iou": float(overlap),
-            "method": "silhouette" if support_plane is None else "table_silhouette",
+            "method": "table_silhouette",
         }
         polished.append((score, pose))
 
@@ -375,59 +296,312 @@ def _triangulate_silhouette(views, edge, *, support_plane=None):
     return best
 
 
-def triangulate_cube(first, second, edge_mm, *, support_plane=None):
+def _upright_axes(rotation):
+    """立方体有 24 个等价坐标系，取最朝上的面作为顶面。"""
+    z = int(np.argmax(np.abs(rotation[2])))
+    normal = rotation[:, z] * np.sign(rotation[2, z])
+    side = rotation[:, (z + 1) % 3]
+    return np.column_stack((side, np.cross(normal, side), normal))
+
+
+def _outline_corners(view):
+    """由各长边中段的像素拟合交点，减小形态学开运算把尖角磨圆后的测高偏差。"""
+    polygon = cv2.approxPolyDP(view.observed_hull, .009 * cv2.arcLength(view.observed_hull, True),
+                               True).reshape(-1, 2).astype(float)
+    samples = view.contour.reshape(-1, 2)
+    lines = []
+    for a, b in zip(polygon, np.roll(polygon, -1, axis=0)):
+        delta = b - a
+        t = (samples - a) @ delta / (delta @ delta)
+        normal = np.array([-delta[1], delta[0]]) / np.linalg.norm(delta)
+        points = samples[(t > .1) & (t < .9) & (np.abs((samples - a) @ normal) < 3.5)]
+        if len(points) >= 4:
+            vx, vy, x, y = cv2.fitLine(points, cv2.DIST_HUBER, 0, .01, .01).ravel()
+            normal = np.array([-vy, vx])
+            a = np.array([x, y])
+        lines.append(np.r_[normal, -a @ normal])
+    intersections = np.cross(np.roll(lines, 1, axis=0), lines)
+    use = np.abs(intersections[:, 2]) > .15
+    refined = polygon.copy()
+    refined[use] = intersections[use, :2] / intersections[use, 2:]
+    return np.where((np.linalg.norm(refined - polygon, axis=1) < 8.)[:, None], refined, polygon)
+
+
+def _oriented_seeds(views, polygons, edge):
+    a, b = views
+    # 两图的四边形可能从不同角开始。用已知边长做三维刚体拟合，保留每个角的高度。
+    square = UNIT_CORNERS[:4, :2] * edge
+    for (uv_a, xy_a), (uv_b, xy_b) in product(a.faces, b.faces):
+        for shift in range(4):
+            points = cv2.triangulatePoints(a.projection, b.projection, xy_a.T, np.roll(xy_b, shift, axis=0).T)
+            if np.any(np.abs(points[3]) < 1e-9):
+                continue
+            xyz = (points[:3] / points[3]).T
+            face = xyz.mean(axis=0)
+            u, _, vt = np.linalg.svd(square.T @ (xyz - face), full_matrices=False)
+            axes = u @ vt
+            if np.max(np.linalg.norm(face + square @ axes - xyz, axis=1)) > .12 * edge:
+                continue
+            shape = square @ axes
+            pixels = (uv_a, np.roll(uv_b, shift, axis=0))
+
+            def reprojection(params):
+                projected_face = face + params[:3] + shape @ cv2.Rodrigues(params[3:])[0].T
+                return np.concatenate([(v.project(projected_face) - uv).ravel() for v, uv in zip(views, pixels)])
+
+            fit = least_squares(reprojection, np.zeros(6), loss="soft_l1", max_nfev=30)
+            # 双视角对应点的重投影误差和刚体外轮廓误差分别报告。
+            corner_error = max(np.linalg.norm(v.project(xyz) - uv, axis=1).max()
+                               for v, uv in zip(views, pixels))
+            if not fit.success or corner_error > 4.:
+                continue
+            face = face + fit.x[:3]
+            axes = axes @ cv2.Rodrigues(fit.x[3:])[0].T
+            normal = np.cross(*axes)
+            if normal @ (a.origin - face) < 0:
+                normal = -normal
+            center = face - normal * edge / 2
+            yield center, np.column_stack((axes[0], np.cross(normal, axes[0]), normal)), "corners", corner_error
+
+    # 同色顶面和侧面可能没有可用分界。普通视角的立方体剪影是去掉两个体对角点后的六边环。
+    # 穷举环的起点与绕行方向，在另一视角核对每个 PnP 候选。
+    ring = np.ascontiguousarray(UNIT_CORNERS[[0, 1, 5, 6, 7, 3]] * edge)
+    for view, polygon in zip(views, polygons):
+        if len(polygon) not in (5, 6):
+            continue
+        for winding in (polygon, polygon[::-1]):
+            for shift in range(len(polygon)):
+                image_pts = np.ascontiguousarray(np.roll(winding, shift, axis=0))
+                # 五边形表示某个很短的投影边被简化掉了。
+                rings = [ring] if len(polygon) == 6 else [np.delete(ring, i, axis=0) for i in range(6)]
+                for model in rings:
+                    ok, r, t = cv2.solvePnP(model, image_pts, view.intrinsics, view.distortion,
+                                            flags=cv2.SOLVEPNP_EPNP)
+                    if ok and np.isfinite(t).all() and t[2, 0] > edge / 2:
+                        inverse = view.projection[:, :3].T
+                        yield (inverse @ (t.ravel() - view.projection[:, 3]),
+                               inverse @ cv2.Rodrigues(r)[0], "silhouette", None)
+
+
+def _outline_matches(views, polygons, cube):
+    correspondences = []
+    for v, observed in zip(views, polygons):
+        projected = v.project(cube).astype(np.float32)
+        visible = cv2.convexHull(projected, returnPoints=False).ravel()
+        distances = np.linalg.norm(observed[:, None] - projected[visible], axis=2)
+        nearest = distances.argmin(axis=1)
+        use = ((distances.argmin(axis=0)[nearest] == np.arange(len(observed))) &
+               (distances.min(axis=1) < .15 * np.sqrt(v.observed_area)))
+        correspondences.append((v, visible[nearest[use]], observed[use]))
+    return correspondences
+
+
+def _stereo_outline_error(matches):
+    """同一物理顶点在两张图上的射线重投影误差，与整块外轮廓误差分别检查。"""
+    mappings = [dict(zip(ids, uv)) for _, ids, uv in matches]
+    common = sorted(mappings[0].keys() & mappings[1].keys())
+    if len(common) < 3:
+        return None
+    pixels = [np.asarray([m[i] for i in common]) for m in mappings]
+    views = [view for view, _, _ in matches]
+    xy = [cv2.undistortPoints(uv[:, None], v.intrinsics, v.distortion).reshape(-1, 2).T
+          for uv, v in zip(pixels, views)]
+    points = cv2.triangulatePoints(views[0].projection, views[1].projection, *xy)
+    if np.any(np.abs(points[3]) < 1e-9):
+        return float("inf")
+    xyz = (points[:3] / points[3]).T
+    return max(np.linalg.norm(v.project(xyz) - uv, axis=1).max() for v, uv in zip(views, pixels))
+
+
+def _rigid_cube_pose(views, edge):
+    polygons = [_outline_corners(v) for v in views]
+    local = UNIT_CORNERS * edge
+    seeds = []
+    for center, rotation, method, corner_error in _oriented_seeds(views, polygons, edge):
+        rotation = _upright_axes(rotation)
+        cube = center + local @ rotation.T
+        overlap = min(v.silhouette_iou(cube) for v in views)
+        if overlap > .67:
+            seeds.append((overlap, center, rotation, method, corner_error))
+    seeds.sort(key=lambda s: -s[0])
+    solutions = []
+    tried = []
+    for overlap, center, rotation, method, corner_error in seeds:
+        cube = center + local @ rotation.T
+        # 去掉立方体对称造成的重复解，同时保留倾向相反的候选供歧义检查。
+        if any(m == method and np.linalg.norm(prev[:, None] - cube, axis=2).min(axis=1).max() < 2.
+               for m, prev in tried):
+            continue
+        tried.append((method, cube))
+        if len(tried) > 6:
+            break
+        # 用两个轮廓的可见拐角共同精修六个自由度。略过被遮住或近乎重合的投影角。
+        correspondences = _outline_matches(views, polygons, cube)
+
+        def residual(params):
+            xyz = center + params[:3] + local @ (cv2.Rodrigues(params[3:])[0] @ rotation).T
+            return np.concatenate([(v.project(xyz)[ids] - uv).ravel() for v, ids, uv in correspondences])
+
+        if method == "silhouette" and all(len(ids) >= 3 for _, ids, _ in correspondences):
+            fit = least_squares(residual, np.zeros(6), loss="soft_l1", f_scale=1.5, max_nfev=35)
+            fitted_center = center + fit.x[:3]
+            fitted_rotation = _upright_axes(cv2.Rodrigues(fit.x[3:])[0] @ rotation)
+            fitted_cube = fitted_center + local @ fitted_rotation.T
+            fitted_overlap = min(v.silhouette_iou(fitted_cube) for v in views)
+            if fit.success and fitted_overlap >= overlap:
+                center, rotation, cube, overlap = fitted_center, fitted_rotation, fitted_cube, fitted_overlap
+
+        if overlap < (MIN_CORNER_IOU if method == "corners" else MIN_SILHOUETTE_IOU):
+            continue
+        angle = _min_ray_angle_deg(views, cube)
+        error = max(v.boundary_error_px(cube) for v in views)
+        if angle < MIN_RAY_ANGLE_DEG or any(v.boundary_error_px(cube) > max(6., .10 * np.sqrt(v.observed_area))
+                                            for v in views):
+            continue
+        if method == "silhouette":
+            corner_error = _stereo_outline_error(_outline_matches(views, polygons, cube))
+            if corner_error is not None and corner_error > 4.:
+                continue
+        pose = cube_geometry(center, rotation, edge)
+        pose.update(method=method, silhouette_iou=overlap, max_outline_error_px=error,
+                    max_reprojection_error_px=error if corner_error is None else float(corner_error),
+                    min_ray_angle_deg=angle)
+        solutions.append((overlap, pose, cube))
+    if not solutions:
+        raise CubePoseNotFound("双视角三角测量失败：检查视差、物块完整轮廓及实际关节角")
+    solutions.sort(key=lambda s: -s[0])
+    best, pose, cube = solutions[0]
+    for score, _, other in solutions[1:]:
+        if best - score < .012 and np.linalg.norm(other[:, None] - cube, axis=2).min(axis=1).max() > .13 * edge:
+            raise CubePoseNotFound("双视角无法区分蓝块的倾斜方向")
+    corners = next((s for s in solutions if s[1]["method"] == "corners"), None)
+    silhouette = next((s for s in solutions if s[1]["method"] == "silhouette"), None)
+    if corners and silhouette:
+        chosen = silhouette if silhouette[0] >= corners[0] + MIN_SILHOUETTE_IOU_GAIN else corners
+        pose = chosen[1]
+        if pose["min_ray_angle_deg"] < COMPARE_BELOW_ANGLE_DEG:
+            pose = dict(pose, small_angle_comparison={
+                "corners_top_z_mm": corners[1]["top_z_mm"], "silhouette_top_z_mm": silhouette[1]["top_z_mm"],
+                "corners_iou": corners[0], "silhouette_iou": silhouette[0],
+            })
+    return pose
+
+
+def _render_compare_fallback(first, second, edge_mm, *, rim_masks=(None, None),
+                             valid_masks=(None, None), clutter_masks=(None, None),
+                             blue_masks=(None, None), pink_frame_3d=None, task=None, table_z=None):
+    from .render_compare import RenderView, solve_render_compare_pose
+
+    render_views = []
+    for (frame, contour, cam), rmask, vmask, cmask, bmask in zip(
+        (first, second), rim_masks, valid_masks, clutter_masks, blue_masks, strict=True
+    ):
+        if bmask is None:
+            bmask = np.zeros(frame.shape[:2], np.uint8)
+            cv2.drawContours(bmask, [np.asarray(contour, np.int32)], -1, 255, -1)
+        render_views.append(
+            RenderView.build(
+                frame,
+                bmask,
+                cam,
+                valid_mask=vmask,
+                clutter_mask=cmask,
+                pink_mask=rmask,
+                pink_frame_3d=pink_frame_3d,
+                task=task,
+                table_z=table_z,
+            )
+        )
+    return solve_render_compare_pose(
+        tuple(render_views),
+        edge_mm,
+        pink_frame_3d=pink_frame_3d,
+        table_z=table_z,
+        min_ray_angle_deg=MIN_RAY_ANGLE_DEG,
+        min_iou=MIN_CORNER_IOU,
+    )
+
+
+def triangulate_cube(first, second, edge_mm, *, support_plane=None, rim_masks=(None, None),
+                     valid_masks=(None, None), clutter_masks=(None, None), blue_masks=(None, None),
+                     exclude_masks=(None, None), prefer_render_compare: bool = False,
+                     pink_frame_3d=None, task=None, table_z=None):
     """每个视角输入 (原始 BGR 图, 框内蓝块轮廓, camera_at 返回的相机)，输出基座系位姿。"""
     if not np.isfinite(edge_mm) or edge_mm <= 0:
         raise ValueError("蓝块边长必须为正")
-    views = (_View.from_frame(*first), _View.from_frame(*second))
-    free = _free_cube_pose(views, edge_mm)
+    views = tuple(_View.from_frame(*view, rim_mask=mask)
+                  for view, mask in zip((first, second), rim_masks, strict=True))
+    has_clutter = any(
+        cmask is not None and int(np.count_nonzero(cmask)) >= max(250, int(0.08 * view.observed_area))
+        for cmask, view in zip(clutter_masks, views, strict=True)
+    )
+    has_finger_occlusion = False
+    render_valid_masks = list(valid_masks)
+    render_clutter_masks = list(clutter_masks)
+    for index, (emask, bmask, view) in enumerate(zip(exclude_masks, blue_masks, views, strict=True)):
+        if emask is None or not np.any(emask):
+            continue
+        near_fingers = cv2.dilate((emask > 0).astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+        if bmask is None:
+            bmask = np.zeros(emask.shape, np.uint8)
+            cv2.drawContours(bmask, [np.asarray(view.contour, np.int32)], -1, 255, -1)
+        if np.any(near_fingers & (bmask > 0)):
+            has_finger_occlusion = True
+        # 夹指遮挡在渲染时不计入轮廓误差，包括与粉框投影重合的区域。
+        valid = valid_masks[index]
+        clutter = clutter_masks[index]
+        if valid is not None:
+            render_valid_masks[index] = (valid > 0) & ~near_fingers
+        render_clutter_masks[index] = near_fingers if clutter is None else near_fingers | (clutter > 0)
+    rc_kwargs = dict(
+        rim_masks=rim_masks,
+        valid_masks=tuple(render_valid_masks),
+        clutter_masks=tuple(render_clutter_masks),
+        blue_masks=blue_masks,
+        pink_frame_3d=pink_frame_3d,
+        task=task,
+        table_z=table_z if table_z is not None else support_plane,
+    )
+    if has_clutter or has_finger_occlusion or prefer_render_compare:
+        # 检测到绿色等未知杂物紧邻遮挡蓝块时，直接优先走抗遮挡 6D 渲染对齐，避免传统凸包 IoU 被杂物推偏。
+        free = _render_compare_fallback(first, second, edge_mm, **rc_kwargs)
+        if free is None:
+            if has_finger_occlusion:
+                raise CubePoseNotFound("夹指遮挡下双视角无法唯一确定蓝块位姿")
+            free = _rigid_cube_pose(views, edge_mm)
+    else:
+        try:
+            free = _rigid_cube_pose(views, edge_mm)
+        except CubePoseNotFound:
+            free = _render_compare_fallback(first, second, edge_mm, **rc_kwargs)
+            if free is None:
+                raise
+        # 若传统角点解给出明显穿入桌面的物理非法高度（> 6 mm），用带桌面物理约束的 6D 渲染对齐复算。
+        if support_plane is None and table_z is not None:
+            verts = (
+                np.asarray(free["center_xyz_mm"], float)
+                + edge_mm * (UNIT_CORNERS @ np.asarray(free["rotation_base_from_cube"], float).T)
+            )
+            if float(verts[:, 2].min()) < float(table_z) - 6.0:
+                rc = _render_compare_fallback(first, second, edge_mm, **rc_kwargs)
+                if rc is not None:
+                    free = rc
     if support_plane is None:
         return free
     if not np.isfinite(support_plane):
         raise ValueError("已知支撑面高度必须为有限数")
+    if np.ptp(free["top_z_range_mm"]) > 5.0:
+        raise ValueError("蓝块顶面有明显高差，与 --on-table 的平放条件不符")
     raw_height = free["top_z_mm"] - support_plane
     if free["support_z_mm"] - support_plane > 5.0:
         raise ValueError(f"自由测高为 {raw_height:.1f} mm，蓝块可能垫高，请核查贴桌条件")
-    tabletop = _triangulate_silhouette(views, edge_mm, support_plane=support_plane)
+    tabletop = _fit_on_table(views, edge_mm, support_plane)
     if tabletop is None:
         raise ValueError(f"贴桌模型与双视角轮廓不符，自由测高为 {raw_height:.1f} mm")
     tabletop["free_top_z_mm"] = free["top_z_mm"]
     tabletop["free_method"] = free["method"]
+    yaw = np.deg2rad(tabletop["yaw_deg"])
+    rotation = cv2.Rodrigues(np.array([0., 0., yaw]))[0]
+    tabletop.update(cube_geometry(tabletop["center_xyz_mm"], rotation, edge_mm))
+    tabletop["support_z_mm"] = float(support_plane)
     return tabletop
-
-
-def _free_cube_pose(views, edge_mm):
-    matches = []
-    for (uv_a, xy_a), (uv_b, xy_b) in product(views[0].faces, views[1].faces):
-        # 两个视角都从上方观察水平顶面，沿轮廓的绕行方向一致，起始角点未知。
-        for shift in range(4):
-            match = _match(views, (uv_a, np.roll(uv_b, shift, axis=0)),
-                           (xy_a, np.roll(xy_b, shift, axis=0)), edge_mm)
-            if match is not None:
-                matches.append(match)
-    if matches:
-        matches.sort(key=lambda m: m[0])
-        best_score, best = matches[0]
-        for score, alternative in matches[1:]:
-            distance = np.linalg.norm(np.subtract(best["center_xyz_mm"], alternative["center_xyz_mm"]))
-            yaw_delta = abs((best["yaw_deg"] - alternative["yaw_deg"] + 45) % 90 - 45)
-            if score - best_score < 1. and (distance > 0.1 * edge_mm or yaw_delta > 10.):
-                raise ValueError("双视角角点对应存在多个位姿解")
-        if best["min_ray_angle_deg"] < COMPARE_BELOW_ANGLE_DEG:
-            silhouette = _triangulate_silhouette(views, edge_mm)
-            if silhouette is not None:
-                # 两条路径的像素误差定义不同。用同一对实拍轮廓、同一最差视图 IoU 比较。
-                gain = silhouette["silhouette_iou"] - best["silhouette_iou"]
-                chosen = silhouette if gain >= MIN_SILHOUETTE_IOU_GAIN else best
-                return dict(chosen, small_angle_comparison={
-                    "corners_top_z_mm": best["top_z_mm"],
-                    "silhouette_top_z_mm": silhouette["top_z_mm"],
-                    "corners_iou": best["silhouette_iou"],
-                    "silhouette_iou": silhouette["silhouette_iou"],
-                })
-        return best
-
-    fallback = _triangulate_silhouette(views, edge_mm)
-    if fallback is not None:
-        return fallback
-    raise ValueError("双视角三角测量失败：检查视差、角点可见性和两次拍摄时的实际关节角")

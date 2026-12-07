@@ -4,8 +4,9 @@ import cv2
 import numpy as np
 
 from kaola_vision.contour_localization import clean_mask, locate_color
-from kaola_vision.hsv_segmentation import segment_colors
-from kaola_vision.triangulation import MIN_RAY_ANGLE_DEG
+from kaola_vision.hsv_segmentation import color_exclusion_mask, segment_colors
+from kaola_vision.pipeline import analyze_frame
+from kaola_vision.triangulation import CubeContourNotFound, MIN_RAY_ANGLE_DEG, full_cube_contour
 
 from .geometry import ClippedFrameError, frame_pose_3d, pixel_to_base, touches_image_border, validate_path
 from .wrist import camera_at
@@ -13,19 +14,47 @@ from .wrist import camera_at
 MAX_REOBSERVATIONS = 3
 
 
-def _frame_outline(frame, color, cfg, camera):
+def _frame_outline(frame, color, cfg, camera, seg_model=None):
     """输出用于预测视野的四角。仅剩裁切边段时用边长估计画面外的范围。"""
     task = cfg["stage1_task"]
     vision = cfg.get("vision")
-    mask = segment_colors(frame, vision, colors=(color,))[color]
-    result = locate_color(mask, color, vision)
+    if color == "blue":
+        selected = analyze_frame(frame, vision, colors=("pink", "blue"), seg_model=seg_model)[2]["blue"].contour
+        if selected is None:
+            return None
+        try:
+            contour = full_cube_contour(frame, selected, vision, allow_clipped=True, seg_model=seg_model)
+        except CubeContourNotFound:
+            return None
+        edge = float(task.get("cube_edge_mm", 40.))
+        z = cfg["geometry"]["table_z_mm"] + edge / 2
+        return _image_extent(contour, edge, z, camera)
+
+    segment = segment_colors if seg_model is None else seg_model.segment_colors
+    pink_colors = ("pink", "orange", "blue") if (vision and "orange" in vision) else ("pink", "blue")
+    masks = segment(frame, vision, colors=pink_colors if color == "pink" else (color,))
+    mask = masks[color]
+    pink_instances = (
+        seg_model.segment_instances(frame, vision, "pink")
+        if color == "pink" and seg_model is not None and hasattr(seg_model, "segment_instances")
+        else None
+    )
+    result = locate_color(
+        mask,
+        color,
+        vision,
+        blue_mask=masks.get("blue"),
+        frame=frame,
+        orange_mask=masks.get("orange"),
+        instance_masks=pink_instances,
+    )
     contour = result.contour
     if contour is None:
         if result.candidate_count != 0:
             return None
         contours, _ = cv2.findContours(clean_mask(mask), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         fragments = [c for c in contours if cv2.contourArea(c) > .001 * mask.size
-                     and touches_image_border(c, camera["image_size"])]
+                     and (color == "pink" or touches_image_border(c, camera["image_size"]))]
         if len(fragments) != 1:
             return None
         contour = fragments[0]
@@ -46,8 +75,13 @@ def _frame_outline(frame, color, cfg, camera):
             return np.column_stack((xy, np.full(4, table + height)))
 
     # 稀疏边段只用于选视角。依据触及的画面边界，向外扩展一个预计可见边长。
-    if not touches_image_border(contour, camera["image_size"]):
+    if color != "pink" and not touches_image_border(contour, camera["image_size"]):
         return None
+    return _image_extent(contour, side, z, camera)
+
+
+def _image_extent(contour, side, z, camera):
+    """只用于选视角：按实物尺寸在触边方向补足包围框，再反投影到估计高度。"""
     x, y, w, h = cv2.boundingRect(contour)
     lower = np.array([x, y], float)
     upper = lower + [w - 1, h - 1]
@@ -59,8 +93,11 @@ def _frame_outline(frame, color, cfg, camera):
         return None
     span = np.ptp(projected, axis=0)
     extension = np.maximum(.25 * span, span - (upper - lower))
-    lower -= extension * (lower <= 1)
-    upper += extension * (upper >= limit - 1)
+    low_edge, high_edge = lower <= 1, upper >= limit - 1
+    hidden = np.maximum(0., span - (upper - lower))
+    both_sides = .5 * hidden * ~(low_edge | high_edge)
+    lower -= extension * low_edge + both_sides
+    upper += extension * high_edge + both_sides
     u0, v0 = lower
     u1, v1 = upper
     return np.array([pixel_to_base(uv, z, camera, camera["image_size"], allow_outside=True)
@@ -79,20 +116,24 @@ def _camera_origin(camera):
     return -cv2.Rodrigues(camera["rvec"])[0].T @ camera["t_mm"]
 
 
-def frame_recovery_targets(frame, cfg, joints, color, keep_colors):
+def frame_recovery_targets(frame, cfg, joints, color, keep_colors, *, seg_model=None):
     """从一次停稳观测估计缺边框和仍需保留在视野内的框。"""
     camera = camera_at(cfg, joints)
     if list(frame.shape[1::-1]) != list(camera["image_size"]):
         return None
-    outline = _frame_outline(frame, color, cfg, camera)
+    outline = _frame_outline(frame, color, cfg, camera, seg_model)
+    if outline is None and color == "blue":
+        # 无法唯一对应蓝色碎片时，用粉框定位搜索区域，避免追随同色夹爪。
+        color = "pink"
+        outline = _frame_outline(frame, color, cfg, camera, seg_model)
     if outline is None:
         return None
-    keep = [_frame_outline(frame, name, cfg, camera) for name in keep_colors if name != color]
+    keep = [_frame_outline(frame, name, cfg, camera, seg_model) for name in keep_colors if name != color]
     return outline, [other for other in keep if other is not None]
 
 
 def choose_recovery_joints(cfg, current, bounds, targets, visited, *, first_q=None, target_xyz=None,
-                           return_to=None):
+                           return_to=None, required_color=None):
     """用腕部相机投影选可见边界更多的高位，输出可直接从当前姿态插值到达的关节角。"""
     outline, keep = targets
     fractions = np.linspace(0., 1., 21)[1:]
@@ -106,11 +147,20 @@ def choose_recovery_joints(cfg, current, bounds, targets, visited, *, first_q=No
         return_to = first_q
     first_origin = _camera_origin(camera_at(cfg, first_q)) if first_q is not None else None
 
+    finger_distance = None
+    if required_color == "blue":
+        excluded = color_exclusion_mask((height, width), (cfg.get("vision") or {}).get("blue"))
+        if excluded is not None:
+            finger_distance = cv2.distanceTransform(cv2.bitwise_not(excluded), cv2.DIST_L2, 3)
+
     def visibility(camera):
         uv = _project(samples, camera)
         if uv is None:
             return None
         margin = np.minimum(uv, size - 1 - uv).min(axis=1).reshape(len(all_edges), -1)
+        if finger_distance is not None:
+            pixels = np.rint(np.clip(uv[:margin.shape[1]], 0, size - 1)).astype(int)
+            margin[0] = np.minimum(margin[0], finger_distance[pixels[:, 1], pixels[:, 0]])
         visible = np.clip(margin / 18., 0., 1.).mean(axis=1)
         return visible, margin[0].min()
 
@@ -143,6 +193,8 @@ def choose_recovery_joints(cfg, current, bounds, targets, visited, *, first_q=No
                 if predicted is None:
                     continue
                 visible, margin = predicted
+                if required_color is not None and margin < 10.:
+                    continue
                 if visible[0] < .55 or np.any(visible[1:] < .50):
                     continue
                 if baseline is not None and baseline[0][0] < .98 and visible[0] < baseline[0][0] + .02:

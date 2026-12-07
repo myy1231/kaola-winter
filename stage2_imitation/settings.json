@@ -1,0 +1,15 @@
+{
+  "leader_port": null,
+  "leader_id": null,
+  "follower_port": null,
+  "follower_id": null,
+  "safety_config": "../config/local.json",
+  "max_relative_target": null,
+  "camera": null,
+  "width": null,
+  "height": null,
+  "fps": null,
+  "episode_seconds": null,
+  "reset_seconds": 60,
+  "task": "Pick up the blue block and place it inside the red frame."
+}

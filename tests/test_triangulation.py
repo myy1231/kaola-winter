@@ -13,6 +13,7 @@ import numpy as np
 
 from kaola_arm.feedback import refine_stage1_pick
 from kaola_arm.geometry import forward, joint_bounds, load_camera, model_mapping
+from kaola_arm.grasp_collision import GraspCollisionScene
 from kaola_arm.follower import capture_second_view, choose_second_view_joints
 import run_pick_place
 from kaola_arm.perception import check_observation_frame, detect_stage1_scene
@@ -212,6 +213,36 @@ class TriangulationTests(unittest.TestCase):
         self.assertAlmostEqual(forward(refined["pick_work"] * sign + offset, open_tcp)[2, 3],
                                support + 19., delta=2.)
 
+    def test_open_tcp_offset_shifts_entry_but_keeps_closed_tcp_centered(self):
+        g = self.cfg["geometry"]
+        sign, offset = model_mapping(g)
+        tcp = np.array(g["tcp_offset_mm"])
+        pink = {"center_xy_mm": [312., 0.], "angle_deg": 0.}
+        orange = {"center_xy_mm": [312., -135.], "angle_deg": 0.}
+        support = g["table_z_mm"] + 20.
+        center = [*pink["center_xy_mm"], support + self.cfg["stage1_task"]["cube_edge_mm"] / 2.]
+        rotation = np.eye(3)
+        cube = dict(pink, center_xyz_mm=center, support_z_mm=support, yaw_deg=0., rotation_base_from_cube=rotation)
+        pick_poses = []
+        for delta_x in (-5., -8.):
+            self.cfg["gripper_ticks"]["open_tcp_offset_delta_mm"] = [delta_x, 0., 0.]
+            steps = make_plan(self.cfg, {}, self.cfg["image_size"], cube_pose_3d=cube, target_frame_3d=orange)
+            pick = next(s for s in steps if s.waypoint == "pick_work" and not s.holding)
+            place = next(s for s in steps if s.waypoint == "place_work" and s.holding)
+            pick_poses.append(forward(pick.joints * sign + offset, tcp))
+            place_xyz = forward(place.joints * sign + offset, tcp)[:3, 3]
+            self.assertLess(np.linalg.norm(place_xyz[:2] - orange["center_xy_mm"]), 1.5)
+            self.assertAlmostEqual(place_xyz[2], g["place"]["work_z_mm"], delta=2.)
+
+            collision = GraspCollisionScene(self.cfg, pink, orange, center, rotation)
+            collision.validate(steps)
+            placed_cube = collision.data.qpos[collision.cube_q:collision.cube_q + 3] * 1000.
+            self.assertLess(np.linalg.norm(placed_cube[:2] - orange["center_xy_mm"]), 1.5)
+
+        pick_5, pick_8 = pick_poses
+        shift_in_tool = pick_5[:3, :3].T @ (pick_8[:3, 3] - pick_5[:3, 3])
+        np.testing.assert_allclose(shift_in_tool, [3., 0., 0.], atol=.5)
+
     def test_second_capture_uses_actual_pose_and_returns(self):
         # 第二视角实测关节和命令相差 1°，三角测量必须使用实测位姿。
         actual = self.second.copy()
@@ -240,7 +271,7 @@ class TriangulationTests(unittest.TestCase):
         frames = [raised_scene(cam, 17.6, 40., 27.) for cam in cameras]
         for command in (["measure"], ["run"], ["run", "--open-loop"]):
             with self.subTest(command=command), ExitStack() as stack:
-                stack.enter_context(patch.object(sys, "argv", ["run_pick_place", *command]))
+                stack.enter_context(patch.object(sys, "argv", ["run_pick_place", *command, "--no-seg"]))
                 stack.enter_context(redirect_stdout(StringIO()))
                 def mock_call(name, **kwargs):
                     return stack.enter_context(patch.object(run_pick_place, name, **kwargs))
@@ -268,7 +299,7 @@ class TriangulationTests(unittest.TestCase):
         frames = [raised_scene(cam, 17.6, 40., 27.) for cam in self.cameras]
         with TemporaryDirectory() as temp, ExitStack() as stack:
             dest = Path(temp) / "capture"
-            argv = ["run_pick_place", "measure", "--on-table", "--save-pair", str(dest)]
+            argv = ["run_pick_place", "measure", "--on-table", "--no-seg", "--save-pair", str(dest)]
             stack.enter_context(patch.object(sys, "argv", argv))
             stack.enter_context(redirect_stdout(StringIO()))
             err = stack.enter_context(redirect_stderr(StringIO()))

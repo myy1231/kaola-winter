@@ -4,3 +4,5 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 /outputs/task1-so101-runs/
+/outputs/yolo-pose/
+/outputs/yolo-seg/

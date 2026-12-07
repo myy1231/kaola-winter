@@ -20,6 +20,15 @@
     82.0,
     -90.46
   ],
+  "park_rest_deg": [
+    -12.5,
+    -108.0,
+    96.3,
+    77.5,
+    -90.7
+  ],
+  "park_tolerance_deg": 10.0,
+  "park_rest_tolerance_deg": 10.0,
   "park_gripper": 5.0,
   "joint_min_deg": [
     -110.0,
@@ -52,7 +61,7 @@
     ],
     "min_holding_load": 35,
     "open_tcp_offset_delta_mm": [
-      -5.0,
+      -8.0,
       0.0,
       0.0
     ]
@@ -91,6 +100,14 @@
       [16, -12, 0, 0, 0]
     ],
     "second_view_pan_offset_deg": 18.0,
+    "second_view_wide_offsets_deg": [
+      [28.0, 18.0, -14.0, -8.0, 0.0],
+      [-28.0, 18.0, -14.0, -8.0, 0.0],
+      [34.0, 24.0, -20.0, -12.0, 0.0],
+      [-34.0, 24.0, -20.0, -12.0, 0.0],
+      [22.0, 14.0, -10.0, -6.0, 0.0],
+      [-22.0, 14.0, -10.0, -6.0, 0.0]
+    ],
     "height_reference": "pink_frame",
     "note": "粉色框与橙色框的桌面位置不固定，每次运行均在观察位由相机动态识别；此处仅保存不变的尺寸与颜色规则。",
     "source_frame_color": "pink",
@@ -181,6 +198,7 @@
   "camera_fourcc": "YUYV",
   "camera_warmup_frames": 5,
   "vision": {
+    "seg_weights": "../outputs/yolo-seg/training/task1-seg/weights/best.pt",
     "blue": {
       "roi": null,
       "min_area_fraction": 0.002,

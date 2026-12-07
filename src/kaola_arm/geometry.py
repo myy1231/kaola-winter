@@ -314,6 +314,10 @@ def topdown_pose(
     tcp_offset_mm=None,
     bounds=None,
     seed=None,
+    closing_axis=None,
+    anisotropy: float | None = None,
+    anisotropy_threshold: float = 2.0,
+    neutral_roll_deg: float = -90.0,
 ):
     """求解“近似俯视进给 + 第 5 轴自动对齐目标侧面”的五轴逆运动学解。
 
@@ -326,6 +330,9 @@ def topdown_pose(
        与数据线始终位于夹爪上方，不会翻转到夹爪下方撞击桌面；
     4. 支持传入 open_tcp（例如沿工具 -X 偏置 -5 mm），补偿 SO-101 单侧活动指的不对称开口，
        下探时让固定指与蓝块留出安全间隙，闭爪时活动指仅轻推约 5 mm 即平贴锁紧。
+
+    提供 anisotropy 且未指定 closing_axis 时，target_yaw_deg 表示物体主轴。
+    主轴明显时沿短轴夹持，否则保持种子或默认的 wrist_roll。
     """
     g = cfg["geometry"]
     target = vector(target_xyz_mm, 3, "目标基座坐标 mm")
@@ -357,14 +364,45 @@ def topdown_pose(
     # 期望夹爪进给方向：以竖直向下 [0, 0, -1] 为主，向外沿径向微倾 tilt_deg。
     z_des = np.sin(np.deg2rad(tilt_deg)) * radial + np.cos(np.deg2rad(tilt_deg)) * np.array([0.0, 0.0, -1.0])
 
-    # 在 4 个 90° 对称侧面朝向中寻找误差合格且第 5 轴最接近自然朝向（或上一路点）的解。
-    best = None
     default_seed = np.array([np.rad2deg(np.arctan2(target[1], target[0])), 10.0, 20.0, 45.0, -90.0])
     seed_margin = np.minimum(1.0, (high - low) * 0.25)
     start_seed = np.clip(default_seed if seed is None else np.asarray(seed, float), low + seed_margin, high - seed_margin)
+    unreachable = f"俯视 IK 无法到达 ({target[0]:.1f}, {target[1]:.1f}, {target[2]:.1f}) mm（倾角 {tilt_deg}°）"
 
-    for cand_yaw in (target_yaw_deg, target_yaw_deg + 90.0, target_yaw_deg - 90.0, target_yaw_deg + 180.0):
-        x_raw = np.array([np.cos(np.deg2rad(cand_yaw)), np.sin(np.deg2rad(cand_yaw)), 0.0])
+    if anisotropy is not None and closing_axis is None:
+        if not (np.isfinite(anisotropy) and anisotropy >= 0):
+            raise ValueError("anisotropy 需要为有限非负数")
+        if not (np.isfinite(anisotropy_threshold) and anisotropy_threshold > 0):
+            raise ValueError("anisotropy_threshold 需要为有限正数")
+        if anisotropy < anisotropy_threshold:
+            fixed_roll = float(np.clip(start_seed[4] if seed is not None else neutral_roll_deg, low[4], high[4]))
+
+            def residual4(q4):
+                pose = forward(np.r_[q4, fixed_roll] * sign + offset, tcp)
+                return np.r_[
+                    (pose[:3, 3] - target) / pos_tol,
+                    (pose[:3, 2] - z_des) / np.deg2rad(tilt_tol),
+                ]
+
+            fit4 = least_squares(residual4, start_seed[:4], bounds=(low[:4], high[:4]), max_nfev=300)
+            q5 = np.r_[fit4.x, fixed_roll]
+            pose = forward(q5 * sign + offset, tcp)
+            pos_err = float(np.linalg.norm(pose[:3, 3] - target))
+            z_err = float(np.rad2deg(np.arccos(np.clip(pose[:3, 2] @ z_des, -1.0, 1.0))))
+            if fit4.success and pos_err <= pos_tol and z_err <= tilt_tol:
+                return q5, float(target_yaw_deg)
+            raise ValueError(unreachable)
+        yaws = (target_yaw_deg + 90.0, target_yaw_deg - 90.0)
+    elif closing_axis is not None:
+        yaws = (target_yaw_deg,)
+    else:
+        # 在 4 个 90° 对称侧面朝向中寻找误差合格且第 5 轴最接近自然朝向（或上一路点）的解。
+        yaws = (target_yaw_deg, target_yaw_deg + 90.0, target_yaw_deg - 90.0, target_yaw_deg + 180.0)
+
+    best = None
+    for cand_yaw in yaws:
+        x_raw = (vector(closing_axis, 3, "夹持面法向") if closing_axis is not None else
+                 np.array([np.cos(np.deg2rad(cand_yaw)), np.sin(np.deg2rad(cand_yaw)), 0.0]))
         # 将期望闭合方向投影到与 z_des 垂直的平面内，保证目标旋转矩阵正交。
         x_des = x_raw - (x_raw @ z_des) * z_des
         if np.linalg.norm(x_des) < 1e-3:
@@ -390,7 +428,7 @@ def topdown_pose(
                 best = (cost, fit.x.copy(), cand_yaw)
 
     if best is None:
-        raise ValueError(f"俯视 IK 无法到达 ({target[0]:.1f}, {target[1]:.1f}, {target[2]:.1f}) mm（倾角 {tilt_deg}°）")
+        raise ValueError(unreachable)
     return best[1], best[2]
 
 

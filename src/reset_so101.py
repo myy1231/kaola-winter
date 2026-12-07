@@ -21,11 +21,12 @@ from kaola_arm.follower import (
     checked_pose,
     configure_position_control,
     motor_snapshot,
+    plan_startup_lift,
     quantized_goal,
     read_joint_bounds,
     session,
 )
-from kaola_arm.geometry import check_joint_pose, forward, load_camera, model_mapping, park_bounds, validate_path
+from kaola_arm.geometry import check_joint_pose, forward, joint_bounds, load_camera, model_mapping, park_bounds, validate_path
 from kaola_arm.planning import JOINTS, MOTORS, vector
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -101,6 +102,15 @@ def _read_torque_flags(robot):
     return {m: int(robot.bus.read("Torque_Enable", m, normalize=False)) for m in MOTORS}
 
 
+def _report_startup_check(cfg, current, hardware_bounds):
+    if "observation_offsets_deg" not in (cfg.get("stage1_task") or {}):
+        return
+    try:
+        plan_startup_lift(cfg, current[:5], joint_bounds(cfg, hardware_bounds), hardware_bounds)
+    except ValueError as error:
+        print(f"卸力后的姿态无法直接启动抓放：{error}", file=sys.stderr)
+
+
 def _prepare_for_motion(robot, bounds, torque_flags):
     """保持已上电关节不掉臂；若关节尚未上电，则在当前位平滑配置并上电。"""
     bus = robot.bus
@@ -108,11 +118,11 @@ def _prepare_for_motion(robot, bounds, torque_flags):
     checked_pose(current, bounds, "当前关节姿态")
     _check_health(robot, check_load=False)
 
-    arm_ready = all(
-        bus.read("Operating_Mode", m, normalize=False) == 0 and torque_flags[m] == 1
-        for m in JOINTS
-    )
+    modes = {m: int(bus.read("Operating_Mode", m, normalize=False)) for m in JOINTS}
+    arm_ready = all(modes[m] == 0 and torque_flags[m] == 1 for m in JOINTS)
     if not arm_ready:
+        if any(torque_flags[m] == 1 for m in JOINTS):
+            raise RuntimeError("机械臂处于部分上电或非位置模式状态，禁止自动全轴卸力重配，请先托住机械臂再处理")
         configure_position_control(robot, lambda pose: checked_pose(pose, bounds, "当前关节姿态"))
     for m in JOINTS:
         bus.write("Acceleration", m, PARK_ACCEL)
@@ -171,6 +181,10 @@ def _move_smooth(robot, name, target_joints, target_gripper, cfg, bounds):
         if settled >= 4:
             return
         time.sleep(0.05)
+
+    final_actual = last_actual if last_actual is not None else checked_pose(motor_snapshot(robot)[0], bounds, "当前关节反馈")
+    max_err = float(np.max(np.abs(final_actual[:5] - target[:5])))
+    raise RuntimeError(f"{name} 超时未停稳（最大偏差 {max_err:.2f}°，容差 3.0°），已停止卸力")
 
 
 def _soft_disable_torque(robot):
@@ -262,6 +276,14 @@ def main():
                   "夹爪:", round(target_gripper, 2))
 
             arm_torqued = any(torque_flags[m] == 1 for m in JOINTS)
+            if not args.dry_run and not args.force and not arm_torqued:
+                if torque_flags["gripper"] == 1:
+                    robot.bus.write("Torque_Enable", "gripper", 0, num_retry=3)
+                    current, _ = motor_snapshot(robot)
+                print("机械臂五轴已处于卸力状态（Torque_Enable=0），无需通电动作，可直接安全断电。")
+                _report_startup_check(cfg, current, hw_bounds)
+                return
+
             waypoints = build_park_waypoints(cfg, current, target_joints, target_gripper, bounds)
             for idx, (name, q, g) in enumerate(waypoints, 1):
                 print(f"  阶段 {idx}: {name} -> {[round(float(x), 2) for x in q]}  夹爪={g:.1f}  (TCP_Z={_tcp_z_mm(cfg, q):.1f} mm)")
@@ -270,15 +292,8 @@ def main():
                 print("dry-run 校验通过：路径无碰撞风险且满足 EEPROM 限位（未驱动机械臂）。")
                 return
 
-            if not arm_torqued and not args.force:
-                if torque_flags["gripper"] == 1:
-                    robot.bus.write("Torque_Enable", "gripper", 0, num_retry=3)
-                print("机械臂五轴已处于卸力状态（Torque_Enable=0），无需通电动作，可直接安全断电。")
-                print("如需强制归位到停靠位，请使用：reset-so101 --force")
-                return
-
-            _prepare_for_motion(robot, bounds, torque_flags)
             try:
+                _prepare_for_motion(robot, bounds, torque_flags)
                 for name, q, g in waypoints:
                     print(f"执行：{name} ...", flush=True)
                     _move_smooth(robot, name, q, g, cfg, bounds)
@@ -293,6 +308,7 @@ def main():
             print("最终姿态 (°):", [round(float(x), 2) for x in final_pose[:5]],
                   "夹爪:", round(float(final_pose[5]), 2))
             print("安全归位完成：六轴已全部卸力（Torque_Enable=0），现在可以安全断开机械臂电源。")
+            _report_startup_check(cfg, final_pose, hw_bounds)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
         parser.exit(1, f"归位停止：{error}\n")
 
