@@ -1380,9 +1380,22 @@ class RealKaolaBackend:
 
                 # 解析目标落点（支持 in / near / on 或显式 target_pose）
                 target_pose = req.get("target_pose")
+                pink_frame_3d = scene.get("pink_frame_3d")
+                orange_frame_3d = scene.get("orange_frame_3d")
                 region_key = target_region.replace("_frame", "") + "_frame_3d"
                 target_frame_3d = scene.get(region_key)
-                source_frame_3d = scene.get("pink_frame_3d") if target_region != "pink_frame" else scene.get("orange_frame_3d")
+                source_frame_3d = pink_frame_3d if target_region != "pink_frame" else orange_frame_3d
+
+                # 判断蓝块当前是否位于粉色框内（仅在标准“粉框→橙框”路径上启用依赖粉框掩膜的 stage1 悬停精修与复检）
+                cube_xy = cube_3d["center_xy_mm"]
+                in_pink_frame = (
+                    pink_frame_3d is not None
+                    and math.hypot(
+                        cube_xy[0] - pink_frame_3d["center_xy_mm"][0],
+                        cube_xy[1] - pink_frame_3d["center_xy_mm"][1],
+                    )
+                    <= 65.0
+                )
 
                 if target_pose is not None:
                     place_target_3d = {
@@ -1396,7 +1409,11 @@ class RealKaolaBackend:
                 elif relation == "near":
                     task = self.cfg.get("stage1_task") or {}
                     ws_poly = (self.cfg.get("geometry") or {}).get("workspace_xy_mm") or DEFAULT_WORKSPACE_XY_MM
-                    avoid = [tuple(source_frame_3d["center_xy_mm"])] if source_frame_3d is not None else []
+                    avoid = [
+                        tuple(f["center_xy_mm"])
+                        for f in (pink_frame_3d, orange_frame_3d)
+                        if f is not None and f is not target_frame_3d
+                    ]
                     place_target_3d = compute_near_target_frame(
                         target_frame_3d,
                         ws_poly,
@@ -1407,7 +1424,14 @@ class RealKaolaBackend:
                     run_frame_verify = False
                 else:
                     place_target_3d = target_frame_3d
-                    run_frame_verify = use_hover_feedback and target_region == "orange_frame"
+                    run_frame_verify = use_hover_feedback and in_pink_frame and target_region == "orange_frame"
+
+                # 碰撞场景必须始终按桌面上真实存在的粉/橙实体框建墙，绝不把 near 空桌面落点当成实体方框
+                collision_frames = (
+                    (pink_frame_3d, orange_frame_3d)
+                    if (pink_frame_3d is not None and orange_frame_3d is not None)
+                    else None
+                )
 
                 on_stage("规划无碰抓放轨迹（MuJoCo 校验）", 0.22)
                 q_obs = np.asarray(scene["joints_deg"], dtype=float)
@@ -1418,7 +1442,8 @@ class RealKaolaBackend:
                     bounds=self._bounds,
                     cube_pose_3d=cube_3d,
                     target_frame_3d=place_target_3d,
-                    source_frame_3d=source_frame_3d,
+                    source_frame_3d=source_frame_3d if collision_frames is None else None,
+                    collision_frames=collision_frames,
                 )
                 validate_path(self.cfg, q_obs, steps[0].joints, label="观察位到起点", bounds=self._bounds)
 

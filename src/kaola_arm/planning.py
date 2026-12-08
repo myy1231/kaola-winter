@@ -66,7 +66,7 @@ def _stage1_steps(home, opened, closed, pick, place):
         Step("返回观察位", home, opened, direction=""),
     ]
 def make_plan(cfg, centers, image_size, *, bounds=None, cube_pose_3d=None, target_frame_3d=None,
-              source_frame_3d=None, current_hover=None):
+              source_frame_3d=None, current_hover=None, collision_frames=None):
     """整条路径经桌面净空与关节限位预检后才交给执行层，夹爪使用 LeRobot 的 0–100 开度。"""
     from .geometry import check_joint_pose, geometry_poses, joint_bounds, validate_path
 
@@ -75,10 +75,18 @@ def make_plan(cfg, centers, image_size, *, bounds=None, cube_pose_3d=None, targe
         raise ValueError(f"实际分辨率 {image_size} 与标定分辨率 {size} 不一致")
     bounds = joint_bounds(cfg) if bounds is None else bounds
 
-    # 第一阶段新模式：使用动态识别的 3D 蓝块位姿 + 动态橙色框中心进行俯视规划。
+    # 第一阶段新模式：使用动态识别的 3D 蓝块位姿 + 动态目标中心进行俯视规划。
     if cfg.get("stage1_task") and cube_pose_3d is not None and target_frame_3d is not None:
         from .grasp import plan_grasp
-        return plan_grasp(cfg, cube_pose_3d, target_frame_3d, bounds, source=source_frame_3d, hover=current_hover)
+        return plan_grasp(
+            cfg,
+            cube_pose_3d,
+            target_frame_3d,
+            bounds,
+            source=source_frame_3d,
+            hover=current_hover,
+            collision_frames=collision_frames,
+        )
 
     # 兼容旧版双色（blue / red）或单点像素几何规划（含既有单元测试）。
     home = check_joint_pose(cfg["home_deg"], bounds, "home_deg")
