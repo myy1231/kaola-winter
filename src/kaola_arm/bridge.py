@@ -1379,7 +1379,7 @@ class RealKaolaBackend:
                         feedback=run_frame_verify,
                         observation_joints=q_obs,
                         bounds=self._bounds,
-                        measured_cube=cube_3d if not single_view else None,
+                        measured_cube=cube_3d,
                         source_frame=source_frame_3d,
                         target_frame=place_target_3d,
                         seg_model=self._seg_model,

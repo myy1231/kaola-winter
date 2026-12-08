@@ -416,6 +416,20 @@ class TriangulationTests(unittest.TestCase):
             cube_edge = detect_stage1_scene(a_img, self.cfg, self.cameras[0], second_view=(b_img, self.cameras[1]))["blue_cube_3d"]
             np.testing.assert_allclose(cube_edge["center_xyz_mm"], [312., dy, table_z + 60.], atol=2.5)
 
+    def test_single_view_hover_uses_table_height_with_coarse_cube(self):
+        table_z = self.cfg["geometry"]["table_z_mm"]
+        frame = raised_scene(self.cameras[1], table_z, 40., 20.)
+        coarse_cube = {"center_xy_mm": [312., 0.], "yaw_deg": 20., "iou": 0.95}
+        with (
+            patch("kaola_vision.pipeline.fit_cube_pose_3d", return_value=coarse_cube) as fit,
+            patch("kaola_vision.triangulation.full_cube_contour") as full_contour,
+        ):
+            refined = refine_stage1_pick(self.cfg, self.second, frame, measured_cube=coarse_cube)
+        self.assertEqual(fit.call_args.args[2], table_z)
+        self.assertIsNone(fit.call_args.kwargs["prior_pose"])
+        full_contour.assert_not_called()
+        self.assertIn("pick_work", refined)
+
     def test_full_cube_contour_handles_concave_seed_and_hover_clamps_negative_support(self):
         """非凸种子轮廓（质心在轮廓外）仍可找回完整蓝块；悬停精修对小幅负支撑高误差应钳位到桌面。"""
         frame = np.full((720, 1280, 3), (175, 190, 200), np.uint8)
