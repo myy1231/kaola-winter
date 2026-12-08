@@ -1406,6 +1406,12 @@ class RealKaolaBackend:
                     self._state = "fault"
                 else:
                     self._state = "idle"
+                    if retryable and not self._estop_event.is_set():
+                        try:
+                            on_stage("异常安全退回高位观察位", 0.95)
+                            self.reset(clear_estop=False, go_home=True)
+                        except Exception as ret_exc:  # noqa: BLE001
+                            _LOGGER.warning("异常后退回观察位失败: %s", ret_exc)
                 self._stage_label = f"失败: {code}"
                 return {
                     "success": False,
