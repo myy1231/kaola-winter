@@ -844,6 +844,38 @@ class MockKaolaBackend:
 # ---------------------------------------------------------------------------
 
 
+class _LockedCamera:
+    """串行化底层摄像头 grab/read 调用，避免运动中推流与闭环视觉测量并发争抢缓冲帧。"""
+
+    def __init__(self, cam: Any) -> None:
+        self._cam = cam
+        self._lock = threading.Lock()
+
+    def get(self, prop_id: int) -> float:
+        with self._lock:
+            return float(self._cam.get(prop_id))
+
+    def grab(self) -> bool:
+        with self._lock:
+            return bool(self._cam.grab())
+
+    def read(self) -> tuple[bool, Any]:
+        with self._lock:
+            return self._cam.read()
+
+    def try_read(self) -> tuple[bool, Any]:
+        if not self._lock.acquire(blocking=False):
+            return False, None
+        try:
+            return self._cam.read()
+        finally:
+            self._lock.release()
+
+    def release(self) -> None:
+        with self._lock:
+            self._cam.release()
+
+
 class RealKaolaBackend:
     """常驻保活 SO-101 串口与腕部摄像头，复用 kaola_arm 全套安全控制链路。"""
 
@@ -898,7 +930,7 @@ class RealKaolaBackend:
                 self._seg_model = SegModel(Path(weights), device=seg_device)
 
         self._cam_cm = camera_session(self.cfg)
-        self._cam = self._cam_cm.__enter__()
+        self._cam = _LockedCamera(self._cam_cm.__enter__())
         try:
             self._robot_cm = session(self.cfg)
             self._robot = self._robot_cm.__enter__()
@@ -928,16 +960,12 @@ class RealKaolaBackend:
             self._cached_max_load = max(loads) if loads else 0.0
 
     def get_latest_jpeg(self, quality: int = 85) -> bytes:
-        # 若机械臂当前空闲，顺手抓取一帧最新腕部画面；执行中直接返回缓存帧，避免与控制流程抢摄像头
-        if self._lock.acquire(blocking=False):
-            try:
-                ok, frame = self._cam.read()
-                if ok and frame is not None:
-                    self._latest_jpeg = encode_bgr_to_jpeg(frame, quality=quality)
-            except Exception as exc:  # noqa: BLE001
-                _LOGGER.debug("抓取实时预览帧跳过: %s", exc)
-            finally:
-                self._lock.release()
+        try:
+            ok, frame = self._cam.try_read()
+            if ok and frame is not None:
+                self._latest_jpeg = encode_bgr_to_jpeg(frame, quality=quality)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("抓取实时预览帧跳过: %s", exc)
         return self._latest_jpeg
 
     def health(self, active_task_id: str | None = None) -> dict[str, Any]:
