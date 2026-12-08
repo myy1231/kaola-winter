@@ -1709,9 +1709,11 @@ class KaolaBridgeServer:
         self._httpd.serve_forever(poll_interval=0.2)
         return self.address
 
-    def stop(self) -> None:
+    def stop(self, *, wait_for_http: bool = True) -> None:
+        """Close the listener and backend. Skip shutdown after a blocking start has exited."""
         if self._httpd is not None:
-            self._httpd.shutdown()
+            if wait_for_http:
+                self._httpd.shutdown()
             self._httpd.server_close()
             self._httpd = None
         if self._serve_thread is not None:

@@ -53,30 +53,28 @@ def main() -> int:
     server = KaolaBridgeServer(backend, host=args.host, port=args.port, token=args.token)
 
     def _handle_sig(_signum, _frame):
-        print("\n收到退出信号，正在安全关闭桥接服务...", flush=True)
-        server.stop()
-        raise SystemExit(0)
+        raise KeyboardInterrupt
 
-    signal.signal(signal.SIGINT, _handle_sig)
-    if hasattr(signal, "SIGTERM"):
-        signal.signal(signal.SIGTERM, _handle_sig)
-
-    print(
-        f"[kaola-bridge] 启动成功 | mode={backend.mode} | listen=http://{args.host}:{args.port} "
-        f"| auth={'enabled' if args.token else 'disabled'}",
-        flush=True,
-    )
-    print(
-        f"[kaola-bridge] 实时健康检查: http://127.0.0.1:{args.port}/health | "
-        f"实时画面: http://127.0.0.1:{args.port}/frame.jpg",
-        flush=True,
-    )
     try:
+        signal.signal(signal.SIGINT, _handle_sig)
+        if hasattr(signal, "SIGTERM"):
+            signal.signal(signal.SIGTERM, _handle_sig)
+
+        print(
+            f"[kaola-bridge] 启动成功 | mode={backend.mode} | listen=http://{args.host}:{args.port} "
+            f"| auth={'enabled' if args.token else 'disabled'}",
+            flush=True,
+        )
+        print(
+            f"[kaola-bridge] 实时健康检查: http://127.0.0.1:{args.port}/health | "
+            f"实时画面: http://127.0.0.1:{args.port}/frame.jpg",
+            flush=True,
+        )
         server.start(background=False)
     except KeyboardInterrupt:
-        pass
+        print("\n收到退出信号，正在安全关闭桥接服务...", flush=True)
     finally:
-        server.stop()
+        server.stop(wait_for_http=False)
     return 0
 
 
