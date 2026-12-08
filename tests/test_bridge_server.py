@@ -242,3 +242,33 @@ def test_sse_event_stream_receives_telemetry_and_task_stage(running_bridge):
         assert first_data.startswith("data: ")
         payload = json.loads(first_data[len("data: ") :])
         assert payload["mode"] == "mock"
+
+
+def test_mjpeg_stream_pushes_resized_frames(running_bridge):
+    base_url, headers = running_bridge
+    req = urlrequest.Request(
+        f"{base_url}/stream.mjpeg?fps=20&max_width=320&quality=65",
+        headers=headers,
+        method="GET",
+    )
+    frames_read = 0
+    with urlrequest.urlopen(req, timeout=5.0) as resp:
+        assert resp.status == 200
+        assert "multipart/x-mixed-replace" in resp.headers.get("Content-Type", "")
+        while frames_read < 2:
+            line = resp.readline()
+            assert line
+            if not line.startswith(b"--"):
+                continue
+            content_len = None
+            while True:
+                hdr = resp.readline().strip()
+                if not hdr:
+                    break
+                if hdr.lower().startswith(b"content-length:"):
+                    content_len = int(hdr.split(b":", 1)[1].strip())
+            assert content_len and content_len > 100
+            jpg = resp.read(content_len)
+            assert jpg[:2] == b"\xff\xd8"
+            frames_read += 1
+    assert frames_read == 2

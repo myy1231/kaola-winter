@@ -18,6 +18,7 @@ import json
 import logging
 import math
 import queue
+import socket
 import threading
 import time
 import uuid
@@ -228,40 +229,60 @@ def classify_hardware_error(exc: BaseException) -> tuple[str, bool, str]:
     return ("hardware_fault", False, msg)
 
 
-def encode_rgb_to_jpeg(rgb: np.ndarray, quality: int = 85) -> bytes:
-    """将 RGB uint8 图像编码为 JPEG 字节流（优先 PIL，回退 OpenCV）。"""
+def encode_rgb_to_jpeg(
+    rgb: np.ndarray,
+    quality: int = 85,
+    *,
+    max_width: int | None = None,
+) -> bytes:
+    """将 RGB uint8 图像编码为 JPEG 字节流（优先 PIL，回退 OpenCV，支持按需等比下采样）。"""
     arr = np.asarray(rgb, dtype=np.uint8)
     quality = max(20, min(98, int(quality)))
     try:
         from PIL import Image
 
+        img = Image.fromarray(arr)
+        if max_width is not None and max_width > 0 and img.width > max_width:
+            new_h = max(1, round(img.height * (max_width / img.width)))
+            img = img.resize((int(max_width), int(new_h)), Image.Resampling.BILINEAR)
         buf = io.BytesIO()
-        Image.fromarray(arr).save(buf, format="JPEG", quality=quality)
+        img.save(buf, format="JPEG", quality=quality)
         return buf.getvalue()
     except ImportError:
         import cv2
 
         bgr = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+        if max_width is not None and max_width > 0 and bgr.shape[1] > max_width:
+            new_h = max(1, round(bgr.shape[0] * (max_width / bgr.shape[1])))
+            bgr = cv2.resize(bgr, (int(max_width), int(new_h)), interpolation=cv2.INTER_AREA)
         ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
         if not ok:
             raise RuntimeError("JPEG 编码失败")
         return bytes(enc.tobytes())
 
 
-def encode_bgr_to_jpeg(bgr: np.ndarray, quality: int = 85) -> bytes:
-    """将 OpenCV BGR 帧直接编码为 JPEG 字节流（OpenCV 优先，回退 PIL）。"""
+def encode_bgr_to_jpeg(
+    bgr: np.ndarray,
+    quality: int = 85,
+    *,
+    max_width: int | None = None,
+) -> bytes:
+    """将 OpenCV BGR 帧直接编码为 JPEG 字节流（OpenCV 优先，回退 PIL，支持等比下采样）。"""
     arr = np.asarray(bgr, dtype=np.uint8)
     quality = max(20, min(98, int(quality)))
     try:
         import cv2
 
+        if max_width is not None and max_width > 0 and arr.shape[1] > max_width:
+            new_h = max(1, round(arr.shape[0] * (max_width / arr.shape[1])))
+            arr = cv2.resize(arr, (int(max_width), int(new_h)), interpolation=cv2.INTER_AREA)
         ok, enc = cv2.imencode(".jpg", arr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
         if not ok:
             raise RuntimeError("JPEG 编码失败")
         return bytes(enc.tobytes())
     except ImportError:
         rgb = arr[:, :, ::-1]
-        return encode_rgb_to_jpeg(rgb, quality=quality)
+        return encode_rgb_to_jpeg(rgb, quality=quality, max_width=max_width)
 
 
 def _contour_bbox(contour: Any) -> list[int] | None:
@@ -478,10 +499,14 @@ class MockKaolaBackend:
         self._latest_jpeg = encode_rgb_to_jpeg(rgb, quality=quality)
         return self._latest_jpeg
 
-    def get_latest_jpeg(self, quality: int = 85) -> bytes:
+    def get_latest_jpeg(self, quality: int = 85, *, max_width: int | None = None) -> bytes:
         with self._lock:
-            if not self._latest_jpeg:
-                return self._render_latest_jpeg(quality=quality)
+            if max_width is not None or not self._latest_jpeg:
+                rgb = self._render_rgb()
+                jpeg = encode_rgb_to_jpeg(rgb, quality=quality, max_width=max_width)
+                if max_width is None:
+                    self._latest_jpeg = jpeg
+                return jpeg
             return self._latest_jpeg
 
     def health(self, active_task_id: str | None = None) -> dict[str, Any]:
@@ -845,11 +870,13 @@ class MockKaolaBackend:
 
 
 class _LockedCamera:
-    """串行化底层摄像头 grab/read 调用，避免运动中推流与闭环视觉测量并发争抢缓冲帧。"""
+    """串行化底层摄像头 grab/read 调用，并向实时视频流提供零阻塞最新帧窥视。"""
 
     def __init__(self, cam: Any) -> None:
         self._cam = cam
         self._lock = threading.Lock()
+        self._last_frame: np.ndarray | None = None
+        self._last_frame_ts: float = 0.0
 
     def get(self, prop_id: int) -> float:
         with self._lock:
@@ -861,15 +888,40 @@ class _LockedCamera:
 
     def read(self) -> tuple[bool, Any]:
         with self._lock:
-            return self._cam.read()
+            ok, frame = self._cam.read()
+            if ok and frame is not None:
+                self._last_frame = frame
+                self._last_frame_ts = time.monotonic()
+            return ok, frame
 
-    def try_read(self) -> tuple[bool, Any]:
-        if not self._lock.acquire(blocking=False):
-            return False, None
-        try:
-            return self._cam.read()
-        finally:
-            self._lock.release()
+    def peek_latest_frame(self) -> np.ndarray | None:
+        """零阻塞获取最新 BGR 帧：优先直读 _DShowPipeCamera 后台最新缓冲，绝不等待下一帧或阻塞视觉测量。"""
+        raw_latest = getattr(self._cam, "_latest", None)
+        if raw_latest is not None and hasattr(self._cam, "height") and hasattr(self._cam, "width"):
+            try:
+                frame = np.frombuffer(raw_latest, np.uint8).reshape(
+                    int(self._cam.height), int(self._cam.width), 3
+                )
+                self._last_frame = frame
+                self._last_frame_ts = time.monotonic()
+                return frame
+            except Exception as exc:  # noqa: BLE001
+                _LOGGER.debug("直读 DirectShow 最新帧失败，回退常规读取: %s", exc)
+
+        # 若视觉测量刚在 50 ms 内读过帧，直接复用该新鲜帧，零争抢
+        if self._last_frame is not None and (time.monotonic() - self._last_frame_ts) < 0.05:
+            return self._last_frame
+
+        if self._lock.acquire(blocking=False):
+            try:
+                ok, frame = self._cam.read()
+                if ok and frame is not None:
+                    self._last_frame = frame
+                    self._last_frame_ts = time.monotonic()
+                    return frame
+            finally:
+                self._lock.release()
+        return self._last_frame
 
     def release(self) -> None:
         with self._lock:
@@ -959,11 +1011,14 @@ class RealKaolaBackend:
             self._cached_max_temp = max(temps) if temps else 0.0
             self._cached_max_load = max(loads) if loads else 0.0
 
-    def get_latest_jpeg(self, quality: int = 85) -> bytes:
+    def get_latest_jpeg(self, quality: int = 75, *, max_width: int | None = None) -> bytes:
         try:
-            ok, frame = self._cam.try_read()
-            if ok and frame is not None:
-                self._latest_jpeg = encode_bgr_to_jpeg(frame, quality=quality)
+            frame = self._cam.peek_latest_frame()
+            if frame is not None:
+                jpeg = encode_bgr_to_jpeg(frame, quality=quality, max_width=max_width)
+                if max_width is None:
+                    self._latest_jpeg = jpeg
+                return jpeg
         except Exception as exc:  # noqa: BLE001
             _LOGGER.debug("抓取实时预览帧跳过: %s", exc)
         return self._latest_jpeg
@@ -1537,6 +1592,13 @@ class KaolaBridgeServer:
         class _Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
+            def setup(self) -> None:
+                super().setup()
+                try:
+                    self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+
             def log_message(self, format: str, *args: Any) -> None:
                 return
 
@@ -1593,12 +1655,22 @@ class KaolaBridgeServer:
                     return
 
                 if path == "/frame.jpg":
-                    quality = int(qs.get("quality", ["80"])[0])
-                    jpeg = bridge.backend.get_latest_jpeg(quality=quality)
+                    quality = int(qs.get("quality", ["75"])[0])
+                    max_w_raw = qs.get("max_width", [None])[0]
+                    max_width = int(max_w_raw) if max_w_raw else None
+                    jpeg = bridge.backend.get_latest_jpeg(quality=quality, max_width=max_width)
                     if not jpeg:
                         self._send_json(503, {"error": "暂无可用相机帧"})
                         return
                     self._send_bytes(200, "image/jpeg", jpeg)
+                    return
+
+                if path == "/stream.mjpeg":
+                    fps = max(1.0, min(30.0, float(qs.get("fps", ["15"])[0])))
+                    quality = int(qs.get("quality", ["68"])[0])
+                    max_w_raw = qs.get("max_width", ["640"])[0]
+                    max_width = int(max_w_raw) if max_w_raw and int(max_w_raw) > 0 else None
+                    self._handle_mjpeg(fps=fps, quality=quality, max_width=max_width)
                     return
 
                 if path.startswith("/skills/"):
@@ -1690,6 +1762,36 @@ class KaolaBridgeServer:
                         400 if retryable else 500,
                         {"error": detail, "failure_code": code, "retryable": retryable},
                     )
+
+            def _handle_mjpeg(self, *, fps: float, quality: int, max_width: int | None) -> None:
+                boundary = "kaolaframe"
+                self.send_response(200)
+                self.send_header("Content-Type", f"multipart/x-mixed-replace; boundary={boundary}")
+                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                self.send_header("Pragma", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+                interval = 1.0 / fps
+                try:
+                    while True:
+                        t0 = time.monotonic()
+                        jpeg = bridge.backend.get_latest_jpeg(quality=quality, max_width=max_width)
+                        if jpeg:
+                            header = (
+                                f"--{boundary}\r\n"
+                                f"Content-Type: image/jpeg\r\n"
+                                f"Content-Length: {len(jpeg)}\r\n\r\n"
+                            ).encode("ascii")
+                            self.wfile.write(header)
+                            self.wfile.write(jpeg)
+                            self.wfile.write(b"\r\n")
+                            self.wfile.flush()
+                        sleep_s = interval - (time.monotonic() - t0)
+                        if sleep_s > 0.002:
+                            time.sleep(sleep_s)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    return
 
             def _handle_sse(self) -> None:
                 self.send_response(200)
