@@ -10,7 +10,7 @@ import cv2
 import numpy as np
 
 from .feedback import align, checked_settings, refine_stage1_pick, verify_live, verify_stage1_transfer
-from .geometry import check_joint_pose, joint_bounds, park_bounds, pixel_to_base, validate_path
+from .geometry import check_joint_pose, joint_bounds, pixel_to_base, validate_path
 from .observation import MAX_REOBSERVATIONS, choose_recovery_joints, frame_recovery_targets
 from .perception import SceneNotFound, capture_scene, check_second_view_frame, check_observation_frame, stable_measurement
 from .run_recording import current_recording
@@ -19,6 +19,7 @@ from .planning import JOINTS, MOTORS, Step, vector
 
 TRACKING_ERROR_DEG = 8.0
 JOINT_STEP_DEG = 0.6
+STARTUP_SAG_MARGIN_DEG = 1.5
 RELATIVE_TARGET_DEG = 9.0
 MOTOR_ACCELERATION = 20
 
@@ -384,43 +385,28 @@ def hold_on_motion_error(robot, bounds):
 
 
 def _lift_bounds(cfg, current, lift, bounds, hardware_bounds):
-    """允许从标定的折叠位起步，抬升后使用普通工作限位。"""
-    if np.all(current >= bounds[0]) and np.all(current <= bounds[1]):
-        return bounds
-    parked_limits = park_bounds(hardware_bounds)
-    park = check_joint_pose(cfg["park_deg"], parked_limits, "折叠停靠位").copy()
-    park[0] = lift[0]  # 折叠时底座可在工作范围内转动，离开折叠区时保持该角度。
-    # 停靠卸力会再折叠数度。只在标定抬升线段的邻域接管，并保留 EEPROM 余量。
-    park_tolerance = float(cfg.get("park_tolerance_deg", 5.0))
-    if not np.isfinite(park_tolerance) or park_tolerance <= 0:
-        raise ValueError("park_tolerance_deg 必须为正数")
-    transit = lift - park
-    length_sq = transit @ transit
-    progress = np.clip((current - park) @ transit / length_sq, 0, 1) if length_sq else 0.
-    low = np.maximum(parked_limits[0], np.minimum(bounds[0], park - park_tolerance))
-    high = np.minimum(parked_limits[1], np.maximum(bounds[1], park + park_tolerance))
-    if (np.max(np.abs(current - (park + progress * transit))) <= park_tolerance
-            and np.all(current >= low) and np.all(current <= high)):
-        return low, high
+    """启动抬升时只在折叠方向放宽限位，并留出下垂余量。"""
+    work_low, work_high = np.asarray(bounds, dtype=float)
+    hardware_bounds = np.asarray(hardware_bounds, dtype=float)
+    hw_low, hw_high = hardware_bounds
+    current = check_joint_pose(current, hardware_bounds, "启动姿态（EEPROM硬限位）")
+    sag_margin = float(cfg.get("startup_sag_margin_deg", STARTUP_SAG_MARGIN_DEG))
+    if not np.isfinite(sag_margin) or sag_margin < 0:
+        raise ValueError("startup_sag_margin_deg 必须为非负数")
 
-    if "park_rest_deg" in cfg:
-        rest = check_joint_pose(cfg["park_rest_deg"], hardware_bounds, "标定卸力停靠位")
-        rest_tolerance = float(cfg.get("park_rest_tolerance_deg", 1.0))
-        if not np.isfinite(rest_tolerance) or rest_tolerance <= 0:
-            raise ValueError("park_rest_tolerance_deg 必须为正数")
-        # 底座保持当前朝向，只有靠近实测卸力姿态才能从折叠处向内抬升。
-        if bounds[0][0] <= current[0] <= bounds[1][0] and np.max(np.abs(current[1:] - rest[1:])) <= rest_tolerance:
-            check_joint_pose(current, hardware_bounds, "实际卸力停靠位")
-            # 超过停靠余量的轴只放行到实测起点，抬升方向朝行程内侧。
-            return np.minimum(low, current), np.maximum(high, current)
+    startup_low = np.maximum(hw_low, work_low)
+    startup_high = np.minimum(hw_high, work_high)
+    if np.all(current >= startup_low - 1e-9) and np.all(current <= startup_high + 1e-9):
+        return startup_low, startup_high
 
-    actual_str = [round(float(x), 2) for x in current]
-    low_str = [round(float(x), 1) for x in bounds[0]]
-    high_str = [round(float(x), 1) for x in bounds[1]]
-    raise ValueError(
-        f"当前姿态超出工作限位，也不在已标定的停靠位抬升路径内"
-        f"（当前={actual_str}，工作限位下界={low_str}，上界={high_str}）"
-    )
+    startup_low[1] = hw_low[1]  # shoulder_lift
+    startup_high[2] = hw_high[2]  # elbow_flex
+    startup_high[3] = hw_high[3]  # wrist_flex
+    check_joint_pose(current, (startup_low, startup_high), "启动姿态（启动安全限位）")
+
+    lift_low = np.maximum(startup_low, np.minimum(work_low, current - sag_margin))
+    lift_high = np.minimum(startup_high, np.maximum(work_high, current + sag_margin))
+    return lift_low, lift_high
 
 
 def plan_startup_lift(cfg, current, bounds, hardware_bounds):
@@ -684,8 +670,13 @@ def capture_second_view(robot, cam, cfg, first_q, bounds, *,
     checked_rim = rim is not None and len(rim) == 8
 
     def capture(before):
-        _, frame = capture_scene(cfg, cam, colors=("pink", "blue"),
-                                 cube_camera=camera_at(cfg, before[:5]), seg_model=seg_model)
+        try:
+            _, frame = capture_scene(cfg, cam, colors=("pink", "blue"),
+                                     cube_camera=camera_at(cfg, before[:5]), seg_model=seg_model)
+        except SceneNotFound as miss:
+            if recording is not None and miss.frame is not None:
+                recording.frame("second-view-rejected", miss.frame, before[:5])
+            raise
         after = read_pose(robot)[:5]
         stationary(before[:5], after, cfg)
         if recording is not None:

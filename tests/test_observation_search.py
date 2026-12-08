@@ -1,7 +1,9 @@
 """用模拟舵机和随位姿变化的相机画面验证四个观察位。"""
 
+from contextlib import nullcontext
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
@@ -9,17 +11,67 @@ import cv2
 import numpy as np
 
 from kaola_arm.follower import (
-    capture_second_view, choose_second_view_joints, execute, read_joint_bounds, search_observation,
+    _lift_bounds, capture_second_view, choose_second_view_joints, execute, read_joint_bounds, search_observation,
+    read_pose,
 )
 from kaola_arm.geometry import joint_bounds, load_camera
 from kaola_arm.observation import choose_recovery_joints, frame_recovery_targets
-from kaola_arm.perception import SceneNotFound, check_cube_view, detect
-from kaola_arm.planning import Step
+from kaola_arm.perception import (
+    MAX_CONSECUTIVE_SCENE_FAILURES, SceneNotFound, capture_scene, check_cube_view, detect, stable_measurement,
+)
+from kaola_arm.planning import JOINTS, Step
+from kaola_arm.run_recording import record_run
 from kaola_arm.wrist import camera_at
 from kaola_vision.pink_reference import rim_points
 from kaola_vision.pipeline import analyze_frame
 from test_pick_place import SimFollower
 from test_triangulation import raised_scene
+
+
+class StableMeasurementTest(unittest.TestCase):
+    def setUp(self):
+        self.cfg = {"image_size": [4, 3]}
+        self.camera = Mock()
+        self.camera.get.return_value = 1
+
+    def test_capture_scene_stops_on_last_consecutive_miss(self):
+        self.assertEqual(MAX_CONSECUTIVE_SCENE_FAILURES, 15)
+        for kwargs, limit in (({}, 15), ({"max_consecutive_failures": 3}, 3),
+                              ({"max_consecutive_failures": None}, 100)):
+            with self.subTest(kwargs=kwargs):
+                frames = [np.full((3, 4, 3), i, np.uint8) for i in range(limit)]
+                errors = [SceneNotFound("缺少粉框", color="pink") for _ in frames]
+                self.camera.read.reset_mock()
+                self.camera.read.side_effect = [(True, frame) for frame in frames]
+                with (
+                    patch("kaola_arm.perception.camera_session", return_value=nullcontext(self.camera)),
+                    patch("kaola_arm.perception.detect", side_effect=errors) as detect_frame,
+                    self.assertRaises(SceneNotFound) as raised,
+                ):
+                    capture_scene(self.cfg, colors=("pink",), **kwargs)
+                self.assertEqual(self.camera.read.call_count, limit)
+                self.assertEqual(detect_frame.call_count, limit)
+                self.assertIs(raised.exception, errors[-1])
+                self.assertIs(raised.exception.frame, frames[-1])
+
+    def test_success_resets_failure_streak_and_preserves_full_jitter_budget(self):
+        frame = np.zeros((3, 4, 3), np.uint8)
+        settled = np.ones_like(frame)
+        self.camera.read.side_effect = [(True, frame)] * 99 + [(True, settled)]
+        miss = SceneNotFound("目标暂时丢失")
+        measure = Mock(side_effect=[miss, miss, [-10.], miss, miss] + [[-10.], [10.]] * 45 + [[0.]] * 5)
+        median, captured = stable_measurement(self.cfg, measure, cam=self.camera, retry_on=SceneNotFound,
+                                              max_consecutive_failures=3)
+        self.assertEqual(self.camera.read.call_count, 100)
+        np.testing.assert_array_equal(median, [0.])
+        self.assertIs(captured, settled)
+
+    def test_invalid_limits_are_rejected_before_opening_camera(self):
+        with patch("kaola_arm.perception.camera_session") as camera_session:
+            for limit in (0, -1, True, 1.5):
+                with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "max_consecutive_failures"):
+                    stable_measurement(self.cfg, Mock(), max_consecutive_failures=limit)
+            camera_session.assert_not_called()
 
 
 class ObservationSearchTest(unittest.TestCase):
@@ -85,6 +137,9 @@ class ObservationSearchTest(unittest.TestCase):
         for rest_pose in (
             np.array([-9.714, -106.505, 96.791, 74.418, -90.857, .792]),
             np.array([-15.429, -109.407, 95.912, 80.132, -90.505, 1.91]),
+            np.array([-5.76, -109.05, 96.53, 55.78, -89.98, 5.0]),
+            np.array([-5.67, -101.05, 88.0, 55.96, -90.15, 5.0]),
+            np.array([-6.5, -106.0, 95.0, 95.0, -90.46, 5.0]),
         ):
             with self.subTest(rest_pose=rest_pose.tolist()):
                 self.robot.state = rest_pose.copy()
@@ -94,14 +149,69 @@ class ObservationSearchTest(unittest.TestCase):
                 self.assertEqual(self.visited, [0])
                 np.testing.assert_allclose(self.robot.state[:5], self.views[0], atol=.15)
 
+    def test_startup_sag_margin_clamps_to_eeprom_and_allows_initial_sag(self):
+        self.robot.state = np.array([-5.76, -109.05, 96.53, 55.78, -89.98, 5.0])
+        current = self.robot.state[:5]
+        hw_low, hw_high = self.hardware
+        lift_low, lift_high = _lift_bounds(self.cfg, current, self.views[0], self.bounds, self.hardware)
+        self.assertLess(lift_low[1], current[1])
+        self.assertGreater(lift_high[2], current[2])
+        self.assertEqual(lift_low[1], hw_low[1])
+        self.assertEqual(lift_high[2], hw_high[2])
+        self.assertTrue(np.all(lift_low >= hw_low))
+        self.assertTrue(np.all(lift_high <= hw_high))
+
+        def sag_at_torque_enable(**kwargs):
+            self.robot.state[1:3] += [-0.4, 0.4]
+
+        self.robot.bus.enable_torque.side_effect = sag_at_torque_enable
+        self.camera.read.side_effect = lambda: self.read_at_view(0)
+        self.search()
+        self.robot.bus.enable_torque.assert_called_once()
+        self.assertEqual(self.visited, [0])
+        np.testing.assert_allclose(self.robot.state[:5], self.views[0], atol=.15)
+
+    def test_rejects_invalid_startup_sag_margin(self):
+        poses = {"folded": [-5.76, -109.05, 96.53, 55.78, -89.98], "in_work": self.views[0]}
+        for pose, current in poses.items():
+            for margin in (-0.1, np.nan, np.inf):
+                with self.subTest(pose=pose, margin=margin):
+                    self.cfg["startup_sag_margin_deg"] = margin
+                    with self.assertRaisesRegex(ValueError, "startup_sag_margin_deg 必须为非负数"):
+                        _lift_bounds(self.cfg, current, self.views[0], self.bounds, self.hardware)
+
+    def test_startup_bounds_clamp_in_work_pose_to_eeprom(self):
+        home = self.views[0]
+        hw_low, hw_high = self.hardware
+        work_low, work_high = np.array(self.bounds)
+        work_low[0] = hw_low[0] - 1.0
+        work_high[0] = hw_high[0] + 1.0
+        lift_low, lift_high = _lift_bounds(self.cfg, home, home, (work_low, work_high), self.hardware)
+        np.testing.assert_array_equal(lift_low, np.r_[hw_low[0], work_low[1:]])
+        np.testing.assert_array_equal(lift_high, np.r_[hw_high[0], work_high[1:]])
+
     def test_rejects_unrecognized_rest_and_eeprom_overtravel_before_enabling_torque(self):
-        for elbow, wrist in ((96.791, 55.), (97.6, 74.418)):
-            with self.subTest(elbow=elbow, wrist=wrist):
-                self.robot.state = np.array([-9.714, -106.505, elbow, wrist, -90.857, .792])
-                with self.assertRaises(ValueError):
+        for joint, angle, hard_limit in (
+            ("elbow_flex", 97.6, True),
+            ("shoulder_lift", -110.5, True),
+            ("shoulder_lift", 95.0, False),
+            ("elbow_flex", -88.0, False),
+            ("wrist_flex", -88.0, False),
+            ("shoulder_pan", 102.0, False),
+            ("wrist_roll", -10.0, False),
+        ):
+            with self.subTest(joint=joint, angle=angle):
+                self.robot.state = np.array([-9.714, -106.505, 96.791, 74.418, -90.857, .792])
+                self.robot.state[JOINTS.index(joint)] = angle
+                if hard_limit:
+                    with self.assertRaisesRegex(ValueError, rf"EEPROM硬限位.*{joint}.*{angle:.2f}°"):
+                        _lift_bounds(self.cfg, self.robot.state[:5], self.views[0], self.bounds, self.hardware)
+                search_error = rf"{joint}.*EEPROM" if hard_limit else rf"启动安全限位.*{joint}"
+                with self.assertRaisesRegex(ValueError, search_error):
                     self.search()
                 self.robot.bus.enable_torque.assert_not_called()
                 self.robot.bus.sync_write.assert_not_called()
+                self.robot.bus.write.assert_not_called()
 
     def test_search_moves_to_a_new_view_after_last_view_is_cropped(self):
         self.cfg["image_size"] = [1280, 720]
@@ -246,6 +356,53 @@ class ObservationSearchTest(unittest.TestCase):
         self.assertFalse(np.allclose(*positions, atol=1.))
         np.testing.assert_allclose(self.robot.state[:5], first, atol=.15)
 
+    def test_second_view_records_rejected_capture_then_successful_retry(self):
+        self.cfg["image_size"] = [1280, 720]
+        first = self.views[0]
+        self.robot.state = np.r_[first, 45.]
+        table = self.cfg["geometry"]["table_z_mm"]
+        rim = rim_points({"center_xy_mm": [312., 0.], "angle_deg": 0.}, self.cfg["stage1_task"], table)
+        target = detect(raised_scene(camera_at(self.cfg, first), table, 40., 17.),
+                        self.cfg["vision"], ("blue",))["blue"]
+        captures = []
+
+        def capture(cfg, cam, *, colors, cube_camera, seg_model):
+            frame = raised_scene(cube_camera, table, 40., 17.)
+            captures.append((frame, self.robot.state[:5].copy()))
+            if len(captures) == 1:
+                frame[(frame == [160, 100, 210]).all(axis=2)] = [175, 190, 200]
+                raise SceneNotFound("粉框缺边", color="pink", frame=frame)
+            return {}, frame
+
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            with (
+                record_run(path) as recording,
+                patch("kaola_arm.follower.time.sleep"),
+                patch("kaola_arm.follower.capture_scene", side_effect=capture) as capture_mock,
+                patch("kaola_arm.follower.read_pose", wraps=read_pose) as read_pose_mock,
+                patch.object(recording, "frame", wraps=recording.frame) as record_frame_mock,
+            ):
+                calls = Mock()
+                calls.attach_mock(capture_mock, "capture")
+                calls.attach_mock(read_pose_mock, "read_pose")
+                calls.attach_mock(record_frame_mock, "record_frame")
+                frame, camera = capture_second_view(self.robot, self.camera, self.cfg, first,
+                                                    self.bounds, target_uv=target, rim=rim)
+            actions = [call[0] for call in calls.mock_calls]
+            rejected = actions.index("capture")
+            self.assertEqual(actions[rejected - 1:rejected + 3], ["read_pose", "capture", "record_frame", "read_pose"])
+            rows = [json.loads(line) for line in (path / "motion.jsonl").read_text().splitlines()]
+            recorded = [row for row in rows if row["event"] == "frame"]
+            self.assertEqual([row["label"] for row in recorded], ["second-view-rejected", "second-view"])
+            self.assertEqual(len(captures), 2)
+            for row, (image, pose) in zip(recorded, captures):
+                np.testing.assert_array_equal(cv2.imread(str(path / row["image"])), image)
+                np.testing.assert_array_equal(row["joints_deg"], pose)
+        self.assertIs(frame, captures[1][0])
+        np.testing.assert_array_equal(camera["observed_joints_deg"], captures[1][1])
+        np.testing.assert_allclose(self.robot.state[:5], first, atol=.15)
+
     def test_post_release_rechecks_from_new_view_and_returns(self):
         self.cfg["image_size"] = [1280, 720]
         first = self.views[-1]
@@ -283,8 +440,9 @@ class ObservationSearchTest(unittest.TestCase):
         self.camera.read.assert_called_once()
 
     def test_out_of_bounds_start_away_from_park_rejected_before_motion(self):
-        self.robot.state[4] += 30
-        with self.assertRaisesRegex(ValueError, "停靠位抬升路径"):
+        self.robot.state[4] = -155.0
+        with self.assertRaisesRegex(ValueError, "启动安全限位.*wrist_roll"):
             self.search()
         self.robot.bus.sync_write.assert_not_called()
         self.robot.bus.enable_torque.assert_not_called()
+        self.robot.bus.write.assert_not_called()

@@ -9,10 +9,12 @@ from threading import Condition, Thread
 import cv2
 import numpy as np
 
-from kaola_vision.contour_localization import edge_samples
+from kaola_vision.contour_localization import edge_samples, pink_edges_supported
 from kaola_vision.pipeline import analyze_frame, describe, fit_cube_pose_3d
 
 from .geometry import ClippedFrameError
+
+MAX_CONSECUTIVE_SCENE_FAILURES = 15
 
 
 class _DShowPipeCamera:
@@ -243,8 +245,7 @@ def check_pink_outer_edges(frame, pink_mask, occlusion_mask, camera, rim):
     explained = visible | (occlusion_mask[v, u] > 0)
     vis_ratio = visible.mean(axis=1)
     exp_ratio = explained.mean(axis=1)
-    if (np.any(exp_ratio < 0.50) or int((vis_ratio >= 0.30).sum()) < 3
-            or not np.all((vis_ratio >= 0.30) | ((vis_ratio >= 0.15) & (exp_ratio >= 0.70)))):
+    if not pink_edges_supported(vis_ratio, exp_ratio):
         raise SceneNotFound("粉框外边缺少可见边段", color="pink", frame=frame)
 
 
@@ -581,11 +582,15 @@ def camera_session(cfg):
         cam.release()
 
 
-def stable_measurement(cfg, measure, jitter=3, cam=None, *, retry_on=ValueError):
+def stable_measurement(cfg, measure, jitter=3, cam=None, *, retry_on=ValueError, max_consecutive_failures=None):
     """每轮从新帧开始。任一目标丢失、歧义或连续五帧抖动超限时重新计数。"""
+    if max_consecutive_failures is not None and (
+            type(max_consecutive_failures) is not int or max_consecutive_failures < 1):
+        raise ValueError("max_consecutive_failures 必须为正整数")
     if cam is None:
         with camera_session(cfg) as opened:
-            return stable_measurement(cfg, measure, jitter, opened, retry_on=retry_on)
+            return stable_measurement(cfg, measure, jitter, opened, retry_on=retry_on,
+                                      max_consecutive_failures=max_consecutive_failures)
     # 丢弃运动期间可能积压的缓冲帧，保证用于决策的画面确实是停稳后拍到的最新帧。
     buffers = cam.get(cv2.CAP_PROP_BUFFERSIZE)
     flush = int(buffers) if isinstance(buffers, (int, float)) and 1 <= buffers <= 64 else 4
@@ -594,6 +599,7 @@ def stable_measurement(cfg, measure, jitter=3, cam=None, *, retry_on=ValueError)
             raise RuntimeError("摄像头刷新失败")
     history = []
     reason = SceneNotFound("目标不稳定")
+    consecutive_failures = 0
     for _ in range(100):
         ok, frame = cam.read()
         if not ok:
@@ -607,7 +613,11 @@ def stable_measurement(cfg, measure, jitter=3, cam=None, *, retry_on=ValueError)
             if isinstance(error, SceneNotFound):
                 error.frame = frame
             reason = error
+            consecutive_failures += 1
+            if max_consecutive_failures is not None and consecutive_failures >= max_consecutive_failures:
+                break
             continue
+        consecutive_failures = 0
         history.append(values)
         history = history[-5:]
         if len(history) == 5:
@@ -618,7 +628,8 @@ def stable_measurement(cfg, measure, jitter=3, cam=None, *, retry_on=ValueError)
     raise reason
 
 
-def capture_scene(cfg, cam=None, colors=None, *, require_complete_frames=False, cube_camera=None, seg_model=None):
+def capture_scene(cfg, cam=None, colors=None, *, require_complete_frames=False, cube_camera=None, seg_model=None,
+                  max_consecutive_failures=MAX_CONSECUTIVE_SCENE_FAILURES):
     colors = scene_colors(cfg) if colors is None else tuple(colors)
 
     def measure(frame):
@@ -637,7 +648,8 @@ def capture_scene(cfg, cam=None, colors=None, *, require_complete_frames=False, 
                 centers[name] = results[name].center
         return [centers[color] for color in colors]
 
-    median, frame = stable_measurement(cfg, measure, cam=cam, retry_on=SceneNotFound)
+    median, frame = stable_measurement(cfg, measure, cam=cam, retry_on=SceneNotFound,
+                                       max_consecutive_failures=max_consecutive_failures)
     return dict(zip(colors, median)), frame
 
 

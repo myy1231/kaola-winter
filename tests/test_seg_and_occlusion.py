@@ -17,7 +17,7 @@ from kaola_arm.geometry import joint_bounds, load_camera
 from kaola_arm.grasp import _grasp_directions
 from kaola_arm.perception import SceneNotFound, check_cube_view, check_pink_outer_edges, detect_stage1_scene
 from kaola_arm.wrist import camera_at
-from kaola_vision.contour_localization import edge_samples
+from kaola_vision.contour_localization import _supports_pink_quad, edge_samples, pink_edges_supported
 from kaola_vision.cube_pose import cube_geometry
 from kaola_vision.hsv_segmentation import color_exclusion_mask, segment_colors
 from kaola_vision.pink_reference import _camera_from_pink_mask, _camera_from_segments, rim_points
@@ -647,6 +647,54 @@ class VisionOcclusionRegressionTests(unittest.TestCase):
             check_pink_outer_edges(frame, pink, occlusion, self.camera, self.rim)
         with self.assertRaisesRegex(SceneNotFound, "粉框外边缺少可见边段"):
             check_pink_outer_edges(frame, pink, np.zeros_like(pink), self.camera, self.rim)
+
+    def test_pink_edge_support_thresholds(self):
+        for visible, explained, supported in (
+            ([.15, .30, .30, .30], [.70, .50, .50, .50], True),
+            ([.149, .30, .30, .30], [.70, .50, .50, .50], False),
+            ([.15, .30, .30, .30], [.699, .50, .50, .50], False),
+            ([.22, .22, .30, .30], [.85, .85, .50, .50], True),
+            ([.22, .22, .30, .30], [.85, .849, .50, .50], False),
+            ([.22, .219, .30, .30], [.85, .85, .50, .50], False),
+            ([.22, .22, .30, .30], [.85, .85, .50, .499], False),
+        ):
+            with self.subTest(visible=visible, explained=explained):
+                self.assertIs(pink_edges_supported(visible, explained), supported)
+
+    def test_contour_and_projected_pink_edges_share_occlusion_rules(self):
+        corners = np.array([[20, 20], [220, 20], [220, 220], [20, 220]], dtype=np.int32)
+        rim = np.column_stack((corners, np.zeros(4)))
+        camera = {"image_size": (241, 241), "K": np.eye(3), "dist": np.zeros(5),
+                  "rvec": np.zeros(3), "t_mm": np.array([0., 0., 1.])}
+        frame = np.zeros((241, 241, 3), np.uint8)
+        u, v, tolerance = edge_samples(corners)
+        for name, pink_samples, explained_samples, filled, edge_supported in (
+            ("one occluded", (5, 33, 33, 33), (24, 33, 33, 33), False, True),
+            ("one unexplained", (5, 33, 33, 33), (0, 33, 33, 33), False, False),
+            ("two occluded", (7, 7, 33, 33), (29, 29, 33, 33), False, True),
+            ("too little explanation", (7, 7, 33, 33), (29, 28, 33, 33), False, False),
+            ("too little visibility", (7, 6, 33, 33), (29, 29, 33, 33), False, False),
+            ("filled inside", (7, 7, 33, 33), (29, 29, 33, 33), True, True),
+        ):
+            with self.subTest(name=name):
+                pink = np.zeros(frame.shape[:2], np.uint8)
+                occlusion = np.zeros_like(pink)
+                # 粉边的距离容差还会覆盖相邻的一个采样点。
+                for edge, (visible, explained) in enumerate(zip(pink_samples, explained_samples)):
+                    pink[v[edge, :visible], u[edge, :visible]] = 255
+                    occlusion[v[edge, :explained], u[edge, :explained]] = 255
+                if filled:
+                    cv2.rectangle(pink, (70, 70), (170, 170), 255, -1)
+                distance = cv2.distanceTransform(cv2.bitwise_not(pink), cv2.DIST_L2, 3)
+                visible = distance[v, u] <= tolerance
+                explained = visible | (occlusion[v, u] > 0)
+                self.assertIs(pink_edges_supported(visible.mean(axis=1), explained.mean(axis=1)), edge_supported)
+                self.assertEqual(_supports_pink_quad(corners, distance, occlusion), edge_supported and not filled)
+                if edge_supported:
+                    check_pink_outer_edges(frame, pink, occlusion, camera, rim)
+                else:
+                    with self.assertRaisesRegex(SceneNotFound, "粉框外边缺少可见边段"):
+                        check_pink_outer_edges(frame, pink, occlusion, camera, rim)
 
     def test_verify_transfer_fits_placed_cube_with_gripper_and_clutter(self):
         frame = self.scene()

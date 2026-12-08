@@ -55,6 +55,20 @@ def edge_samples(corners):
     return u, v, tolerance
 
 
+def pink_edges_supported(visible_ratio, explained_ratio) -> bool:
+    """核验粉框各边的可见比例和遮挡解释比例。"""
+    vis = np.asarray(visible_ratio, dtype=float)
+    exp = np.asarray(explained_ratio, dtype=float)
+    if np.any(exp < 0.50):
+        return False
+    strong = int((vis >= 0.30).sum())
+    if strong >= 3 and np.all((vis >= 0.30) | ((vis >= 0.15) & (exp >= 0.70))):
+        return True
+    if strong >= 2 and np.all((vis >= 0.30) | ((vis >= 0.22) & (exp >= 0.85))):
+        return True
+    return False
+
+
 def _supports_pink_quad(hull, distance, occluder):
     """用凸包上有粉色支持的四段长边求交点，排除穿过框内的弦。"""
     polygon = cv2.approxPolyDP(hull, .012 * cv2.arcLength(hull, True), True).reshape(-1, 2)
@@ -79,7 +93,7 @@ def _supports_pink_quad(hull, distance, occluder):
     u, v, tolerance = edge_samples(quad)
     visible = distance[v, u] <= tolerance
     explained = visible | (occluder[v, u] > 0)
-    if np.any(visible.mean(axis=1) < .30) or np.any(explained.mean(axis=1) < .50):
+    if not pink_edges_supported(visible.mean(axis=1), explained.mean(axis=1)):
         return False
     # 两个相邻实心色块也可能凑出四条外边，方框中间应有开口。
     t = np.linspace(.25, .75, 9)[:, None]
