@@ -1,6 +1,7 @@
 """LeRobot 0.4.4 的 SO-101 从臂接口；离线规划无需安装本模块的硬件依赖。"""
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 import json
 import sys
@@ -22,6 +23,29 @@ JOINT_STEP_DEG = 0.6
 STARTUP_SAG_MARGIN_DEG = 1.5
 RELATIVE_TARGET_DEG = 9.0
 MOTOR_ACCELERATION = 20
+
+
+class MotionCanceledError(RuntimeError):
+    """收到上位机急停或任务取消信号时抛出，由 hold_on_motion_error 接管原地锁停。"""
+
+
+_cancel_checker: ContextVar = ContextVar("kaola_motion_cancel_checker", default=None)
+
+
+@contextmanager
+def cancellation_scope(checker):
+    """在当前执行上下文中注册急停检测回调（返回 True 时 50 ms 内安全中止）。"""
+    token = _cancel_checker.set(checker)
+    try:
+        yield
+    finally:
+        _cancel_checker.reset(token)
+
+
+def _check_canceled(label: str = "动作") -> None:
+    checker = _cancel_checker.get()
+    if checker is not None and checker():
+        raise MotionCanceledError(f"{label}收到急停请求，已中止并原地保持力矩")
 
 
 @contextmanager
@@ -189,6 +213,7 @@ def move(robot, step, cfg, was_holding, *, bounds=None, monitor_health=False):
         recording.write("move_start", step=step.name, target_joints_deg=np.asarray(step.joints).tolist(),
                         target_gripper_percent=float(step.opening), holding=bool(step.holding))
     for tick in range(1, count + 1):
+        _check_canceled(step.name)
         if monitor_health and tick % 10 == 0:
             check_servo_health(robot)
         command = start + (target - start) * (tick / count)
@@ -210,6 +235,7 @@ def move(robot, step, cfg, was_holding, *, bounds=None, monitor_health=False):
     has_ff = bool(cfg.get("gravity_feedforward_ticks") and getattr(step, "direction", ""))
     still_tol = 4.5 if has_ff else 3.0
     while time.monotonic() < deadline:
+        _check_canceled(step.name)
         actual, ticks = motor_snapshot(robot)
         if recording is not None:
             recording.motion(step.name, "settling", actual, ticks, previous)
@@ -749,6 +775,7 @@ def execute(robot, steps, cfg, centers, reference, *, cam=None, feedback=True,
         # 闭环腕部任务最后先回抓前观察位；验收之后再走原计划的停靠段。
         stage1 = bool(cfg.get("stage1_task"))
         for step in motion_steps:
+            _check_canceled(step.name)
             if step.waypoint in corrected:
                 step = replace(step, joints=corrected[step.waypoint])
             print(step.name, flush=True)
