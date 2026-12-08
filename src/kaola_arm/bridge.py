@@ -983,9 +983,11 @@ class RealKaolaBackend:
         from kaola_arm.follower import (
             _release_gripper_only,
             cancellation_scope,
+            check_servo_health,
             hold_on_motion_error,
+            motor_snapshot,
             move,
-            read_pose,
+            plan_startup_lift,
             search_observation,
             start_position_control,
         )
@@ -1013,21 +1015,54 @@ class RealKaolaBackend:
                     )
                     self.cfg = dict(self.cfg, home_deg=observed[:5].tolist())
                 elif go_home:
-                    self._stage_label = "安全回归高位观察位"
-                    current = read_pose(self._robot)
+                    self._stage_label = "安全抬升并回归高位观察位"
+                    pose, _ = motor_snapshot(self._robot)
+                    current = pose[:5]
+                    opening = float(pose[5])
                     home = vector(self.cfg["home_deg"], 5, "home_deg")
                     opened = float(self.cfg.get("grip_open", 45.45))
-                    if float(np.max(np.abs(current[:5] - home))) > float(self.cfg.get("view_tolerance_deg", 3.0)):
+                    tol = float(self.cfg.get("view_tolerance_deg", 3.0))
+
+                    # 兼容从折叠停靠位（如 park_deg，部分关节超出常规工作限位）直接一键启动抬升：
+                    # 复用 follower.plan_startup_lift 做两段路径校验（先保持底座抬起腕部，再转入高位观察位）。
+                    lift, lift_bounds = plan_startup_lift(
+                        self.cfg, current, self._bounds, self._hardware_bounds
+                    )
+                    if float(np.max(np.abs(current - home))) > tol:
+                        with hold_on_motion_error(self._robot, lift_bounds):
+                            start_position_control(self._robot, current, self.cfg, bounds=lift_bounds)
+                            if float(np.max(np.abs(current - lift))) > tol:
+                                self._stage_label = "从折叠/低位安全抬升"
+                                move(
+                                    self._robot,
+                                    Step("启动抬升", lift, opening),
+                                    self.cfg,
+                                    False,
+                                    bounds=lift_bounds,
+                                    monitor_health=True,
+                                )
+                                check_servo_health(self._robot)
                         with hold_on_motion_error(self._robot, self._bounds):
-                            start_position_control(self._robot, current[:5], self.cfg, bounds=self._bounds)
-                            move(
-                                self._robot,
-                                Step("返回高位观察位", home, opened, direction=""),
-                                self.cfg,
-                                False,
-                                bounds=self._bounds,
-                                monitor_health=True,
-                            )
+                            after_lift, _ = motor_snapshot(self._robot)
+                            if (
+                                float(np.max(np.abs(after_lift[:5] - home))) > tol
+                                or abs(float(after_lift[5]) - opened) > 3.0
+                            ):
+                                self._stage_label = "转入高位观察位并张爪"
+                                move(
+                                    self._robot,
+                                    Step("进入高位观察位", home, opened, direction=""),
+                                    self.cfg,
+                                    False,
+                                    bounds=self._bounds,
+                                    monitor_health=True,
+                                )
+                                check_servo_health(self._robot)
+                            _release_gripper_only(self._robot)
+                    else:
+                        # 已在高位观察位附近时，确保五轴上电稳停且夹爪卸力
+                        with hold_on_motion_error(self._robot, self._bounds):
+                            start_position_control(self._robot, current, self.cfg, bounds=self._bounds)
                             _release_gripper_only(self._robot)
             self._state = "idle"
             self._stage_label = "就绪（高位观察位）"
