@@ -1,0 +1,473 @@
+{
+  "generated_at": "2026-12-10T12:07:35.783822+08:00",
+  "session_id": "session-20261208-233300",
+  "T_base_ext": [
+    [
+      -0.1517069723920877,
+      0.7840314481362691,
+      -0.6018967377058713,
+      482.1009724727039
+    ],
+    [
+      0.9878755685556803,
+      0.1405793821436292,
+      -0.06587335096156942,
+      113.89141348106934
+    ],
+    [
+      0.032967492752969424,
+      -0.6045925286086985,
+      -0.7958523850389105,
+      390.2977137061821
+    ],
+    [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "T_base_ext_stage1": [
+    [
+      -0.1517069723920877,
+      0.7840314481362691,
+      -0.6018967377058713,
+      482.1009724727039
+    ],
+    [
+      0.9878755685556803,
+      0.1405793821436292,
+      -0.06587335096156942,
+      113.89141348106934
+    ],
+    [
+      0.032967492752969424,
+      -0.6045925286086985,
+      -0.7958523850389105,
+      390.2977137061821
+    ],
+    [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "T_ext_wrist": [
+    [
+      -0.9849114583857882,
+      0.17263019521177372,
+      -0.012175173162004622,
+      -76.03436843121877
+    ],
+    [
+      -0.12582904722672258,
+      -0.666042148532084,
+      0.7352243924495302,
+      -145.4076025569647
+    ],
+    [
+      0.11881275190144838,
+      0.7256629190470673,
+      0.6777144368431995,
+      276.14470983004253
+    ],
+    [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+    ]
+  ],
+  "tcp_anchor": {
+    "applied": false,
+    "reason": "Post-clasp 3-way check showed Stage 1 T_base_ext_table_anchored already agrees with the independent wrist camera to 1.29-1.68 mm 3D, whereas clamped TCP encoder FK had 3.21-5.46 mm asymmetric jaw/compliance twist. Stage 1 rotation and translation locked uncorrupted.",
+    "diagnostic_points": [
+      {
+        "point": "tcp_01",
+        "wrist_fit_iou": 0.946089676746611,
+        "p_wrist_post_mm": [
+          275.98967159721826,
+          -8.680977943637398,
+          20.25
+        ],
+        "p_stage1_rgb_mm": [
+          276.64981542401426,
+          -7.851650351975209,
+          20.98522030850603
+        ],
+        "p_1280_rgbd_mm": [
+          279.5069556196435,
+          -6.478133901233846,
+          18.535383064910945
+        ],
+        "p_848_rgbd_mm": [
+          279.26209023228034,
+          -7.9058474305819715,
+          17.168275398530966
+        ],
+        "p_tcp_clasp_mm": [
+          278.12667220757027,
+          -10.936222829075925,
+          19.445831316156518
+        ],
+        "stage1_rgb_minus_wrist_mm": [
+          0.660143826796002,
+          0.8293275916621887,
+          0.7352203085060296
+        ],
+        "stage1_rgb_vs_wrist_3d_mm": 1.290008925701205,
+        "rgbd_1280_vs_wrist_3d_mm": 4.490403100352462,
+        "rgbd_848_vs_wrist_3d_mm": 4.561422755530407,
+        "tcp_clasp_vs_wrist_3d_mm": 3.2092971775789216,
+        "p_1280_linear_rgbd_mm": [
+          279.01271480904165,
+          -6.729669040563891,
+          17.907633460556667
+        ],
+        "rgbd_1280_linear_vs_wrist_3d_mm": 4.293376026027671,
+        "p_848_linear_rgbd_mm": [
+          278.62375347577967,
+          -8.184714798629741,
+          16.29600190507483
+        ],
+        "rgbd_848_linear_vs_wrist_3d_mm": 4.776899139267054
+      },
+      {
+        "point": "tcp_02",
+        "wrist_fit_iou": 0.947817750182615,
+        "p_wrist_post_mm": [
+          279.426490756896,
+          -59.11975637177382,
+          20.25
+        ],
+        "p_stage1_rgb_mm": [
+          280.524836069175,
+          -57.92137149912402,
+          19.842839698193245
+        ],
+        "p_1280_rgbd_mm": [
+          282.3412726054836,
+          -56.26193569618245,
+          19.359189370711192
+        ],
+        "p_848_rgbd_mm": [
+          279.831183037915,
+          -57.444278608357976,
+          17.43050075344223
+        ],
+        "p_tcp_clasp_mm": [
+          280.9510702206367,
+          -63.946875212765235,
+          18.195241497165085
+        ],
+        "stage1_rgb_minus_wrist_mm": [
+          1.0983453122790365,
+          1.1983848726497968,
+          -0.4071603018067549
+        ],
+        "stage1_rgb_vs_wrist_3d_mm": 1.675788840924945,
+        "rgbd_1280_vs_wrist_3d_mm": 4.17811390653094,
+        "rgbd_848_vs_wrist_3d_mm": 3.304629718948428,
+        "tcp_clasp_vs_wrist_3d_mm": 5.463282104311171,
+        "p_1280_linear_rgbd_mm": [
+          281.9196965949707,
+          -56.555521999491916,
+          18.807303913050873
+        ],
+        "rgbd_1280_linear_vs_wrist_3d_mm": 3.8565198387017254,
+        "p_848_linear_rgbd_mm": [
+          279.35597563029734,
+          -57.91768187475596,
+          16.632576012377058
+        ],
+        "rgbd_848_linear_vs_wrist_3d_mm": 3.8125728564435115
+      }
+    ]
+  },
+  "depth_calibration": {
+    "1280x800": {
+      "recommended_model": "disparity_shift_1param",
+      "formula": "z_true_mm = 1.0 / (1.0 / z_meas_mm + disparity_shift_c_inv_mm)",
+      "disparity_shift_c_inv_mm": 3.849047871864797e-05,
+      "equivalent_disparity_offset_px": 0.4316669036112874,
+      "loocv_max_abs_disparity_shift_mm": 1.6670104302731943,
+      "extrapolation_check_mm": [
+        {
+          "z_meas_mm": 250,
+          "disparity_shift_1param": 247.617273154321,
+          "linear_2param": 254.4167204825079,
+          "disparity_shift_minus_linear_mm": -6.799447328186915
+        },
+        {
+          "z_meas_mm": 300,
+          "disparity_shift_1param": 296.5754012489261,
+          "linear_2param": 301.33129776115163,
+          "disparity_shift_minus_linear_mm": -4.755896512225547
+        },
+        {
+          "z_meas_mm": 375,
+          "disparity_shift_1param": 369.66429166818807,
+          "linear_2param": 371.70316367911727,
+          "disparity_shift_minus_linear_mm": -2.0388720109291967
+        },
+        {
+          "z_meas_mm": 430,
+          "disparity_shift_1param": 422.99898364742097,
+          "linear_2param": 423.30919868562535,
+          "disparity_shift_minus_linear_mm": -0.310215038204376
+        },
+        {
+          "z_meas_mm": 490,
+          "disparity_shift_1param": 480.9295085628902,
+          "linear_2param": 479.60669141999784,
+          "disparity_shift_minus_linear_mm": 1.3228171428923474
+        },
+        {
+          "z_meas_mm": 600,
+          "disparity_shift_1param": 586.4562117962622,
+          "linear_2param": 582.8187614330141,
+          "disparity_shift_minus_linear_mm": 3.637450363248149
+        }
+      ],
+      "linear_a": 0.9382915455728746,
+      "linear_b_mm": 19.843834089289274,
+      "constant_bias_mm": 7.0629354073464725,
+      "z_span_mm": [
+        375.2194766452591,
+        489.4465596513406
+      ],
+      "loocv_max_abs_linear_mm": 1.5061587795563014,
+      "loocv_max_abs_const_mm": 1.960968934485038,
+      "per_pose": [
+        {
+          "pose": "pose_01",
+          "kind": "flat",
+          "z_range_mm": [
+            413.57213110113497,
+            489.4465596513406
+          ],
+          "raw_median_err_mm": 7.47551329052726,
+          "loocv_disparity_shift_err_mm": -0.47096306101133223,
+          "loocv_linear_err_mm": -0.9792782431742921,
+          "loocv_const_err_mm": 0.5053670089115485
+        },
+        {
+          "pose": "pose_02",
+          "kind": "flat",
+          "z_range_mm": [
+            392.6838642000433,
+            478.9711217706794
+          ],
+          "raw_median_err_mm": 6.512266866384749,
+          "loocv_disparity_shift_err_mm": -0.9136151808853583,
+          "loocv_linear_err_mm": -0.8497171874661831,
+          "loocv_const_err_mm": -0.6434576666924556
+        },
+        {
+          "pose": "pose_03",
+          "kind": "flat",
+          "z_range_mm": [
+            406.83778069529865,
+            472.0576322061047
+          ],
+          "raw_median_err_mm": 8.93111521610075,
+          "loocv_disparity_shift_err_mm": 1.6670104302731943,
+          "loocv_linear_err_mm": 1.5061587795563014,
+          "loocv_const_err_mm": 1.960968934485038
+        },
+        {
+          "pose": "pose_04",
+          "kind": "flat",
+          "z_range_mm": [
+            405.95909917821314,
+            482.4584816246926
+          ],
+          "raw_median_err_mm": 7.155724533077233,
+          "loocv_disparity_shift_err_mm": -0.5554875024797923,
+          "loocv_linear_err_mm": -0.8556656604542923,
+          "loocv_const_err_mm": 0.1855782514615214
+        },
+        {
+          "pose": "pose_05",
+          "kind": "tilted",
+          "z_range_mm": [
+            375.2194766452591,
+            469.9002074167048
+          ],
+          "raw_median_err_mm": 6.673384114162275,
+          "loocv_disparity_shift_err_mm": -0.24168563755119976,
+          "loocv_linear_err_mm": 0.2362178606786074,
+          "loocv_const_err_mm": -0.48234041891493007
+        },
+        {
+          "pose": "pose_06",
+          "kind": "tilted",
+          "z_range_mm": [
+            388.73136394118666,
+            452.0067995207976
+          ],
+          "raw_median_err_mm": 6.970146281615712,
+          "loocv_disparity_shift_err_mm": 0.2148299267748257,
+          "loocv_linear_err_mm": 0.9231351077757495,
+          "loocv_const_err_mm": -0.18557825146149298
+        }
+      ]
+    },
+    "848x530": {
+      "recommended_model": "disparity_shift_1param",
+      "formula": "z_true_mm = 1.0 / (1.0 / z_meas_mm + disparity_shift_c_inv_mm)",
+      "disparity_shift_c_inv_mm": 4.079240313160583e-05,
+      "equivalent_disparity_offset_px": 0.3030823292391342,
+      "loocv_max_abs_disparity_shift_mm": 3.0493667262723534,
+      "extrapolation_check_mm": [
+        {
+          "z_meas_mm": 250,
+          "disparity_shift_1param": 247.47621264210505,
+          "linear_2param": 258.1190593407441,
+          "disparity_shift_minus_linear_mm": -10.642846698639062
+        },
+        {
+          "z_meas_mm": 300,
+          "disparity_shift_1param": 296.37306908654114,
+          "linear_2param": 303.9542744690417,
+          "disparity_shift_minus_linear_mm": -7.5812053825005705
+        },
+        {
+          "z_meas_mm": 375,
+          "disparity_shift_1param": 369.3499972557325,
+          "linear_2param": 372.7070971614881,
+          "disparity_shift_minus_linear_mm": -3.3570999057556037
+        },
+        {
+          "z_meas_mm": 430,
+          "disparity_shift_1param": 422.58750525472595,
+          "linear_2param": 423.1258338026155,
+          "disparity_shift_minus_linear_mm": -0.5383285478895345
+        },
+        {
+          "z_meas_mm": 490,
+          "disparity_shift_1param": 480.39767788746235,
+          "linear_2param": 478.1280919565726,
+          "disparity_shift_minus_linear_mm": 2.2695859308897752
+        },
+        {
+          "z_meas_mm": 600,
+          "disparity_shift_1param": 585.6655762285094,
+          "linear_2param": 578.9655652388274,
+          "disparity_shift_minus_linear_mm": 6.700010989682028
+        }
+      ],
+      "linear_a": 0.916704302565952,
+      "linear_b_mm": 28.942983699256125,
+      "constant_bias_mm": 7.131983409959162,
+      "z_span_mm": [
+        375.2588716038414,
+        489.4734383690691
+      ],
+      "loocv_max_abs_linear_mm": 2.7951001523442187,
+      "loocv_max_abs_const_mm": 3.5905701871176348,
+      "per_pose": [
+        {
+          "pose": "pose_01",
+          "kind": "flat",
+          "z_range_mm": [
+            413.5570398344143,
+            489.4734383690691
+          ],
+          "raw_median_err_mm": 8.339958895594918,
+          "loocv_disparity_shift_err_mm": 0.0036142865826604975,
+          "loocv_linear_err_mm": -0.8368256111981509,
+          "loocv_const_err_mm": 1.4029514136425973
+        },
+        {
+          "pose": "pose_02",
+          "kind": "flat",
+          "z_range_mm": [
+            393.07605350899433,
+            478.6907448121806
+          ],
+          "raw_median_err_mm": 6.5139887489826265,
+          "loocv_disparity_shift_err_mm": -1.5839441003640786,
+          "loocv_linear_err_mm": -1.506886112405084,
+          "loocv_const_err_mm": -0.8129705889833758
+        },
+        {
+          "pose": "pose_03",
+          "kind": "flat",
+          "z_range_mm": [
+            407.00137195762665,
+            472.12487952050526
+          ],
+          "raw_median_err_mm": 10.527577669069956,
+          "loocv_disparity_shift_err_mm": 3.0493667262723534,
+          "loocv_linear_err_mm": 2.7951001523442187,
+          "loocv_const_err_mm": 3.5905701871176348
+        },
+        {
+          "pose": "pose_04",
+          "kind": "flat",
+          "z_range_mm": [
+            405.52575527313604,
+            482.4755597633487
+          ],
+          "raw_median_err_mm": 7.326959337966002,
+          "loocv_disparity_shift_err_mm": -0.7516324228650433,
+          "loocv_linear_err_mm": -1.295447053429882,
+          "loocv_const_err_mm": 0.3899518560136812
+        },
+        {
+          "pose": "pose_05",
+          "kind": "tilted",
+          "z_range_mm": [
+            375.2588716038414,
+            469.57497141191385
+          ],
+          "raw_median_err_mm": 6.937007481952321,
+          "loocv_disparity_shift_err_mm": -0.3329479949114216,
+          "loocv_linear_err_mm": 0.7391966328158901,
+          "loocv_const_err_mm": -0.3899518560136812
+        },
+        {
+          "pose": "pose_06",
+          "kind": "tilted",
+          "z_range_mm": [
+            388.8733674083168,
+            452.0693250441688
+          ],
+          "raw_median_err_mm": 6.828529975836261,
+          "loocv_disparity_shift_err_mm": -0.6176392824400239,
+          "loocv_linear_err_mm": 0.35649362679103547,
+          "loocv_const_err_mm": -0.4984293621297411
+        }
+      ]
+    }
+  },
+  "bare_table_plane_rgb_cam": {
+    "normal": [
+      0.01308198900032976,
+      -0.6068936276857657,
+      -0.7946753967741838
+    ],
+    "offset_mm": 389.84307357288174
+  },
+  "workspace_xy_mm": [
+    [
+      160.0,
+      -220.0
+    ],
+    [
+      390.0,
+      -220.0
+    ],
+    [
+      390.0,
+      220.0
+    ],
+    [
+      160.0,
+      220.0
+    ]
+  ],
+  "table_z_mm": -2.4
+}
