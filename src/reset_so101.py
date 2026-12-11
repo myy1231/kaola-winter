@@ -27,6 +27,7 @@ from kaola_arm.follower import (
     session,
 )
 from kaola_arm.geometry import check_joint_pose, forward, joint_bounds, load_camera, model_mapping, park_bounds, validate_path
+from kaola_arm.motion import plan_interpolation_fractions
 from kaola_arm.planning import JOINTS, MOTORS, vector
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,9 +35,10 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PARK_DEG = (-6.5, -104.0, 92.0, 82.0, -90.46)
 DEFAULT_PARK_GRIPPER = 5.0
 
-PARK_STEP_DEG = 0.5          # 20 Hz 下每轴最大 10°/s，柔和慢速归位
-PARK_GRIP_STEP = 1.5
-PARK_ACCEL = 15
+PARK_STEP_DEG = 0.65         # 30 Hz Minimum-Jerk 下峰值 19.5°/s，起停加速度为 0 更柔和
+PARK_GRIP_STEP = 1.8
+PARK_CONTROL_HZ = 30.0
+PARK_ACCEL = 25
 PARK_TRACKING_ERR_DEG = 10.0
 PARK_RELATIVE_DEG = 9.0
 SOFT_TORQUE_STEPS = (400, 200, 100, 50)
@@ -135,17 +137,25 @@ def _prepare_for_motion(robot, bounds, torque_flags):
 
 
 def _move_smooth(robot, name, target_joints, target_gripper, cfg, bounds):
-    """以 20 Hz 慢速直线插值并实时监控跟随误差、限位与舵机健康。"""
+    """以 30 Hz Minimum-Jerk S 曲线平滑插值并实时监控跟随误差、限位与舵机健康。"""
     start = checked_pose(motor_snapshot(robot)[0], bounds, "当前关节反馈")
     target = checked_pose(np.r_[target_joints, target_gripper], bounds, name)
     validate_path(cfg, start[:5], target[:5], label=name, bounds=bounds)
 
-    step_limits = np.array([PARK_STEP_DEG] * 5 + [PARK_GRIP_STEP], dtype=float)
-    count = max(1, int(np.ceil(float(np.max(np.abs(target - start) / step_limits)))))
+    fractions = plan_interpolation_fractions(
+        start,
+        target,
+        joint_step_deg=PARK_STEP_DEG,
+        gripper_step=PARK_GRIP_STEP,
+        profile="minimum_jerk",
+    )
+    dt = 1.0 / PARK_CONTROL_HZ
+    health_stride = max(1, round(PARK_CONTROL_HZ * 0.5))
     previous = start
+    next_tick = time.monotonic()
 
-    for tick in range(1, count + 1):
-        command = start + (target - start) * (tick / count)
+    for tick, frac in enumerate(fractions, 1):
+        command = start + (target - start) * float(frac)
         actual, _ = motor_snapshot(robot)
         actual = checked_pose(actual, bounds, "当前关节反馈")
         if float(np.max(np.abs(previous[:5] - actual[:5]))) > PARK_TRACKING_ERR_DEG:
@@ -161,9 +171,15 @@ def _move_smooth(robot, name, target_joints, target_gripper, cfg, bounds):
         validate_path(cfg, actual[:5], sent[:5], label=name, bounds=bounds)
         robot.bus.sync_write("Goal_Position", raw_ticks, normalize=False)
         previous = sent
-        if tick % 10 == 0:
+        if tick % health_stride == 0:
             _check_health(robot, check_load=True)
-        time.sleep(0.05)
+        next_tick += dt
+        now = time.monotonic()
+        sleep_s = next_tick - now
+        if sleep_s > 0.0:
+            time.sleep(sleep_s)
+        else:
+            next_tick = now
 
     # 等待稳态停稳（最多 2.5 秒）
     deadline = time.monotonic() + 2.5
@@ -180,7 +196,7 @@ def _move_smooth(robot, name, target_joints, target_gripper, cfg, bounds):
         last_actual = actual
         if settled >= 4:
             return
-        time.sleep(0.05)
+        time.sleep(dt)
 
     final_actual = last_actual if last_actual is not None else checked_pose(motor_snapshot(robot)[0], bounds, "当前关节反馈")
     max_err = float(np.max(np.abs(final_actual[:5] - target[:5])))

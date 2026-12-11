@@ -257,7 +257,7 @@ def refine_stage1_pick(cfg, hover_joints, frame, *, bounds=None, measured_cube=N
     task = cfg["stage1_task"]
     g = cfg["geometry"]
     table_z = float(g["table_z_mm"])
-    support_z = table_z if measured_cube is None else max(table_z, float(measured_cube["support_z_mm"]))
+    support_z = table_z if measured_cube is None else max(table_z, float(measured_cube.get("support_z_mm", table_z)))
     cube_edge = float(task.get("cube_edge_mm", 40.0))
 
     # 关键步骤 1：在悬停画面中先找粉色框，再严格裁剪出粉色框内的蓝块掩膜。
@@ -279,7 +279,7 @@ def refine_stage1_pick(cfg, hover_joints, frame, *, bounds=None, measured_cube=N
         if results["pink"].contour is None or results["blue"].center is None:
             raise ValueError("悬停精修时未能同时识别粉色框与框内蓝块")
         blue_mask = masks["blue"]
-        if measured_cube is not None:
+        if measured_cube is not None and "support_z_mm" in measured_cube:
             from kaola_vision.triangulation import full_cube_contour
             contour = full_cube_contour(frame, results["blue"].contour, hover_vision, seg_model=seg_model)
             blue_mask = np.zeros_like(blue_mask)

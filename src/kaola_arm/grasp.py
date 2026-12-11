@@ -148,7 +148,7 @@ def pick_from_hover(cfg, cube, hover, bounds):
     raise _no_route(failures)
 
 
-def plan_grasp(cfg, cube, target, bounds, *, source=None, hover=None):
+def plan_grasp(cfg, cube, target, bounds, *, source=None, hover=None, collision_frames=None):
     home = check_joint_pose(cfg["home_deg"], bounds, "home_deg")
     closed, opened = vector([cfg["grip_close"], cfg["grip_open"]], 2, "夹爪开度")
     hold_min, hold_max = vector(cfg["holding_range"], 2, "夹住物块时的开度范围")
@@ -156,7 +156,10 @@ def plan_grasp(cfg, cube, target, bounds, *, source=None, hover=None):
         raise ValueError("开度顺序应为空夹闭合 < 持物范围 < 张开")
     center, rotation = _cube_transform(cfg, cube)
     scene = None
-    if source is not None:
+    if collision_frames is not None:
+        from .grasp_collision import GraspCollisionScene
+        scene = GraspCollisionScene(cfg, collision_frames[0], collision_frames[1], center, rotation)
+    elif source is not None:
         from .grasp_collision import GraspCollisionScene
         scene = GraspCollisionScene(cfg, source, target, center, rotation)
 

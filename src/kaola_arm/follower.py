@@ -1,6 +1,7 @@
 """LeRobot 0.4.4 的 SO-101 从臂接口；离线规划无需安装本模块的硬件依赖。"""
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 import json
 import sys
@@ -11,6 +12,11 @@ import numpy as np
 
 from .feedback import align, checked_settings, refine_stage1_pick, verify_live, verify_stage1_transfer
 from .geometry import check_joint_pose, joint_bounds, pixel_to_base, validate_path
+from .motion import (
+    plan_interpolation_fractions,
+    resolve_acceleration,
+    resolve_motion_settings,
+)
 from .observation import MAX_REOBSERVATIONS, choose_recovery_joints, frame_recovery_targets
 from .perception import SceneNotFound, capture_scene, check_second_view_frame, check_observation_frame, stable_measurement
 from .run_recording import current_recording
@@ -22,6 +28,29 @@ JOINT_STEP_DEG = 0.6
 STARTUP_SAG_MARGIN_DEG = 1.5
 RELATIVE_TARGET_DEG = 9.0
 MOTOR_ACCELERATION = 20
+
+
+class MotionCanceledError(RuntimeError):
+    """收到上位机急停或任务取消信号时抛出，由 hold_on_motion_error 接管原地锁停。"""
+
+
+_cancel_checker: ContextVar = ContextVar("kaola_motion_cancel_checker", default=None)
+
+
+@contextmanager
+def cancellation_scope(checker):
+    """在当前执行上下文中注册急停检测回调（返回 True 时 50 ms 内安全中止）。"""
+    token = _cancel_checker.set(checker)
+    try:
+        yield
+    finally:
+        _cancel_checker.reset(token)
+
+
+def _check_canceled(label: str = "动作") -> None:
+    checker = _cancel_checker.get()
+    if checker is not None and checker():
+        raise MotionCanceledError(f"{label}收到急停请求，已中止并原地保持力矩")
 
 
 @contextmanager
@@ -168,7 +197,7 @@ def _goal_with_gravity_feedforward(target_joints, direction, cfg, bounds):
 
 
 def move(robot, step, cfg, was_holding, *, bounds=None, monitor_health=False):
-    """以 20 Hz 插值，检查实际反馈；持物时夹爪会被蓝块挡在闭合目标之前。"""
+    """以可配置高频（默认 40 Hz）分段 Minimum-Jerk S 曲线插值并节拍对齐，严格维持直线路径与安全护栏。"""
     recording = current_recording.get()
     if bounds is None:
         bounds = joint_bounds(cfg, read_joint_bounds(robot))
@@ -182,34 +211,68 @@ def move(robot, step, cfg, was_holding, *, bounds=None, monitor_health=False):
         start[-1] = target[-1]
     holding_range = cfg["holding_range"]
     grip_low, grip_high = holding_range
-    # 五个关节最多 12 度/秒，夹爪最多 30 个开度单位/秒。
-    count = max(1, int(np.ceil(max(abs(target - start) / np.array([JOINT_STEP_DEG] * 5 + [1.5])))))
+
+    waypoint = getattr(step, "waypoint", "") or ""
+    motion = resolve_motion_settings(
+        cfg,
+        waypoint=waypoint,
+        default_acceleration=MOTOR_ACCELERATION,
+    )
+    fractions = plan_interpolation_fractions(
+        start,
+        target,
+        joint_step_deg=motion.joint_step_deg,
+        gripper_step=motion.gripper_step,
+        profile=motion.profile,
+    )
+    dt = motion.dt
+    health_stride = max(1, round(motion.control_hz * 0.5))
     previous = start
     if recording is not None:
-        recording.write("move_start", step=step.name, target_joints_deg=np.asarray(step.joints).tolist(),
-                        target_gripper_percent=float(step.opening), holding=bool(step.holding))
-    for tick in range(1, count + 1):
-        if monitor_health and tick % 10 == 0:
+        recording.write(
+            "move_start",
+            step=step.name,
+            target_joints_deg=np.asarray(step.joints).tolist(),
+            target_gripper_percent=float(step.opening),
+            holding=bool(step.holding),
+            profile=motion.profile,
+            control_hz=motion.control_hz,
+            joint_step_deg=motion.joint_step_deg,
+        )
+
+    next_tick = time.monotonic()
+    for tick, frac in enumerate(fractions, 1):
+        _check_canceled(step.name)
+        if monitor_health and tick % health_stride == 0:
             check_servo_health(robot)
-        command = start + (target - start) * (tick / count)
+        command = start + (target - start) * float(frac)
         actual, ticks = motor_snapshot(robot)
         if recording is not None:
             recording.motion(step.name, "moving", actual, ticks, previous)
         check_tracking(step, actual, previous, carrying, holding_range)
         previous = send_pose(robot, command, bounds, actual=actual, cfg=cfg)
-        time.sleep(0.05)
+        next_tick += dt
+        now = time.monotonic()
+        sleep_s = next_tick - now
+        if sleep_s > 0.0:
+            time.sleep(sleep_s)
+        else:
+            next_tick = now
 
-    # 连续几次到位才切换阶段；STS3215 无积分项，存在 1–3° 重力/静摩擦稳态静差（上限由 check_tracking 约束）。
-    # 当连续四帧关节几乎不再变化（Δ ≤ 0.25°）且已停在期望物理位姿合理静差内即判定稳态到位：
+    # 连续若干帧到位才切换阶段；STS3215 无积分项，存在 1–3° 重力/静摩擦稳态静差（上限由 check_tracking 约束）。
     # - 施加方向前馈的搬运步允许 ≤ 4.5°；
     # - 未加前馈的观察位/原地张爪步允许 ≤ 3.0°（与 check_home / view_tolerance_deg 保持一致）。
+    # - 纯空中过渡路点（pick_lift / place_hover / place_up）使用较少确认帧，消除段间多余顿挫。
     deadline = time.monotonic() + 2
     settled = 0
     last_actual = None
     actual = start
     has_ff = bool(cfg.get("gravity_feedforward_ticks") and getattr(step, "direction", ""))
     still_tol = 4.5 if has_ff else 3.0
+    required_settled = motion.settle_frames
+    settle_next_tick = time.monotonic()
     while time.monotonic() < deadline:
+        _check_canceled(step.name)
         actual, ticks = motor_snapshot(robot)
         if recording is not None:
             recording.motion(step.name, "settling", actual, ticks, previous)
@@ -225,9 +288,15 @@ def move(robot, step, cfg, was_holding, *, bounds=None, monitor_health=False):
         )
         settled = settled + 1 if (near_target or still_near_physical) and grip_ok else 0
         last_actual = actual
-        if settled >= 4:
+        if settled >= required_settled:
             return
-        time.sleep(0.05)
+        settle_next_tick += dt
+        now = time.monotonic()
+        sleep_s = settle_next_tick - now
+        if sleep_s > 0.0:
+            time.sleep(sleep_s)
+        else:
+            settle_next_tick = now
     diffs = np.abs(actual[:5] - step.joints)
     worst_idx = int(np.argmax(diffs))
     raise RuntimeError(
@@ -295,17 +364,18 @@ def _configure_stage1_keep_torque(robot, check_pose, cfg):
     check_pose(current)
     _check_servo_health(robot)
 
+    accel = resolve_acceleration(cfg, default=MOTOR_ACCELERATION)
     powered = [m for m in JOINTS if bus.read("Torque_Enable", m, normalize=False)]
     if powered and (len(powered) != len(JOINTS) or
                     any(bus.read("Operating_Mode", m, normalize=False) != 0 for m in powered)):
         raise RuntimeError("五轴力矩或位置模式不一致，请先支撑从臂并检查舵机状态")
     if not powered:
         # 若五轴尚未上电（例如刚通电由操作者托举在观察位），走完整初始化流程。
-        configure_position_control(robot, check_pose)
+        configure_position_control(robot, check_pose, acceleration=accel)
     else:
         # F1–F5 保持持续上电，只更新 SRAM 加速度与目标位置，绝不卸力。
         for m in JOINTS:
-            bus.write("Acceleration", m, MOTOR_ACCELERATION)
+            bus.write("Acceleration", m, accel)
             bus.write("Goal_Position", m, ticks[m], normalize=False, num_retry=3)
 
     # 夹爪 F6 统一采用实测验证的低力矩上限（默认 220），夹稳蓝块又不伤舵机和 3D 打印夹指。
@@ -313,7 +383,7 @@ def _configure_stage1_keep_torque(robot, check_pose, cfg):
     if not 120 <= close_cap <= 500:
         raise ValueError(f"gripper_ticks.close_torque_limit={close_cap} 超出安全范围 [120, 500]")
     bus.write("Torque_Limit", "gripper", close_cap)
-    bus.write("Acceleration", "gripper", MOTOR_ACCELERATION)
+    bus.write("Acceleration", "gripper", accel)
     bus.write("Goal_Position", "gripper", ticks["gripper"], normalize=False, num_retry=3)
     bus.write("Torque_Enable", "gripper", 1)
 
@@ -324,7 +394,7 @@ def _release_gripper_only(robot):
     robot.bus.write("Torque_Limit", "gripper", 500)
 
 
-def configure_position_control(robot, check_pose):
+def configure_position_control(robot, check_pose, *, acceleration=MOTOR_ACCELERATION):
     """在有支撑的起点配置 0.4.4 从臂参数，最后才启用力矩。"""
     bus = robot.bus
 
@@ -335,7 +405,7 @@ def configure_position_control(robot, check_pose):
 
     checked_snapshot()
     bus.disable_torque(num_retry=5)
-    bus.configure_motors(maximum_acceleration=MOTOR_ACCELERATION, acceleration=MOTOR_ACCELERATION)
+    bus.configure_motors(maximum_acceleration=acceleration, acceleration=acceleration)
     # 与 LeRobot 0.4.4 SOFollower.configure 的 STS3215 设置一致；
     # 上游方法返回前已经上力矩，这里需要在两步之间写入当前实测位置。
     for motor in MOTORS:
@@ -363,7 +433,11 @@ def start_position_control(robot, home, cfg, *, bounds=None):
     if cfg.get("stage1_task"):
         _configure_stage1_keep_torque(robot, check_start, cfg)
     else:
-        configure_position_control(robot, check_start)
+        configure_position_control(
+            robot,
+            check_start,
+            acceleration=resolve_acceleration(cfg, default=MOTOR_ACCELERATION),
+        )
 
 
 @contextmanager
@@ -749,6 +823,7 @@ def execute(robot, steps, cfg, centers, reference, *, cam=None, feedback=True,
         # 闭环腕部任务最后先回抓前观察位；验收之后再走原计划的停靠段。
         stage1 = bool(cfg.get("stage1_task"))
         for step in motion_steps:
+            _check_canceled(step.name)
             if step.waypoint in corrected:
                 step = replace(step, joints=corrected[step.waypoint])
             print(step.name, flush=True)

@@ -51,6 +51,16 @@
     22.63,
     24.34
   ],
+  "motion": {
+    "profile": "minimum_jerk",
+    "control_hz": 40.0,
+    "fast_step_deg": 1.0,
+    "fine_step_deg": 0.55,
+    "gripper_step": 2.0,
+    "acceleration": 45,
+    "transit_settle_frames": 2,
+    "precise_settle_frames": 4
+  },
   "gripper_ticks": {
     "open_tick": 2150,
     "close_goal_tick": 1792,
