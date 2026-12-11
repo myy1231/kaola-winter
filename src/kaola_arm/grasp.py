@@ -1,10 +1,40 @@
 """从物块的三维位姿选择一对可夹侧面，规划并校验从粉框到橙框的动作。"""
+from itertools import product
+
 import numpy as np
 from scipy.spatial.transform import Rotation
 
 from .geometry import check_joint_pose, topdown_pose, validate_path
 from .planning import _stage1_steps, pick_settings, vector
 from .wrist import tool_pose
+
+
+STRICT_MISALIGNMENT_DEG = 12.0
+FALLBACK_MISALIGNMENT_DEG = 22.0
+MAX_IN_PLANE_YAW_DEG = 12.0
+BOUNDARY_EPS_DEG = 1e-6
+FALLBACK_COST_OFFSET = 1000.0
+
+
+def _approach_axis(radial, tilt):
+    angle = np.deg2rad(tilt)
+    return radial * np.sin(angle) - [0., 0., np.cos(angle)]
+
+
+def _misalignment_deg(normal_dot_z):
+    return np.degrees(np.arcsin(np.clip(abs(normal_dot_z), 0., 1.)))
+
+
+def _in_plane_yaw_deg(axis, normal, other):
+    return np.degrees(np.arctan2(abs(axis @ other), abs(axis @ normal)))
+
+
+def _within_angle_limit(angle, limit):
+    return angle <= limit + BOUNDARY_EPS_DEG
+
+
+def _is_strict(misalignment):
+    return _within_angle_limit(misalignment, STRICT_MISALIGNMENT_DEG)
 
 
 def _grasp_directions(cfg, xy, rotation, seed, *, clutter_dirs=()):
@@ -19,8 +49,9 @@ def _grasp_directions(cfg, xy, rotation, seed, *, clutter_dirs=()):
     radial = np.r_[xy / radius, 0.]
     preferred = tool_pose(cfg["geometry"], seed)[:3, 0]
     clutter_vecs = [np.asarray(v, dtype=float)[:2] for v in (clutter_dirs or ())]
-    candidates = []
-    for normal in (rotation[:, 0], -rotation[:, 0], rotation[:, 1], -rotation[:, 1]):
+    strict, fallback = [], []
+    side_x, side_y = rotation[:, 0], rotation[:, 1]
+    for normal, other in ((side_x, side_y), (-side_x, side_y), (side_y, side_x), (-side_y, side_x)):
         exact = (np.degrees(np.arctan2(normal[2], normal @ radial)) + 90.) % 180. - 90.
         clutter_penalty = 0.0
         if clutter_vecs:
@@ -33,12 +64,24 @@ def _grasp_directions(cfg, xy, rotation, seed, *, clutter_dirs=()):
                 if max_align > 0.55:
                     clutter_penalty = 25.0 * (max_align - 0.55)
         for tilt in dict.fromkeys([nominal, float(np.clip(exact, 0., 55.)), 12., 38.]):
-            z = radial * np.sin(np.deg2rad(tilt)) - [0., 0., np.cos(np.deg2rad(tilt))]
-            misalignment = np.degrees(np.arcsin(np.clip(abs(normal @ z), 0., 1.)))
-            if misalignment <= 12.:
-                cost = misalignment + .45 * abs(tilt - nominal) + 3. * (1. - normal @ preferred) + clutter_penalty
-                candidates.append((cost, tilt, normal))
-    return sorted(candidates, key=lambda c: c[0])
+            z = _approach_axis(radial, tilt)
+            dot = normal @ z
+            misalignment = _misalignment_deg(dot)
+            if not _within_angle_limit(misalignment, FALLBACK_MISALIGNMENT_DEG):
+                continue
+            cost = misalignment + .45 * abs(tilt - nominal) + 3. * (1. - normal @ preferred) + clutter_penalty
+            if _is_strict(misalignment):
+                strict.append((cost, tilt, normal))
+                continue
+            x_des = normal - dot * z
+            length = np.linalg.norm(x_des)
+            if length >= 1e-3:
+                yaw = _in_plane_yaw_deg(x_des / length, normal, other)
+                if _within_angle_limit(yaw, MAX_IN_PLANE_YAW_DEG):
+                    fallback.append((cost, tilt, normal))
+    offset = max(FALLBACK_COST_OFFSET, max((cost for cost, _, _ in strict), default=0.) + 1.)
+    return sorted(strict + [(offset + cost, tilt, normal) for cost, tilt, normal in fallback],
+                  key=lambda c: c[0])
 
 
 def _placement(cfg, target, relative_rotation, carried_tcp, bounds, seed):
@@ -92,7 +135,9 @@ def _cube_transform(cfg, cube):
 
 def _pick_candidates(cfg, cube, center, rotation, bounds, hover, failures):
     g = cfg["geometry"]
-    edge = float(cfg["stage1_task"]["cube_edge_mm"])
+    task = cfg["stage1_task"]
+    edge = float(task["cube_edge_mm"])
+    nominal = task.get("pick_approach_tilt_deg", 25.)
     xy = center[:2]
     tcp = vector(g["tcp_offset_mm"], 3, "tcp_offset_mm")
     delta = (cfg.get("gripper_ticks") or {}).get("open_tcp_offset_delta_mm", [-5., 0., 0.])
@@ -100,35 +145,93 @@ def _pick_candidates(cfg, cube, center, rotation, bounds, hover, failures):
     pick = pick_settings(cfg, cube)
     seed = cfg["home_deg"] if hover is None else hover
     directions = _grasp_directions(cfg, xy, rotation, seed, clutter_dirs=cube.get("clutter_directions_base", ()))
+    radial = np.r_[xy / np.linalg.norm(xy), 0.]
+    side_x, side_y = rotation[:, 0], rotation[:, 1]
+    strict, fallback = [], []
+    for _, tilt, normal in directions:
+        misalignment = _misalignment_deg(normal @ _approach_axis(radial, tilt))
+        tier = strict if _is_strict(misalignment) else fallback
+        tier.append((tilt, normal))
+
     # 中部被框壁挡住时，在同一对侧面上尝试略高的接触点，仍位于两侧面的内部。
-    for offset, lateral_gap in ((0., 0.), (0., 4.), (edge * .15, 0.), (edge * .15, 4.)):
-        contact = np.r_[xy, pick["work_z_mm"]] + offset * rotation[:, 2]
-        entry_tcp = open_tcp - [lateral_gap, 0., 0.]
-        for _, tilt, normal in directions:
-            def pick_at(z, effector, q, location):
-                return topdown_pose(cfg, [*location, z], tilt, cube["yaw_deg"], closing_axis=normal,
+    offsets = ((0., 0.), (0., 4.), (edge * .15, 0.), (edge * .15, 4.))
+    for tier, angle_limit in ((strict, STRICT_MISALIGNMENT_DEG), (fallback, FALLBACK_MISALIGNMENT_DEG)):
+        for (offset, lateral_gap), (tilt, normal) in product(offsets, tier):
+            contact = np.r_[xy, pick["work_z_mm"]] + offset * rotation[:, 2]
+            entry_tcp = open_tcp - [lateral_gap, 0., 0.]
+
+            def pick_at(z, effector, q, location, approach_tilt=tilt):
+                return topdown_pose(cfg, [*location, z], approach_tilt, cube["yaw_deg"], closing_axis=normal,
                                     tcp_offset_mm=effector, bounds=bounds, seed=q)[0]
+
+            def _transit_poses(z, effector, q, location):
+                try:
+                    primary = pick_at(z, effector, q, location)
+                except ValueError as error:
+                    first_error = error
+                else:
+                    first_error = None
+                    yield primary
+
+                alternatives = (t for t in dict.fromkeys((nominal, 25., 30., 38.)) if abs(t - tilt) > 1e-6)
+                for alternative in sorted(alternatives, key=lambda t: abs(t - tilt)):
+                    try:
+                        alternate_pose = pick_at(z, effector, q, location, alternative)
+                    except ValueError:
+                        continue
+                    first_error = None
+                    yield alternate_pose
+                if first_error is not None:
+                    raise first_error
 
             try:
                 grasp = pick_at(contact[2], entry_tcp, hover, contact[:2])
                 pre_z = pick.get("pregrasp_z_mm", pick["work_z_mm"] + 36.)
                 pre_xy = contact[:2] + rotation[:2, 2] / rotation[2, 2] * (pre_z - contact[2])
                 pre = pick_at(pre_z, entry_tcp, grasp, pre_xy)
-                high = hover if hover is not None else pick_at(pick["hover_z_mm"], entry_tcp, pre, contact[:2])
                 tool = tool_pose(g, grasp)
-                if tool[:3, 0] @ normal < np.cos(np.deg2rad(12.)):
-                    raise ValueError("两指闭合方向偏离实测侧面法向")
+                closing = tool[:3, 0]
+                alignment = closing @ normal
+                actual_angle = np.degrees(np.arccos(np.clip(alignment, -1., 1.)))
+                if alignment <= 0. or not _within_angle_limit(actual_angle, angle_limit):
+                    raise ValueError(f"两指闭合方向偏离实测侧面法向 {actual_angle:.2f}°，"
+                                     f"上限 {angle_limit:.2f}°")
+                if tier is fallback:
+                    other = side_y if abs(normal @ side_x) > .5 else side_x
+                    actual_yaw = _in_plane_yaw_deg(closing, normal, other)
+                    if not _within_angle_limit(actual_yaw, MAX_IN_PLANE_YAW_DEG):
+                        raise ValueError(f"两指闭合方向的面内偏角 {actual_yaw:.2f}°，"
+                                         f"上限 {MAX_IN_PLANE_YAW_DEG:.2f}°")
+                validate_path(cfg, pre, grasp, label="抓取轨迹", bounds=bounds)
                 carried_tcp = tool[:3, :3].T @ (center - tool[:3, 3])
                 # 单动夹指闭合时沿工具 +X 将物块推向固定夹指，夹持中心 X 归于标定值。
                 carried_tcp[0] = tcp[0]
                 relative_rotation = tool[:3, :3].T @ rotation
                 lift_z = pick.get("lift_z_mm", pick["hover_z_mm"])
                 lift_z += max(0., tool[2, :3] @ (carried_tcp - tcp))
-                lift = pick_at(lift_z, carried_tcp, grasp, xy)
-                route = (high, pre, grasp, lift)
-                for first, last in zip(route, route[1:]):
-                    validate_path(cfg, first, last, label="抓取轨迹", bounds=bounds)
-                yield route, relative_rotation, carried_tcp
+                highs = (hover,) if hover is not None else _transit_poses(
+                    pick["hover_z_mm"], entry_tcp, pre, contact[:2])
+                lifts = _transit_poses(lift_z, carried_tcp, grasp, xy)
+                valid_lifts = []
+                for high in highs:
+                    try:
+                        validate_path(cfg, high, pre, label="抓取轨迹", bounds=bounds)
+                    except ValueError as error:
+                        failures.append(str(error))
+                        continue
+                    # 抬升的起点始终是同一个夹取姿态，可复用已经通过校验的抬升解。
+                    for lift in valid_lifts:
+                        yield (high, pre, grasp, lift), relative_rotation, carried_tcp
+                    for lift in lifts:
+                        try:
+                            validate_path(cfg, grasp, lift, label="抓取轨迹", bounds=bounds)
+                        except ValueError as error:
+                            failures.append(str(error))
+                            continue
+                        valid_lifts.append(lift)
+                        yield (high, pre, grasp, lift), relative_rotation, carried_tcp
+                    if not valid_lifts:
+                        break
             except ValueError as error:
                 failures.append(str(error))
 
@@ -170,6 +273,10 @@ def plan_grasp(cfg, cube, target, bounds, *, source=None, hover=None, collision_
             steps = _stage1_steps(home, opened, closed, pick, place)
             remaining = steps if hover is None else steps[1:]
             for first, last in zip(remaining, remaining[1:]):
+                if (first.waypoint, last.waypoint) in (
+                    ("pick_hover", "pick_pre"), ("pick_pre", "pick_work"), ("pick_work", "pick_lift")
+                ):
+                    continue  # 已由 _pick_candidates 校验。
                 validate_path(cfg, first.joints, last.joints, label=last.name, bounds=bounds)
             if scene is not None:
                 scene.validate(remaining)
