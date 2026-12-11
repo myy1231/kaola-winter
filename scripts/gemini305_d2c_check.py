@@ -86,57 +86,55 @@ def classify_edge(obj_name: str, edge_name: str) -> str:
     return "class_c_occlusion_or_thin"
 
 
-def serialize_camera_param(cp: Any) -> dict[str, Any]:
-    """Convert pyorbbecsdk CameraParam into a plain JSON-serializable dict."""
-    di, ri = cp.depth_intrinsic, cp.rgb_intrinsic
-    dd, rd = cp.depth_distortion, cp.rgb_distortion
-    tr = cp.transform
-    rot = np.asarray(tr.rot, dtype=float).reshape(3, 3).tolist()
-    tvec = np.asarray(tr.transform, dtype=float).reshape(3).tolist()
+def serialize_intrinsic(intrinsic: Any) -> dict[str, Any]:
     return {
-        "depth_intrinsic": {
-            "width": int(di.width),
-            "height": int(di.height),
-            "fx": float(di.fx),
-            "fy": float(di.fy),
-            "cx": float(di.cx),
-            "cy": float(di.cy),
-        },
-        "rgb_intrinsic": {
-            "width": int(ri.width),
-            "height": int(ri.height),
-            "fx": float(ri.fx),
-            "fy": float(ri.fy),
-            "cx": float(ri.cx),
-            "cy": float(ri.cy),
-        },
-        "depth_distortion": {
-            "model": str(dd.model),
-            "k1": float(dd.k1),
-            "k2": float(dd.k2),
-            "k3": float(dd.k3),
-            "k4": float(dd.k4),
-            "k5": float(dd.k5),
-            "k6": float(dd.k6),
-            "p1": float(dd.p1),
-            "p2": float(dd.p2),
-        },
-        "rgb_distortion": {
-            "model": str(rd.model),
-            "k1": float(rd.k1),
-            "k2": float(rd.k2),
-            "k3": float(rd.k3),
-            "k4": float(rd.k4),
-            "k5": float(rd.k5),
-            "k6": float(rd.k6),
-            "p1": float(rd.p1),
-            "p2": float(rd.p2),
-        },
-        "depth_to_rgb": {
-            "rotation": rot,
-            "translation_mm": tvec,
-        },
+        "width": int(intrinsic.width), "height": int(intrinsic.height),
+        "fx": float(intrinsic.fx), "fy": float(intrinsic.fy),
+        "cx": float(intrinsic.cx), "cy": float(intrinsic.cy),
     }
+
+
+def serialize_distortion(distortion: Any) -> dict[str, Any]:
+    coefficients = {
+        key: float(getattr(distortion, key))
+        for key in ("k1", "k2", "k3", "k4", "k5", "k6", "p1", "p2")
+    }
+    return {"model": str(distortion.model), **coefficients}
+
+
+def serialize_extrinsic(transform: Any) -> dict[str, Any]:
+    return {
+        "rotation": np.asarray(transform.rot, dtype=float).reshape(3, 3).tolist(),
+        "translation_mm": np.asarray(transform.transform, dtype=float).reshape(3).tolist(),
+    }
+
+
+def serialize_camera_param(cp: Any) -> dict[str, Any]:
+    """Keep the archived RGB-D metadata schema for all calibration tools."""
+    return {
+        "depth_intrinsic": serialize_intrinsic(cp.depth_intrinsic),
+        "rgb_intrinsic": serialize_intrinsic(cp.rgb_intrinsic),
+        "depth_distortion": serialize_distortion(cp.depth_distortion),
+        "rgb_distortion": serialize_distortion(cp.rgb_distortion),
+        "depth_to_rgb": serialize_extrinsic(cp.transform),
+    }
+
+
+def load_confirmed_preset(device: Any, name: str, timeout_s: float = 5.0) -> str:
+    """Allow transient readback errors while the firmware applies a preset."""
+    device.load_preset(name)
+    time.sleep(0.35)
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            reported = device.get_current_preset_name()
+        except Exception as error:  # SDK OBError does not inherit from RuntimeError.
+            reported = f"readback failed ({error})"
+        if reported == name:
+            return reported
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"Expected camera preset {name!r}, last readback: {reported!r}")
+        time.sleep(0.2)
 
 
 def read_align_filter_config(af: Any) -> dict[str, float]:
@@ -160,8 +158,7 @@ def capture_paired_frames(
     also_capture_raw_and_td0: bool = False,
 ) -> dict[str, Any]:
     """Capture paired RGB + Depth framesets under a given preset and alignment mode."""
-    dev.load_preset(preset_name)
-    time.sleep(0.35)
+    confirmed_preset = load_confirmed_preset(dev, preset_name)
 
     pipe = ob.Pipeline(dev)
     cfg = ob.Config()
@@ -264,7 +261,7 @@ def capture_paired_frames(
         pipe.stop()
 
     return {
-        "preset": preset_name,
+        "preset": confirmed_preset,
         "align_mode": align_mode,
         "rgbs": rgbs,
         "depths_aligned": depths_aligned,

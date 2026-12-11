@@ -1,0 +1,265 @@
+{
+  "pose": "boardA_blue",
+  "max_joint_delta_deg": 0.0,
+  "reprojection_rmse_px": {
+    "wrist": 0.5642258622012698,
+    "1280x800": 0.1540589070337038,
+    "848x530": 0.22054746764276767
+  },
+  "board_rgb_alignment": {
+    "1280x800": {
+      "raw_T_vs_wrist_3d_mean_mm": 0.28887863308270456,
+      "raw_T_vs_wrist_3d_max_mm": 0.49382891339364504,
+      "raw_T_vs_wrist_xyz_mean_mm": [
+        0.11504491275798542,
+        -0.028335819568538412,
+        -0.0066600292265455
+      ],
+      "anchored_T_vs_wrist_xy_max_mm": 0.15328804490016212,
+      "anchored_T_vs_wrist_z_mean_mm": 4.121762447792797,
+      "board_z_anchored_mean_mm": 0.26552706414198657,
+      "expected_board_z_mm": 0.25
+    },
+    "848x530": {
+      "raw_T_vs_wrist_3d_mean_mm": 0.30596855174655857,
+      "raw_T_vs_wrist_3d_max_mm": 0.5611531705195111,
+      "raw_T_vs_wrist_xyz_mean_mm": [
+        0.16443990871270414,
+        -0.06820129885879993,
+        -0.13171098788239677
+      ],
+      "anchored_T_vs_wrist_xy_max_mm": 0.2812233603775549,
+      "anchored_T_vs_wrist_z_mean_mm": 3.9967114891369446,
+      "board_z_anchored_mean_mm": 0.14047610548613526,
+      "expected_board_z_mm": 0.25
+    }
+  },
+  "board_depth_and_rgbd": {
+    "1280x800": {
+      "clean_frames": 15,
+      "total_frames": 15,
+      "interior_valid_ratio": 1.0,
+      "interior_raw_median_err_mm": 9.317550727234647,
+      "interior_corr_median_err_mm": 0.40717561047358686,
+      "interior_corr_abs_p95_mm": 6.976327490203246,
+      "board_vs_bare_table_normal_deg": 0.23030691976500473,
+      "board_above_bare_table_mm": 2.8801490270995487,
+      "expected_board_thickness_mm": 2.65,
+      "four_corners": [
+        {
+          "rc": [
+            1,
+            1
+          ],
+          "pnp_z_mm": 405.129634711831,
+          "raw_optical_err_mm": 6.170371417016611,
+          "corr_optical_err_mm": -1.9452815912202936,
+          "jitter_p95_p5_mm": 4.659760289097733,
+          "rgbd_vs_wrist_rawT_3d_mm": 2.2767827465017563,
+          "rgbd_vs_wrist_ancT_xy_mm": 0.9285059905546179,
+          "rgbd_anc_z_mm": 3.184573605644573
+        },
+        {
+          "rc": [
+            1,
+            6
+          ],
+          "pnp_z_mm": 417.16141869177915,
+          "raw_optical_err_mm": 8.63858765313529,
+          "corr_optical_err_mm": -0.05332523360766572,
+          "jitter_p95_p5_mm": 2.0728428865394335,
+          "rgbd_vs_wrist_rawT_3d_mm": 0.26750439887887995,
+          "rgbd_vs_wrist_ancT_xy_mm": 0.20727589559495876,
+          "rgbd_anc_z_mm": -0.8526610856241632
+        },
+        {
+          "rc": [
+            3,
+            1
+          ],
+          "pnp_z_mm": 435.0460246512039,
+          "raw_optical_err_mm": 8.053981951500646,
+          "corr_optical_err_mm": -1.3507735132442917,
+          "jitter_p95_p5_mm": 2.0787571347624976,
+          "rgbd_vs_wrist_rawT_3d_mm": 1.2770989047230337,
+          "rgbd_vs_wrist_ancT_xy_mm": 0.7862292736970369,
+          "rgbd_anc_z_mm": 2.572528881574101
+        },
+        {
+          "rc": [
+            3,
+            6
+          ],
+          "pnp_z_mm": 447.07780863115204,
+          "raw_optical_err_mm": 9.122198166757698,
+          "corr_optical_err_mm": -0.8406184023178298,
+          "jitter_p95_p5_mm": 7.894273296368112,
+          "rgbd_vs_wrist_rawT_3d_mm": 0.7712759927357331,
+          "rgbd_vs_wrist_ancT_xy_mm": 0.644126003766265,
+          "rgbd_anc_z_mm": -0.13712289965314994
+        }
+      ],
+      "four_corners_max_abs_corr_optical_mm": 1.9452815912202936,
+      "four_corners_max_jitter_mm": 7.894273296368112,
+      "four_corners_max_rgbd_vs_wrist_rawT_mm": 2.2767827465017563,
+      "four_corners_max_rgbd_vs_wrist_ancT_xy_mm": 0.9285059905546179
+    },
+    "848x530": {
+      "clean_frames": 30,
+      "total_frames": 30,
+      "interior_valid_ratio": 1.0,
+      "interior_raw_median_err_mm": 9.798206570300295,
+      "interior_corr_median_err_mm": 0.03094356561314271,
+      "interior_corr_abs_p95_mm": 6.240241435071431,
+      "board_vs_bare_table_normal_deg": 0.14434389411395948,
+      "board_above_bare_table_mm": 2.7560493653623155,
+      "expected_board_thickness_mm": 2.65,
+      "four_corners": [
+        {
+          "rc": [
+            1,
+            1
+          ],
+          "pnp_z_mm": 405.3451049928782,
+          "raw_optical_err_mm": 6.354901141929872,
+          "corr_optical_err_mm": -2.4509911732916407,
+          "jitter_p95_p5_mm": 6.3112225737936,
+          "rgbd_vs_wrist_rawT_3d_mm": 2.574431980954574,
+          "rgbd_vs_wrist_ancT_xy_mm": 1.0871308381002924,
+          "rgbd_anc_z_mm": 3.4393576199932454
+        },
+        {
+          "rc": [
+            1,
+            6
+          ],
+          "pnp_z_mm": 417.1561654301208,
+          "raw_optical_err_mm": 10.043840935655282,
+          "corr_optical_err_mm": 0.5700337993718563,
+          "jitter_p95_p5_mm": 6.202247926462462,
+          "rgbd_vs_wrist_rawT_3d_mm": 0.6027403614135116,
+          "rgbd_vs_wrist_ancT_xy_mm": 0.3462695624819201,
+          "rgbd_anc_z_mm": -1.5151116526474198
+        },
+        {
+          "rc": [
+            3,
+            1
+          ],
+          "pnp_z_mm": 435.19646929933356,
+          "raw_optical_err_mm": 9.253537323487535,
+          "corr_optical_err_mm": -0.9916531060922011,
+          "jitter_p95_p5_mm": 9.276843443654457,
+          "rgbd_vs_wrist_rawT_3d_mm": 0.819056579255509,
+          "rgbd_vs_wrist_ancT_xy_mm": 0.7067883087466381,
+          "rgbd_anc_z_mm": 1.980025574169531
+        },
+        {
+          "rc": [
+            3,
+            6
+          ],
+          "pnp_z_mm": 447.00752973657615,
+          "raw_optical_err_mm": 7.792477040471965,
+          "corr_optical_err_mm": -2.9296555192268556,
+          "jitter_p95_p5_mm": 7.996827087694953,
+          "rgbd_vs_wrist_rawT_3d_mm": 3.0124072803029085,
+          "rgbd_vs_wrist_ancT_xy_mm": 2.119652444734382,
+          "rgbd_anc_z_mm": 1.579134190798186
+        }
+      ],
+      "four_corners_max_abs_corr_optical_mm": 2.9296555192268556,
+      "four_corners_max_jitter_mm": 9.276843443654457,
+      "four_corners_max_rgbd_vs_wrist_rawT_mm": 3.0124072803029085,
+      "four_corners_max_rgbd_vs_wrist_ancT_xy_mm": 2.119652444734382
+    }
+  },
+  "blue_cube_wrist_gt": {
+    "cube_size_mm": 40.3,
+    "z_up_sign_in_board": -1.0,
+    "fit_iou_wrist": 0.9071844954197895,
+    "center_xy_board_mm": [
+      -21.24448576690316,
+      128.8792046164722
+    ],
+    "yaw_board_deg": -92.72700689428747,
+    "top_center_base_wrist_raw_mm": [
+      225.42386491959104,
+      114.74274158108713,
+      39.02201198153455
+    ],
+    "top_center_base_wrist_anchored_mm": [
+      225.42386491959104,
+      114.74274158108713,
+      43.15043445855387
+    ]
+  },
+  "blue_cube_gemini": {
+    "1280x800": {
+      "erode_px": 3,
+      "top_mask_pixels": 2157,
+      "min_frame_valid_ratio": 0.8627723690310617,
+      "mean_frame_valid_ratio": 0.9496832019780559,
+      "rgb_proj_iou_S165": 0.8527486910994765,
+      "rgb_proj_iou_S120": 0.8722466960352423,
+      "top_optical_depth_gt_median_mm": 430.49919722236234,
+      "top_optical_raw_err_mm": 30.172183636888803,
+      "top_optical_corr_err_mm": 20.10524718808324,
+      "height_above_board_raw_median_mm": 20.558531979564506,
+      "height_above_board_corr_median_mm": 28.45311142139286,
+      "height_above_board_corr_err_mm": -11.846888578607135,
+      "height_above_board_p10_p90_mm": [
+        11.500827046507794,
+        36.11073340394144
+      ],
+      "height_above_board_jitter_p95_p5_mm": 29.292658873819647,
+      "height_above_bare_table_corr_median_mm": 31.067202077019374,
+      "expected_height_above_bare_table_mm": 42.949999999999996,
+      "top_center_rgbd_base_anc_mm": [
+        214.5042096814342,
+        112.80162640579842,
+        30.8845017153061
+      ],
+      "top_center_vs_wrist_gt_xyz_mm": [
+        -10.91965523815685,
+        -1.941115175288715,
+        -12.265932743247767
+      ],
+      "top_center_vs_wrist_gt_3d_mm": 16.536623134903333,
+      "top_center_vs_wrist_gt_xy_mm": 11.090843008714101
+    },
+    "848x530": {
+      "erode_px": 2,
+      "top_mask_pixels": 957,
+      "min_frame_valid_ratio": 0.9007314524555904,
+      "mean_frame_valid_ratio": 0.9907697666318356,
+      "rgb_proj_iou_S165": 0.8290180752320468,
+      "rgb_proj_iou_S120": 0.8585388552815263,
+      "top_optical_depth_gt_median_mm": 430.5772485993776,
+      "top_optical_raw_err_mm": 31.601405586104875,
+      "top_optical_corr_err_mm": 20.799207521368146,
+      "height_above_board_raw_median_mm": 17.381176476874877,
+      "height_above_board_corr_median_mm": 26.06088811685993,
+      "height_above_board_corr_err_mm": -14.239111883140069,
+      "height_above_board_p10_p90_mm": [
+        14.46960823393329,
+        31.03398901089169
+      ],
+      "height_above_board_jitter_p95_p5_mm": 22.395542077919362,
+      "height_above_bare_table_corr_median_mm": 28.499818546475694,
+      "expected_height_above_bare_table_mm": 42.949999999999996,
+      "top_center_rgbd_base_anc_mm": [
+        211.905812690806,
+        113.27980508894154,
+        28.19889582062268
+      ],
+      "top_center_vs_wrist_gt_xyz_mm": [
+        -13.518052228785052,
+        -1.4629364921455874,
+        -14.951538637931186
+      ],
+      "top_center_vs_wrist_gt_3d_mm": 20.20956275830234,
+      "top_center_vs_wrist_gt_xy_mm": 13.596981990140744
+    }
+  }
+}

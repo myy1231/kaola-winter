@@ -1,0 +1,88 @@
+{
+  "max_joint_delta_vs_boardA_deg": 0.0,
+  "wrist_gt": {
+    "fit_iou": 0.9122830381320194,
+    "top_center_base_anc_mm": [
+      320.5684191318064,
+      19.893516282842086,
+      37.9
+    ],
+    "yaw_deg": 79.37195482144512
+  },
+  "gemini": {
+    "1280x800": {
+      "clean_frames": 14,
+      "total_frames": 15,
+      "top_pixels": 3096,
+      "rgb_gray_mean": 53.059108527131784,
+      "rgb_gray_std": 2.1873035636817146,
+      "min_valid_ratio": 0.9657622739018088,
+      "mean_valid_ratio": 0.9927325581395349,
+      "height_raw_median_mm": 27.781342550291285,
+      "height_corr_median_mm": 34.65330150678105,
+      "height_corr_err_mm": -5.646698493218949,
+      "height_p10_p90_mm": [
+        32.31277863080717,
+        38.51201232123554
+      ],
+      "height_jitter_p95_p5_mm": 7.0506858772109275,
+      "height_p85_median_mm": 42.28442489503318,
+      "spatial_pcts_5_25_50_75_90_mm": [
+        14.84,
+        30.98,
+        35.6,
+        38.24,
+        39.44
+      ],
+      "frac_within_35_45_mm": 0.5397286821705426,
+      "top_center_rgbd_base_mm": [
+        318.97146965493243,
+        18.24365613027345,
+        32.241392571056934
+      ],
+      "top_center_vs_wrist_xyz_mm": [
+        -1.5969494768739878,
+        -1.6498601525686354,
+        -5.658607428943064
+      ],
+      "top_center_vs_wrist_3d_mm": 6.106727780866898
+    },
+    "848x530": {
+      "clean_frames": 30,
+      "total_frames": 30,
+      "top_pixels": 1381,
+      "rgb_gray_mean": 52.99420709630702,
+      "rgb_gray_std": 2.1466768108006606,
+      "min_valid_ratio": 0.9927588703837799,
+      "mean_valid_ratio": 0.9995172580255854,
+      "height_raw_median_mm": 24.506806073259526,
+      "height_corr_median_mm": 32.109446545253405,
+      "height_corr_err_mm": -8.190553454746592,
+      "height_p10_p90_mm": [
+        29.22630369061978,
+        35.50100786629128
+      ],
+      "height_jitter_p95_p5_mm": 7.788867383443147,
+      "height_p85_median_mm": 39.304230135296535,
+      "spatial_pcts_5_25_50_75_90_mm": [
+        8.02,
+        25.17,
+        32.64,
+        35.65,
+        38.68
+      ],
+      "frac_within_35_45_mm": 0.30123099203475745,
+      "top_center_rgbd_base_mm": [
+        318.1354763865212,
+        16.357478899159887,
+        29.61363003057133
+      ],
+      "top_center_vs_wrist_xyz_mm": [
+        -2.4329427452852315,
+        -3.536037383682199,
+        -8.28636996942867
+      ],
+      "top_center_vs_wrist_3d_mm": 9.332025399176933
+    }
+  }
+}

@@ -180,11 +180,22 @@ def _draw_numbered_corners(img: np.ndarray, corners: np.ndarray, title: str) -> 
     return vis
 
 
-def run_capture(pose_name: str, kind: str, overwrite: bool, sdk_path: str | None) -> None:
+def _rotation_diff_deg(R_a: np.ndarray, R_b: np.ndarray) -> float:
+    R_diff = R_a.T @ R_b
+    return float(np.degrees(np.arccos(np.clip((np.trace(R_diff) - 1.0) / 2.0, -1.0, 1.0))))
+
+
+def run_capture(
+    pose_name: str,
+    kind: str,
+    overwrite: bool,
+    sdk_path: str | None,
+    out_dir: Path = HIGHPREC_DIR,
+) -> None:
     from gemini305_d2c_check import _import_pyorbbecsdk, capture_paired_frames
 
     cfg = _load_cfg()
-    pose_dir = HIGHPREC_DIR / pose_name
+    pose_dir = out_dir / pose_name
     if pose_dir.exists() and not overwrite:
         raise FileExistsError(f"Pose directory already exists (use --overwrite to replace): {pose_dir}")
 
@@ -272,23 +283,28 @@ def run_capture(pose_name: str, kind: str, overwrite: bool, sdk_path: str | None
     for tag in ("1280x800", "848x530"):
         cap = captures[tag]
         K_e, D_e, _ = _camera_model_from_meta(cap["meta"])
-        corners_e = _detect_corners(cap["rgb"], f"{pose_name}_{tag}")
+        corners_fwd = _detect_corners(cap["rgb"], f"{pose_name}_{tag}")
+        corners_rev = corners_fwd[::-1].copy()
+
+        # Select corner ordering via translation-invariant 3D relative rotation T_ext_wrist,
+        # so base translation shifts do not cause false ordering rejections.
+        T_eb_fwd, rmse_fwd = _solve_pnp_rmse(corners_fwd, K_e, D_e)
+        T_eb_rev, rmse_rev = _solve_pnp_rmse(corners_rev, K_e, D_e)
+        rot_fwd = _rotation_diff_deg(T_ext_wrist_approx[:3, :3], (T_eb_fwd @ np.linalg.inv(T_wrist_board))[:3, :3])
+        rot_rev = _rotation_diff_deg(T_ext_wrist_approx[:3, :3], (T_eb_rev @ np.linalg.inv(T_wrist_board))[:3, :3])
+
         proj_approx, _ = cv2.projectPoints(OBJ_POINTS, r_approx, t_approx, K_e, D_e)
         proj_approx = proj_approx.reshape(-1, 2)
-        d_fwd = float(np.mean(np.linalg.norm(corners_e - proj_approx, axis=1)))
-        d_rev = float(np.mean(np.linalg.norm(corners_e[::-1] - proj_approx, axis=1)))
-        if d_rev < d_fwd:
-            corners_e = corners_e[::-1].copy()
-            chosen_dist = d_rev
+        if rot_rev < rot_fwd:
+            corners_e, T_ext_board, ext_rmse, rot_diff_deg = corners_rev, T_eb_rev, rmse_rev, rot_rev
         else:
-            chosen_dist = d_fwd
-        scale_px = 1280.0 / 848.0 if tag == "1280x800" else 1.0
-        if chosen_dist > 30.0 * scale_px:
+            corners_e, T_ext_board, ext_rmse, rot_diff_deg = corners_fwd, T_eb_fwd, rmse_fwd, rot_fwd
+        chosen_dist = float(np.mean(np.linalg.norm(corners_e - proj_approx, axis=1)))
+        if rot_diff_deg >= 35.0:
             raise RuntimeError(
-                f"{pose_name}/{tag}: canonical corner match distance too large ({chosen_dist:.1f} px); "
-                "check board visibility or flip"
+                f"{pose_name}/{tag}: 3D relative rotation mismatch too large ({rot_diff_deg:.1f} deg >= 35.0); "
+                "check board visibility or mount orientation"
             )
-        T_ext_board, ext_rmse = _solve_pnp_rmse(corners_e, K_e, D_e)
         if ext_rmse >= 1.0:
             raise RuntimeError(f"{pose_name}/{tag}: PnP reprojection RMSE too high ({ext_rmse:.3f} px >= 1.0)")
         gem_views[tag] = {
@@ -296,6 +312,7 @@ def run_capture(pose_name: str, kind: str, overwrite: bool, sdk_path: str | None
             "T_camera_board": T_ext_board.tolist(),
             "reprojection_rmse_px": ext_rmse,
             "approx_alignment_px": chosen_dist,
+            "approx_rot_diff_deg": rot_diff_deg,
         }
 
     if wrist_rmse >= 1.0:
@@ -420,14 +437,14 @@ def _extract_board_depth_pairs(
     return d_med[good], z_true
 
 
-def run_solve() -> None:
-    if not HIGHPREC_DIR.exists():
-        raise FileNotFoundError(f"Missing directory: {HIGHPREC_DIR}")
+def run_solve(out_dir: Path = HIGHPREC_DIR, export_final: Path | None = None) -> None:
+    if not out_dir.exists():
+        raise FileNotFoundError(f"Missing directory: {out_dir}")
     pose_dirs = sorted(
-        [p for p in HIGHPREC_DIR.iterdir() if p.is_dir() and p.name.startswith("pose_") and (p / "pose_result.json").exists()]
+        [p for p in out_dir.iterdir() if p.is_dir() and p.name.startswith("pose_") and (p / "pose_result.json").exists()]
     )
     if len(pose_dirs) < 4:
-        raise RuntimeError(f"Need at least 4 captured poses in {HIGHPREC_DIR}, found {len(pose_dirs)}")
+        raise RuntimeError(f"Need at least 4 captured poses in {out_dir}, found {len(pose_dirs)}")
 
     cfg = _load_cfg()
     table_z = float(cfg["geometry"]["table_z_mm"])
@@ -606,9 +623,9 @@ def run_solve() -> None:
             "per_pose": loocv,
         }
 
-    # Independent Scheme A evaluation on pt_01, pt_02, pt_03 if present.
+    # Independent Scheme A evaluation on pt_01, pt_02, pt_03 when solving the original session.
     scheme_a_eval: list[dict[str, Any]] = []
-    if SCHEME_A_DIR.exists():
+    if out_dir.resolve() == HIGHPREC_DIR.resolve() and SCHEME_A_DIR.exists():
         from gemini305_extrinsics_verify import localize_cube_gemini
 
         pt_dirs = sorted([p for p in SCHEME_A_DIR.iterdir() if p.is_dir() and p.name.startswith("pt_") and (p / "result.json").exists()])
@@ -697,7 +714,28 @@ def run_solve() -> None:
         "depth_calibration": depth_calib,
         "scheme_a_cross_eval": scheme_a_eval,
     }
-    _write_json(HIGHPREC_DIR / "highprec_calib_result.json", result)
+    _write_json(out_dir / "highprec_calib_result.json", result)
+
+    if export_final is not None:
+        final_calib = {
+            "generated_at": datetime.now().astimezone().isoformat(),
+            "session_id": out_dir.parent.name,
+            "T_base_ext": T_base_ext_anchored.tolist(),
+            "T_base_ext_stage1": T_base_ext_anchored.tolist(),
+            "T_ext_wrist": T_ew_opt.tolist(),
+            "tcp_anchor": {
+                "applied": False,
+                "reason": "6-pose joint BA + chessboard thickness table anchoring locked directly without gripper clasp bias.",
+            },
+            "depth_calibration": depth_calib,
+            "bare_table_plane_rgb_cam": {
+                "normal": n_table_rgb.tolist(),
+                "offset_mm": d_table_rgb,
+            },
+            "workspace_xy_mm": cfg["geometry"]["workspace_xy_mm"],
+            "table_z_mm": table_z,
+        }
+        _write_json(export_final, final_calib)
 
     lines = [
         "# Stage 1 高精度联合标定报告",
@@ -757,7 +795,7 @@ def run_solve() -> None:
                 f"{row['new_anchored_linear_3d_mm']:.2f} ({row['new_anchored_linear_xy_mm']:.2f} / {dz_linear:+.2f}) | "
                 f"{row['h_above_rgb_table_mm']:.2f} | {row['old_bias_3d_mm']:.2f} |"
             )
-    (HIGHPREC_DIR / "highprec_calib_report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (out_dir / "highprec_calib_report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
 
 
@@ -769,12 +807,14 @@ def main() -> None:
     parser.add_argument("--kind", choices=("flat", "tilted"), default="flat", help="Pose type for --capture")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite existing pose directory")
     parser.add_argument("--sdk-path", help="Optional path containing pyorbbecsdk")
+    parser.add_argument("--out-dir", type=Path, default=HIGHPREC_DIR, help="Output directory for pose captures and solved files")
+    parser.add_argument("--export-final", type=Path, help="Optional path to export final_gemini305_calibration.json during --solve")
     args = parser.parse_args()
 
     if args.capture:
-        run_capture(args.capture, args.kind, args.overwrite, args.sdk_path)
+        run_capture(args.capture, args.kind, args.overwrite, args.sdk_path, out_dir=args.out_dir)
     elif args.solve:
-        run_solve()
+        run_solve(out_dir=args.out_dir, export_final=args.export_final)
 
 
 if __name__ == "__main__":
