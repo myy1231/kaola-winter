@@ -77,6 +77,10 @@ def test_classify_hardware_error_mapping():
         "object_not_found",
         True,
     )
+    assert classify_hardware_error(ValueError("悬停精修时未能同时识别粉色框与框内蓝块"))[:2] == (
+        "object_not_found",
+        True,
+    )
     assert classify_hardware_error(ValueError("当前蓝块无可达且有净空的抓放轨迹"))[:2] == (
         "ik_unreachable",
         True,

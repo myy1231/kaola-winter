@@ -205,7 +205,19 @@ def classify_hardware_error(exc: BaseException) -> tuple[str, bool, str]:
         return ("target_displaced", True, msg)
 
     # 4. 目标未检出 / 视觉丢失
-    not_found_keywords = ("定位失败", "未找到", "not found", "未能在", "object_not_found", "不存在", "缺少")
+    not_found_keywords = (
+        "定位失败",
+        "未找到",
+        "not found",
+        "未能在",
+        "未能",
+        "无法识别",
+        "蓝块候选",
+        "不在相机前方",
+        "object_not_found",
+        "不存在",
+        "缺少",
+    )
     if cls_name == "SceneNotFound" or any(kw in msg or kw in low for kw in not_found_keywords):
         return ("object_not_found", True, msg)
 
