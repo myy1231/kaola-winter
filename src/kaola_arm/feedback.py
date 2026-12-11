@@ -277,17 +277,40 @@ def refine_stage1_pick(cfg, hover_joints, frame, *, bounds=None, measured_cube=N
     else:
         _, masks, results = analyze_frame(frame, hover_vision, colors=("pink", "blue"), seg_model=seg_model)
         if results["pink"].contour is None or results["blue"].center is None:
-            raise ValueError("悬停精修时未能同时识别粉色框与框内蓝块")
-        blue_mask = masks["blue"]
-        if measured_cube is not None and "support_z_mm" in measured_cube:
-            from kaola_vision.triangulation import full_cube_contour
-            contour = full_cube_contour(frame, results["blue"].contour, hover_vision, seg_model=seg_model)
-            blue_mask = np.zeros_like(blue_mask)
-            cv2.drawContours(blue_mask, [contour], -1, 255, -1)
-        excluded = color_exclusion_mask(blue_mask.shape, hover_blue)
-        valid_mask, _ = estimate_occluder_mask(
-            frame, blue_mask, pink_mask=masks["pink"], exclude_mask=excluded,
-        )
+            # 90 mm 近景下粉色框常因触边裁切或阴影丢失完整轮廓；若已有高位粗定位，
+            # 改用基于手眼标定的 3D 投影搜索窗口直接锁定蓝块（仍严格屏蔽蓝色夹爪区域）。
+            if measured_cube is not None and "center_xy_mm" in measured_cube and "yaw_deg" in measured_cube:
+                cx, cy = measured_cube["center_xy_mm"]
+                yaw_rad = np.deg2rad(float(measured_cube["yaw_deg"]))
+                c_y, s_y = float(np.cos(yaw_rad)), float(np.sin(yaw_rad))
+                fallback_prior = {
+                    **measured_cube,
+                    "center_xyz_mm": list(
+                        measured_cube.get("center_xyz_mm", [float(cx), float(cy), support_z + cube_edge / 2.0])
+                    ),
+                    "rotation_base_from_cube": [[c_y, -s_y, 0.0], [s_y, c_y, 0.0], [0.0, 0.0, 1.0]],
+                }
+                try:
+                    blue_mask, valid_mask = _hover_cube_mask(
+                        frame, camera, hover_vision, fallback_prior, cube_edge, max_shift, seg_model=seg_model
+                    )
+                except ValueError as fallback_err:
+                    raise ValueError(
+                        f"悬停精修时未能同时识别粉色框与框内蓝块（投影兜底失败：{fallback_err}）"
+                    ) from fallback_err
+            else:
+                raise ValueError("悬停精修时未能同时识别粉色框与框内蓝块")
+        else:
+            blue_mask = masks["blue"]
+            if measured_cube is not None and "support_z_mm" in measured_cube:
+                from kaola_vision.triangulation import full_cube_contour
+                contour = full_cube_contour(frame, results["blue"].contour, hover_vision, seg_model=seg_model)
+                blue_mask = np.zeros_like(blue_mask)
+                cv2.drawContours(blue_mask, [contour], -1, 255, -1)
+            excluded = color_exclusion_mask(blue_mask.shape, hover_blue)
+            valid_mask, _ = estimate_occluder_mask(
+                frame, blue_mask, pink_mask=masks["pink"], exclude_mask=excluded,
+            )
     cube_3d = fit_cube_pose_3d(
         blue_mask, camera, support_z, cube_edge_mm=cube_edge, valid_mask=valid_mask,
         prior_pose=prior, max_shift_mm=max_shift,
