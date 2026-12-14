@@ -1,12 +1,73 @@
 # Task 3 · 基于 ACT 的双视角机器人模仿学习与视觉表征对比
 
-**初步规划 · 2026-12-14 · 分支 `task3` · 尚未开始实机示教**
+**C 组初版 · 2026-12-14 · 分支 `task3` · 已做离线验证，实机待验收**
 
 首轮选定三色抓取和 C、D 两组对照。下文的采集数量、训练参数与测试安排均为建议起点，待实机验证。
 
 让 SO-ARM101 从臂在蓝、绿、橙三个方块中选出蓝块，抓起并放入橙色框内。先用 **C 组 ACT + ResNet50** 跑通主臂示教、训练和自主抓放，再用同一批示教训练 **D 组 ACT + DINOv2**。
 
 核心问题是，在相同摆放、示教数据和动作预测网络下，哪种视觉表征能让机械臂更稳定地选对目标、夹稳并放准？Task 1 的几何抓放可作为工程参考。本轮重点比较 C、D 在同一任务上的表现。
+
+## 快速开始
+
+本轮实现 C1、C2。基于官方 LeRobot 0.4.4 的 `ACTPolicy` 和 `LeRobotDataset`，共享 ResNet50，保留原版多相机融合。DINOv2、相机身份编码对照、数据裁剪与独立可视化平台留待后续。当前使用终端快捷键和简易 Tk 双路预览。
+
+在 `task3` 工作树根目录运行。现有 WSL 环境可直接复用。
+
+```bash
+source ~/projects/kaola-winter/.venv-arm/bin/activate
+python -m task3 --help
+python -m task3 doctor
+python -m task3 smoke --group C1 --pretrained
+```
+
+这四条命令均不访问相机或控制板。最后一条在临时目录生成两条合成回合，验证深度、回放预检、训练两步、验证、重载与推理，然后清理。加 `--device cpu` 可改用 CPU。去掉 `--pretrained` 可在没有预训练权重时完全离线检查。正式训练使用 torchvision 的 ImageNet V2 权重，第一次使用可能会下载到本地 Torch 缓存。所有数据与模型只写本地。
+
+新环境沿用 [机械臂依赖](../requirements-arm.txt) 与 Python 3.12、匹配的 PyTorch 和 torchvision。当前工作树已有独立的 Orbbec SDK，其他工作树可以在激活环境后运行以下命令安装，目录已忽略。Tk 预览需要 Python 的 tkinter 和 WSLg，无法开窗时可用 `--no-preview` 从前台终端操作。
+
+```bash
+python -m pip install --no-deps --target task3/.sdk pyorbbecsdk2==2.1.3
+```
+
+### 实机从哪里开始
+
+按 [实机验收单](实机验收.md) 逐项操作。现场核实主臂串口、原校准 ID、单步限幅和单手操作可行性。先用 `cameras` 与 `verify-arms` 单独检查相机和机械臂。运动入口需 `--execute`，程序提示后按 C 才配置力矩，姿态对齐后按空格启动。终端 Q 或 Esc 退出，Enter 完成，R 标记失败，P 在示教等待阶段临时进入不保存的遥操作。退出时从臂保留力矩。软件快捷键无法代替现场急停。
+
+### 采集与训练
+
+先按验收单完成单块测试。在不同位置组分别录制，例如 `pilot01` 与 `pilot02`。以下用 `pilot02` 作整组验证，训练目录须为新目录。实际实验保持两组模型使用相同数据与种子。
+
+```bash
+ROOT=task3/runs/pilot
+python -m task3 --root "$ROOT" train --group C1 --val-layout pilot02 --out "$ROOT/c1"
+python -m task3 --root "$ROOT" train --group C2 --val-layout pilot02 --out "$ROOT/c2"
+EP="$ROOT/demos/替换为实际回合编号"
+python -m task3 --root "$ROOT" predict "$EP" --checkpoint "$ROOT/c1/best"
+```
+
+- `--root` 放在子命令前。用不同根目录隔离单块、三色和盲测数据。训练使用当前根目录下 `demos/` 中全部成功示教，`--val-layout` 可列多个验证布局，余下布局用于训练。不要把盲测回合放入训练根目录。相同 P1～P3 位置组的六种换色共享同一 `--layout`。
+- 每次录制的回合独立保存为 LeRobotDataset，便于中断后继续录制。`task3.json` 记录布局、相机参数与质量摘要，`timing.jsonl` 按帧记录单调时钟、设备时间、指令与反馈。LeRobot 的 `timestamp` 为按目标帧率生成的时间，检查真实时序要用 `timing.jsonl`。深度保存在 `depth/000000.png` 等文件，按帧号配对。深度网格对应外置完整彩色画幅，使用时须考虑记录的 ROI、掩膜和补边。
+- 只有 Enter 确认成功的示教进入 `demos/`。失败、超时、中断的已录回合保存在 `rejected/`，策略试验单独进入 `rollouts/`。写盘故障可能留下 `.partial/`，不会自动进入训练。无自动裁剪或成功判定。
+- 训练保存 `run.json`、`metrics.jsonl`、`best/` 与 `last/`。按验证集有效动作的归一化 MAE 选模，忽略补齐的步。推理使用训练集统计量，需保留模型目录内的 `task3.json`。离线 `predict` 按录制观测运行策略，输出预测轨迹至 `checks/`，不能据此推断自主抓放成功率。
+
+### 阅读代码与复查
+
+| 入口 | 观察重点 |
+| --- | --- |
+| [gemini.py](gemini.py) 的 `Gemini.stream` | 读取对应档位的标定，预热、锁定曝光、七帧裸桌自检并在退出时恢复 AE/AWB |
+| [cameras.py](cameras.py) 的 `model_image`、`PairBuffer.get` | 生成两张 448×280 RGB，按主机接收时间匹配未使用帧 |
+| [live.py](live.py) 的 `run_once`、[station.py](station.py) 的 `send` | 从臂六维反馈、主臂或 ACT 目标、限幅后实际下发值。沿用 [已有工位保护](../stage2_imitation/guardedfollower.py) |
+| [episodes.py](episodes.py) 的 `Recorder` | 训练标签来自示教请求，回放使用实际下发目标。深度独立写入无损 uint16 PNG |
+| [act.py](act.py) 的 `train`、`Predictor.predict` | C1 冻结骨干，C2 联合训练。每次预测 20×6，先执行 4 步，之后再观察 |
+
+```bash
+python -m unittest discover -s task3/tests -v
+# 可选，指向原工作区未纳入 Git 的归档目录，再运行同一组测试
+export TASK3_ARCHIVE="$HOME/projects/kaola-winter/outputs/gemini305-eval/session-20261211-190139/07_independent_verify/bare_table_blue_ae"
+python -m unittest discover -s task3/tests -v
+```
+
+2026-12-14 离线检查使用 RTX 5060 Laptop、PyTorch 2.10.0+cu128、torchvision 0.25.0 和 LeRobot 0.4.4。C1 和 C2 各用两条合成回合做两步训练并重载。12 月 11 日带蓝块的归档桌面数据通过 848×530 的 24 个和 1280×800 的 9 个七帧滑动窗口，窗口之间有重叠。该数据用于回归，现场仍需当日裸桌自检。
 
 ## 1. 场景与成功判据
 
@@ -36,7 +97,7 @@
 | --- | --- |
 | 灰色主臂 | 独立校准，按序列号区分串口。调整主臂和操作位，完整示范一次，确认主臂和手始终在模型有效画面外，避免策略依赖操作者动作。 |
 | 蓝色从臂 | 沿用现有零位、校准 ID 和工位限位。录制、回放、推理均检查关节范围、单步变化和运动路径。 |
-| Gemini 305 | 外置 RGB 提供全局视角。保持现有机位和从臂底座固定，按工作区投影裁剪。深度可另存，用于独立测量与后续实验。 |
+| Gemini 305 | 外置 RGB 提供全局视角。保持现有机位和从臂底座固定，按工作区投影裁剪。默认另存深度，用于独立测量与后续实验。 |
 | 腕部 USB 相机 | 沿用 Windows DirectShow 取流，记录局部接近、闭爪和提离过程。检查夹指与目标在裁剪后仍可见。 |
 | Windows + WSL2 Ubuntu | 以 LeRobot 0.4.4 为起点，优先用 RTX 5060 Laptop 8 GB 本地训练和推理，Colab A100 作为可选训练资源。 |
 
@@ -112,9 +173,7 @@
 - [ ] **M3.6** 在同一批盲测布局上完成配对评测，归档数据版本、权重、视频与失败分析。
 - [ ] **M3.7（可选）** 加入目标颜色独热编码并补采多颜色示教，再探索 RGB-D、未知高度抓取与视觉伺服结合。
 
-### 开发入口与参考
-
-Task 3 在本分支独立推进。旧的 [示教脚手架](../stage2_imitation/README.md) 已有录制、回放、训练和评估入口，当前仍按单路 OpenCV 相机配置，[模板](../stage2_imitation/settings.json)中的旧任务描述也需更新为三色选蓝、放入橙框。双视角接入、ResNet50 配置、DINOv2 适配和 C/D 评测均待实现。保留 Task 1 基线及 Task 2 工作目录。
+### 参考
 
 - [项目设备与当前方案](../docs/项目设备与当前方案.md) · [早期模仿学习规划](../docs/第二阶段模仿学习规划.md)
 - [ACT 原论文](https://arxiv.org/abs/2304.13705) · [LeRobot 0.4.4 ACT](https://huggingface.co/docs/lerobot/v0.4.4/en/act) · [实机示教与回放](https://huggingface.co/docs/lerobot/v0.4.4/en/il_robots)

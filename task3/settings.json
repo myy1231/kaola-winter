@@ -1,0 +1,14 @@
+{
+  "safety_file": "../config/local.json",
+  "gemini_file": "../outputs/gemini305-eval/session-20261211-190139/06_highprec_calib/final_gemini305_calibration.json",
+  "leader_port": null,
+  "leader_id": null,
+  "max_relative_target": null,
+  "front_profile": [848, 530, 30],
+  "fps": 15,
+  "save_depth": true,
+  "max_seconds": 30,
+  "max_age_ms": 150,
+  "max_skew_ms": 75,
+  "start_tolerance": [3, 3, 3, 3, 3, 5]
+}
