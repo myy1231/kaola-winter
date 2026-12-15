@@ -1,0 +1,464 @@
+"""M2.1 七态追抓流程，按两路观测与静止门限生成动作，由入口脚本执行。"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import Enum, auto
+
+import numpy as np
+
+from ..core.kinematics import SO101Kinematics
+from ..perception.gemini305_rgbd import ExternalCubeEstimate
+from ..perception.wrist_tracker import WristObservation
+from .ibvs_controller import StackedIBVSController
+
+
+class State(Enum):
+    """从初始悬停、跟踪、缓降和下探，到丢失恢复、完成或终止。"""
+
+    ACQUIRE_HOVER = auto()
+    IBVS_TRACK = auto()
+    IBVS_DESCENT = auto()
+    FINAL_GRASP = auto()
+    LOST_RECOVERY = auto()
+    DONE = auto()
+    ABORTED = auto()
+
+
+class ActionType(Enum):
+    """入口脚本可执行的流式指令、平滑运动、抓取、保持与退出动作。"""
+
+    STREAM_JOINTS = auto()
+    SMOOTH_MOVE = auto()
+    EXECUTE_GRASP = auto()
+    HOLD = auto()
+    DONE = auto()
+    ABORT = auto()
+
+
+@dataclass(frozen=True)
+class StateAction:
+    """本轮动作及其目标、抬升位和可选途经点，关节角统一为 deg。"""
+
+    kind: ActionType
+    q_deg: np.ndarray | None = None
+    lift_deg: np.ndarray | None = None
+    reason: str = ""
+    fine: bool = False
+    boundary_braking: bool = False
+    via_deg: tuple[np.ndarray, ...] = ()
+    lift_via_deg: tuple[np.ndarray, ...] = ()
+    target_source: str | None = None
+    target_xy_mm: np.ndarray | None = None
+    max_step_deg: float | None = None
+
+
+class M21StateMachine:
+    """协调腕部精追和 Gemini 测高，按门限从悬停过渡到受保护的盲区下探。"""
+
+    def __init__(self, cfg: dict, kin: SO101Kinematics, controller: StackedIBVSController,
+                 track_only: bool = False, fixed_top_z_mm: float | None = None,
+                 *, require_external: bool | None = None, grasp_tilt_deg: float | None = None,
+                 grasp_tilt_fallbacks_deg: tuple[float, ...] = (),
+                 poll_fn: Callable[[], None] | None = None):
+        """绑定运动学与控制器，可指定 base 顶面 Z（mm）或仅跟踪模式。"""
+        self.cfg = cfg["state_machine"]
+        self.kin = kin
+        self.controller = controller
+        self.track_only = track_only
+        self.fixed_z = fixed_top_z_mm
+        self.require_external = fixed_top_z_mm is None if require_external is None else require_external
+        self.nominal_dt = 1.0 / cfg["ibvs"]["control_hz"]
+        self.state = State.ACQUIRE_HOVER
+        self.z_top_mm = fixed_top_z_mm
+        self._started = self._last_step = self._entered = None
+        self._stable_since = self._lost_since = None
+        self._descent_anchor = None
+        self._descent_external = None
+        self._descent_z = None
+        self._plunge_xy = None
+        self._grasp_tries = 0
+        self._pending = None
+        self._search_done = False
+        self._last_recovery_xyz = None
+        self._abort_reason = ""
+        self.last_transition_reason = "startup"
+        self.grasp_tilt_deg = self.cfg.get("grasp_tilt_deg") if grasp_tilt_deg is None else grasp_tilt_deg
+        self.grasp_tilt_fallbacks_deg = tuple(grasp_tilt_fallbacks_deg)
+        self.last_grasp_tilt_deg: float | None = None
+        self.last_grasp_yaw_deg: float | None = None
+        self.last_grasp_q_deg: np.ndarray | None = None
+        self.last_grasp_top_z_mm: float | None = None
+        self._lift_path: tuple[np.ndarray, ...] = ()
+        self.poll_fn = poll_fn
+
+    def _poll(self) -> None:
+        if self.poll_fn is not None:
+            self.poll_fn()
+
+    def _transition(self, state: State, now: float, reason: str) -> None:
+        """换态后重新计时并清除控制器的速度历史。"""
+        self.state = state
+        self._entered = now
+        self.last_transition_reason = reason
+        self._stable_since = self._lost_since = None
+        self.controller.reset()
+
+    def _issue(self, action: StateAction) -> StateAction:
+        self._pending = action
+        return action
+
+    def complete_action(self, now_s: float, action: StateAction, success: bool, reason: str = "",
+                        *, interrupted: bool = False) -> None:
+        """在单调时刻 now_s（s）回报待处理动作的实测结果，决定续跑、重试或终止。"""
+        if action is not self._pending:
+            raise ValueError("Action completion does not match the pending action")
+        self._pending = None
+        self._last_step = now_s
+        if action.kind == ActionType.EXECUTE_GRASP:
+            if interrupted:
+                self._transition(State.IBVS_TRACK, now_s, reason or "Final plunge interrupted")
+            elif success:
+                self._transition(State.DONE, now_s, "Grasp verified and lifted")
+            elif self._grasp_tries < self.cfg["max_grasp_retries"]:
+                self._grasp_tries += 1
+                self._last_recovery_xyz = None
+                self._transition(State.LOST_RECOVERY, now_s, reason or "Grasp verification failed")
+            else:
+                self._abort(now_s, reason or "Grasp verification exhausted")
+        elif not success:
+            if (action.kind == ActionType.SMOOTH_MOVE and interrupted
+                    and action.reason in ("Initial hover", "External re-acquisition")):
+                self._last_recovery_xyz = None
+                self.controller.reset()
+            else:
+                self._abort(now_s, reason or "Smooth move failed")
+        elif action.reason in ("Initial hover", "External re-acquisition"):
+            self._transition(State.IBVS_TRACK, now_s, action.reason)
+
+    def _abort(self, now: float, reason: str) -> StateAction:
+        self._abort_reason = reason
+        self._transition(State.ABORTED, now, reason)
+        return StateAction(ActionType.ABORT, reason=reason)
+
+    def _external(self, now: float, ext: ExternalCubeEstimate | None) -> ExternalCubeEstimate | None:
+        """筛掉过期、低置信度或中心越出工作区的外置估计。"""
+        if (ext is not None and ext.confidence >= self.cfg["min_external_confidence"]
+                and (ext.timestamp_s is None or 0 <= now - ext.timestamp_s <= self.cfg["external_max_age_s"])
+                and self.kin.point_in_workspace(ext.center_xyz_base_mm[:2])):
+            return ext
+        return None
+
+    def _wrist(self, now: float, obs: WristObservation | None) -> WristObservation | None:
+        if obs is not None and 0 <= now - obs.timestamp_s <= self.cfg["wrist_max_age_s"]:
+            return obs
+        return None
+
+    def _hover_z(self) -> float:
+        return self.z_top_mm + self.cfg["hover_offset_mm"]
+
+    def _ik(self, xyz: np.ndarray, q: np.ndarray) -> np.ndarray:
+        return self.kin.topdown_ik(xyz, self.cfg["tilt_deg"], None,
+                                  bounds=self.controller.bounds, seed=q)
+
+    def _settled(self, condition: bool, now: float, duration: float) -> bool:
+        """条件须连续成立 duration 秒，任一帧失败即重新计时。"""
+        if not condition:
+            self._stable_since = None
+            return False
+        if self._stable_since is None:
+            self._stable_since = now
+        return now - self._stable_since >= duration
+
+    def grasp_observation_ok(self, now: float, q: np.ndarray, obs: WristObservation | None,
+                             ext: ExternalCubeEstimate | None) -> bool:
+        """判断腕部引导缓降能否继续。
+
+        输入当前单调时刻（s）、五轴反馈（deg）及两路可空观测。使用 base 系
+        位移与对准误差（mm）、速度（mm/s）和偏航（deg），通过时返回 True。
+        """
+        obs = self._wrist(now, obs)
+        ext = self._external(now, ext)
+        if obs is None or not obs.velocity_valid or obs.partial_occlusion or not obs.orientation_valid:
+            return False
+        if self.require_external and ext is None:
+            return False
+        # 比较各自的下降起始锚点，识别慢推累积位移，避免把两相机的固定偏差当作推块。
+        if ext is not None and self._descent_external is not None:
+            if np.linalg.norm(ext.center_xyz_base_mm - self._descent_external) > self.cfg["push_shift_mm"]:
+                return False
+        tcp = self.kin.forward_tcp(q)[:3, 3]
+        target = obs.center_base_mm
+        # 滞回门限给缓降留出更宽的对准、偏航和速度容差，避免小扰动反复触发升降。
+        return (self._descent_anchor is not None
+                and np.linalg.norm(target[:2] - self._descent_anchor) <= self.cfg["push_shift_mm"]
+                and np.linalg.norm(target[:2] - tcp[:2]) <= self.cfg["max_descent_error_mm"]
+                and self.kin.workspace_signed_margin_mm(target[:2]) >= self.cfg["min_grasp_margin_mm"]
+                and obs.target_speed_mm_s <= self.cfg["push_speed_mm_s"]
+                and abs(self.controller.roll_error(q, obs)) <= 6.0)
+
+    def final_grasp_observation_ok(self, now: float, q: np.ndarray, obs: WristObservation | None,
+                                   ext: ExternalCubeEstimate | None) -> bool:
+        """检查盲区下探能否继续，输入单调时间（s）、五轴角度（deg）和两路观测。
+
+        先验证 open_tcp 是否留在锁定的 base XY 通道（mm），再用新鲜 Gemini
+        观测确认目标未移位。固定高度且无需外置观测时沿用腕部门限。
+        """
+        if self.state != State.FINAL_GRASP or self._plunge_xy is None:
+            return False
+        tcp = self.kin.forward_tcp(q)[:3, 3]
+        if np.linalg.norm(tcp[:2] - self._plunge_xy) > self.cfg["max_descent_error_mm"]:
+            return False
+        if not self.require_external:
+            return self.grasp_observation_ok(now, q, obs, ext)
+        external = self._external(now, ext)
+        return (external is not None and self._descent_external is not None
+                and np.linalg.norm(external.center_xyz_base_mm - self._descent_external)
+                <= self.cfg["push_shift_mm"])
+
+    def _plan_plunge(self, tcp: np.ndarray, final_z: float, q: np.ndarray,
+                     target_yaw_deg: float | None = None) -> tuple[np.ndarray, ...]:
+        """沿锁定的 base XY 分段改 Z（mm），逐点求下探关节角（deg）。"""
+        if self.grasp_tilt_deg is not None:
+            return self._plan_erect_plunge(tcp, final_z, q, target_yaw_deg)
+        # 以短段 IK 逼近垂直下探，并以上一段解作种子，降低关节插值横向偏移。
+        segments = max(1, int(np.ceil((tcp[2] - final_z) / 8.0)))
+        path = []
+        for z in np.linspace(tcp[2], final_z, segments + 1)[1:]:
+            self._poll()
+            q = self._ik(np.r_[tcp[:2], z], q)
+            path.append(q)
+        return tuple(path)
+
+    def _plan_erect_plunge(self, tcp: np.ndarray, final_z: float, q: np.ndarray,
+                           yaw_deg: float) -> tuple[np.ndarray, ...]:
+        """选择同时满足下探与闭爪抬升净空的最小俯角。"""
+        bounds = self.controller.bounds
+        nominal_tilt = self.cfg["tilt_deg"]
+        segments = max(4, int(np.ceil((tcp[2] - final_z) / 6.0)))
+        for tilt in (self.grasp_tilt_deg, *self.grasp_tilt_fallbacks_deg):
+            self._poll()
+            path = []
+            prev = q
+            try:
+                for t in np.linspace(0, 1, segments + 1)[1:]:
+                    self._poll()
+                    goal = self.kin.topdown_ik(
+                        np.r_[tcp[:2], tcp[2] + t * (final_z - tcp[2])],
+                        nominal_tilt + t * (tilt - nominal_tilt), yaw_deg, bounds=bounds, seed=prev)
+                    self.kin.check_step_safety(prev, goal, bounds=bounds,
+                                               max_step_deg=float(max(abs(goal - prev))))
+                    path.append(goal)
+                    prev = goal
+                lift_path = self._plan_closed_lift(prev, tilt, yaw_deg, final_z)
+            except ValueError:
+                continue
+            self._lift_path = lift_path
+            self.last_grasp_tilt_deg = float(tilt)
+            self.last_grasp_yaw_deg = float(yaw_deg)
+            self.last_grasp_q_deg = prev.copy()
+            self.last_grasp_top_z_mm = float(final_z + self.cfg["grasp_depth_mm"])
+            return tuple(path)
+        raise ValueError("No safe grasp tilt for both plunge and lift")
+
+    def _plan_closed_lift(self, grasp: np.ndarray, grasp_tilt: float, yaw_deg: float,
+                          final_z: float) -> tuple[np.ndarray, ...]:
+        closed_tcp = self.kin.tcp_offset_mm
+        xyz = self.kin.forward_tcp(grasp, closed_tcp)[:3, 3]
+        top = final_z + self.cfg["grasp_depth_mm"]
+        height = top + self.cfg["lift_mm"]
+        bottom_distance = self.kin.cube_edge_mm - self.cfg["grasp_depth_mm"]
+        rotation = self.kin.forward_tool(grasp)[:3, :3]
+        angle = np.deg2rad(yaw_deg)
+        c, s = np.cos(angle), np.sin(angle)
+        cube_rotation = rotation.T @ np.array([[c, -s, 0], [s, c, 0], [0, 0, 1.]])
+        bottom = rotation.T @ [0., 0., -bottom_distance]
+        floor = float(xyz[2] - bottom_distance - 0.25)
+        bounds = self.controller.bounds
+        for lift_tilt in (15., 20., 25.):
+            self._poll()
+            segment = []
+            prev = grasp
+            try:
+                for z, tilt in ((xyz[2] + 12., grasp_tilt), (height, lift_tilt)):
+                    self._poll()
+                    goal = self.kin.topdown_ik(np.r_[xyz[:2], z], tilt, yaw_deg,
+                                               tcp_mm=closed_tcp, bounds=bounds, seed=prev)
+                    self.kin.check_carried_cube_clearance(
+                        prev, goal, bottom, floor, bounds=bounds,
+                        max_step_deg=float(max(abs(goal - prev))), cube_rotation_tool=cube_rotation)
+                    segment.append(goal)
+                    prev = goal
+            except ValueError:
+                continue
+            return tuple(segment)
+        raise ValueError("No safe closed-gripper lift")
+
+    def _stream(self, q: np.ndarray, obs: WristObservation, z: float, dt: float,
+                *, descent: bool = False, z_ff: float = 0.0, xy_enabled: bool = True,
+                min_tcp_z_mm: float | None = None) -> StateAction:
+        result = self.controller.solve(q, obs, self.z_top_mm, z, self.cfg["tilt_deg"], dt,
+                                       descent=descent, v_z_ff_m_s=z_ff, xy_enabled=xy_enabled,
+                                       min_tcp_z_mm=min_tcp_z_mm)
+        speed = self.controller.cfg["descent_speed_deg_s" if descent else "track_speed_deg_s"]
+        return StateAction(ActionType.STREAM_JOINTS, result.q_next_deg,
+                           boundary_braking=result.boundary_braking,
+                           max_step_deg=min(self.kin.max_step_deg, speed * dt))
+
+    def step(self, now_s: float, q_deg: np.ndarray, q_dot_rad_s: np.ndarray,
+             wrist_obs: WristObservation | None, ext_obs: ExternalCubeEstimate | None) -> StateAction:
+        """用一帧反馈推进状态机，返回调用方应执行的 StateAction。
+
+        now_s 为单调时间（s），q_deg 和 q_dot_rad_s 为前五轴反馈，单位为 deg
+        和 rad/s。两路观测可缺失，平滑运动或抓取须回报完成后才发下一条动作。
+        """
+        now = now_s
+        if self.state == State.DONE:
+            return StateAction(ActionType.DONE)
+        if self.state == State.ABORTED:
+            return StateAction(ActionType.ABORT, reason=self._abort_reason)
+        if self._pending is not None:
+            return StateAction(ActionType.HOLD, reason="Action completion pending")
+        if self._started is None:
+            self._started = self._entered = now
+        # 限制单帧积分周期，避免取流或处理时间抖动导致指令突跳。
+        dt = self.nominal_dt if self._last_step is None else np.clip(
+            now - self._last_step, self.nominal_dt * 0.5, self.nominal_dt * 2.0
+        )
+        self._last_step = now
+        if not self.track_only and now - self._started > self.cfg["timeout_s"]:
+            return self._abort(now, "M2.1 timed out")
+        try:
+            self.kin.check_step_safety(q_deg, q_deg, bounds=self.controller.bounds)
+            return self._advance(now, q_deg, q_dot_rad_s, self._wrist(now, wrist_obs),
+                                 self._external(now, ext_obs), float(dt))
+        except (ValueError, np.linalg.LinAlgError) as error:
+            return self._abort(now, str(error))
+
+    def _advance(self, now: float, q: np.ndarray, q_dot: np.ndarray, obs: WristObservation | None,
+                 ext: ExternalCubeEstimate | None, dt: float) -> StateAction:
+        """按当前状态选择动作，输入为已过滤观测、关节反馈和本帧周期。"""
+        cfg = self.cfg
+        # 悬停等阶段平滑吸收测高变化，缓降期间锁定顶面，避免安全平面随噪声跳动。
+        if self.fixed_z is None and ext is not None and self.state != State.IBVS_DESCENT:
+            self.z_top_mm = (ext.top_z_base_mm if self.z_top_mm is None
+                             else self.z_top_mm + min(1.0, dt / 0.15) * (ext.top_z_base_mm - self.z_top_mm))
+        if self.state == State.ACQUIRE_HOVER:
+            if self.z_top_mm is None:
+                if not self.track_only and now - self._entered > cfg["recovery_timeout_s"]:
+                    return self._abort(now, "No fresh Gemini cube estimate for acquisition")
+                return StateAction(ActionType.HOLD, reason="Waiting for Gemini cube")
+            if ext is not None or obs is not None:
+                center = ext.center_xyz_base_mm if ext is not None else obs.center_base_mm
+                source = "external" if ext is not None else "wrist"
+                target = np.r_[center[:2], self._hover_z()]
+            elif self.fixed_z is not None:
+                if self._search_done:
+                    if not self.track_only and now - self._entered > cfg["recovery_timeout_s"]:
+                        return self._abort(now, "Cube not visible from fixed-height search pose")
+                    return StateAction(ActionType.HOLD)
+                target = np.asarray(cfg["initial_search_xyz_mm"], dtype=float).copy()
+                target[2] = self._hover_z()
+                self._search_done = True
+                return self._issue(StateAction(ActionType.SMOOTH_MOVE, self._ik(target, q),
+                                               reason="Fixed-height search"))
+            else:
+                return StateAction(ActionType.HOLD)
+            try:
+                goal = self._ik(target, q)
+            except ValueError:
+                if not self.track_only:
+                    raise
+                return StateAction(ActionType.HOLD, reason="Waiting for a reachable hover target")
+            return self._issue(StateAction(ActionType.SMOOTH_MOVE, goal, reason="Initial hover",
+                                           target_source=source, target_xy_mm=target[:2].copy()))
+
+        tcp = self.kin.forward_tcp(q)[:3, 3]
+        if self.state == State.LOST_RECOVERY:
+            if not self.track_only and now - self._entered > cfg["recovery_timeout_s"]:
+                return self._abort(now, "Lost-target recovery timed out")
+            # 先在原 XY 抬回安全高度，再横向寻找目标。
+            if tcp[2] < self._hover_z() - 2.0:
+                retreat = self._ik(np.r_[tcp[:2], self._hover_z()], q)
+                return self._issue(StateAction(ActionType.SMOOTH_MOVE, retreat, reason="Lost-target retreat"))
+            if obs is not None and not obs.partial_occlusion and self.kin.point_in_workspace(obs.center_base_mm[:2]):
+                self._transition(State.IBVS_TRACK, now, "Wrist target recovered")
+                return self._stream(q, obs, self._hover_z(), dt)
+            if ext is not None:
+                target = np.r_[ext.center_xyz_base_mm[:2], self._hover_z()]
+                if (self._last_recovery_xyz is None or np.linalg.norm(target - self._last_recovery_xyz) > 8):
+                    try:
+                        goal = self._ik(target, q)
+                    except ValueError:
+                        return StateAction(ActionType.HOLD, reason="Waiting for a reachable recovery target")
+                    self._last_recovery_xyz = target
+                    return self._issue(StateAction(ActionType.SMOOTH_MOVE, goal, reason="External re-acquisition",
+                                                   target_source="external", target_xy_mm=target[:2].copy()))
+            return StateAction(ActionType.HOLD, reason="Waiting for a fresh recovery target")
+
+        if self.state == State.IBVS_DESCENT:
+            if not self.grasp_observation_ok(now, q, obs, ext):
+                self._transition(State.IBVS_TRACK, now, "Descent interrupted by target motion, occlusion or loss")
+                if obs is not None:
+                    # 净空较小时先回抬，暂停主动横追，降低擦碰风险。
+                    return self._stream(q, obs, self._hover_z(), dt, xy_enabled=False)
+                retreat = self._ik(np.r_[tcp[:2], self._hover_z()], q)
+                return self._issue(StateAction(ActionType.SMOOTH_MOVE, retreat, reason="Descent retreat"))
+
+            final_z = self.z_top_mm - cfg["grasp_depth_mm"]
+            pregrasp_z = self.z_top_mm + cfg["pregrasp_clearance_mm"]
+            dz = cfg["descent_speed_mm_s"] * dt
+            self._descent_z = max(pregrasp_z, self._descent_z - dz)
+            ff = -cfg["descent_speed_mm_s"] * 0.001 if self._descent_z > pregrasp_z else 0.0
+            # 越靠近预抓平面，越收紧下行速度前馈。控制器同时检查候选步的高度下限。
+            ff = max(ff, -self.controller.cfg["lambda_z"] * max(tcp[2] - pregrasp_z, 0.0) * 0.001)
+            error = np.linalg.norm(obs.center_base_mm[:2] - tcp[:2])
+            # 切入盲区前须在预抓高度对准，且目标和机械臂都已稳定。
+            final_ready = (abs(tcp[2] - pregrasp_z) <= 0.8 and error <= cfg["settle_xy_mm"]
+                           and obs.velocity_valid and obs.target_speed_mm_s <= cfg["settle_speed_mm_s"]
+                           and np.linalg.norm(q_dot) < 0.1)
+            if self._settled(final_ready, now, cfg["final_settle_s"]):
+                if self.grasp_tilt_deg is None:
+                    plunge = self._plan_plunge(tcp, final_z, q)
+                    lift = self._ik(np.r_[tcp[:2], self.z_top_mm + cfg["lift_mm"]], plunge[-1])
+                else:
+                    plunge = self._plan_plunge(tcp, final_z, q, obs.base_yaw_deg)
+                    lift = self._lift_path[-1]
+                self._plunge_xy = tcp[:2].copy()
+                self._transition(State.FINAL_GRASP, now, "Settled at pregrasp height")
+                return self._issue(StateAction(ActionType.EXECUTE_GRASP, plunge[-1], lift,
+                                               fine=True, via_deg=plunge[:-1], lift_via_deg=self._lift_path[:-1]))
+            return self._stream(q, obs, self._descent_z, dt, descent=True, z_ff=ff,
+                                min_tcp_z_mm=pregrasp_z)
+
+        if obs is None:
+            self.controller.reset()
+            self._stable_since = None
+            if self._lost_since is None:
+                self._lost_since = now
+            if now - self._lost_since >= cfg["lost_s"]:
+                self._last_recovery_xyz = None
+                self._transition(State.LOST_RECOVERY, now, "Wrist target lost")
+            return StateAction(ActionType.HOLD, reason="Wrist target missing")
+        self._lost_since = None
+        height_error = abs(tcp[2] - self._hover_z())
+        error = np.linalg.norm(obs.center_base_mm[:2] - tcp[:2])
+        # 静止收敛的 9 项条件须连续成立：允许抓取、无遮挡、偏航可信、
+        # 速度有效且足够慢、所需外置观测新鲜、XY 对准、高度到位、偏航对准、边界有余量。
+        settled = (
+            not self.track_only and not obs.partial_occlusion and obs.orientation_valid
+            and obs.velocity_valid and obs.target_speed_mm_s <= cfg["settle_speed_mm_s"]
+            and (not self.require_external or ext is not None)
+            and error <= cfg["settle_xy_mm"] and height_error < 1.5
+            and abs(self.controller.roll_error(q, obs)) <= 3.0
+            and self.kin.workspace_signed_margin_mm(obs.center_base_mm[:2]) >= cfg["min_grasp_margin_mm"]
+        )
+        if self._settled(settled, now, cfg["settle_s"]):
+            # 保存两路起始位置，供下降中检测被推或滑动。
+            self._descent_anchor = obs.center_base_mm[:2].copy()
+            self._descent_external = None if ext is None else ext.center_xyz_base_mm.copy()
+            self._descent_z = self._hover_z()
+            self._transition(State.IBVS_DESCENT, now, "Wrist target settled")
+        return self._stream(q, obs, self._hover_z(), dt,
+                            xy_enabled=tcp[2] >= self._hover_z() - 8.0)

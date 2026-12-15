@@ -1,0 +1,694 @@
+"""Offline verification of key M2.1 geometry, perception and safety contracts."""
+
+from __future__ import annotations
+
+from contextlib import redirect_stderr
+from dataclasses import replace
+import io
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Thread
+from types import SimpleNamespace
+import unittest
+from unittest.mock import MagicMock, patch
+
+import cv2
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from task2_visual_servoing.config.loader import CONFIG_DIR, load_config
+from task2_visual_servoing.control.ibvs_controller import StackedIBVSController
+from task2_visual_servoing.control.m21_state_machine import ActionType, M21StateMachine, State, StateAction
+from task2_visual_servoing.core.kinematics import JOINTS, MOTORS, SO101Kinematics, interaction_xy
+from task2_visual_servoing.core.servo_bus import MotionCanceled, SO101ServoBus, load_magnitude, minimum_jerk_samples
+from task2_visual_servoing.core.wrist_stream import WristCameraStream
+from task2_visual_servoing.perception.gemini305_rgbd import (
+    ExternalCubeEstimate,
+    Gemini305Stream,
+    apply_disparity_shift_mm,
+    blue_mask,
+    build_workspace_roi_mask,
+    check_bare_table_plane,
+    detect_blue_cube_from_rgbd,
+)
+from task2_visual_servoing.perception.wrist_tracker import WristBlueTracker, WristObservation, wrap_angle_90
+from task2_visual_servoing.scripts.run_m21_ibvs_pick import _save_overlay, main as runner_main
+from task2_visual_servoing.scripts.test_ibvs_sim_offline import render_top
+
+
+class M21Test(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cv2.setNumThreads(1)
+        cls.cfg = load_config()
+        cls.kin = SO101Kinematics(cls.cfg)
+
+    def pose(self, xyz=(230.0, -20.0, 100.0), roll=-90.0, tilt=25.0):
+        seed = np.array([-10, -27, 31, 77, roll], dtype=float)
+        return self.kin.topdown_ik(np.asarray(xyz), tilt, None, seed=seed)
+
+    def observe(self, q, point, *, tracker=None, t=0.0, q_dot=None, ruler=False):
+        tracker = tracker or WristBlueTracker(self.cfg, self.kin)
+        image = render_top(self.kin, q, np.asarray(point), self.cfg["image_size"], ruler=ruler)
+        return tracker.observe(image, t, q, np.zeros(5) if q_dot is None else q_dot, point[2])
+
+    def test_packaged_assets_and_fk_baseline(self):
+        paths = [
+            CONFIG_DIR.parents[1] / "config/wrist-camera.json",
+            CONFIG_DIR.parents[1] / "outputs/gemini305-eval/session-20261211-190139"
+            / "06_highprec_calib/final_gemini305_calibration.json",
+        ]
+        for name, source in zip(("wrist_camera.json", "gemini305_calibration.json"), paths, strict=True):
+            if source.is_file():
+                self.assertEqual((CONFIG_DIR / name).read_bytes(), source.read_bytes())
+        home = self.cfg["home_deg"]
+        self.assertEqual(self.kin.forward_chain(home)[0].shape, (5, 4, 4))
+        np.testing.assert_allclose(self.kin.forward_tcp(home)[:3, 3],
+                                   [215.45566782, -15.54735737, 141.76270349], atol=1e-8)
+
+    def test_jacobians_against_finite_differences(self):
+        kin = self.kin
+        h = 1e-5
+        random = np.random.default_rng(21)
+        poses = [self.pose((x, y, z), roll, tilt) for (x, y, z), roll, tilt in (
+            ((210, -50, 90), -135, 14), ((242, 33, 70), -103, 25),
+            ((263, -90, 100), -70, 31), ((227, 50, 85), -35, 18),
+        )]
+        poses.extend(poses[0] + random.normal(size=5) * 4 for _ in range(6))
+        self.max_jacobian_errors = np.zeros(4)
+        for q in poses:
+            with self.subTest(q=q):
+                Tc, tcp, Jc, Jtcp, _, Jtilt = kin.task_geometry(q)
+                actual = [np.zeros((6, 5)), np.zeros((3, 5)), np.zeros((1, 5)), np.zeros((2, 5))]
+                for j, step in enumerate(np.eye(5) * np.rad2deg(h)):
+                    Tplus, Tminus = kin.forward_camera(q + step), kin.forward_camera(q - step)
+                    actual[0][:3, j] = Tc[:3, :3].T @ (Tplus[:3, 3] - Tminus[:3, 3]) * 0.001 / (2 * h)
+                    actual[0][3:, j] = Rotation.from_matrix(Tminus[:3, :3].T @ Tplus[:3, :3]).as_rotvec() / (2 * h)
+                    actual[1][:, j] = (kin.forward_tcp(q + step)[:3, 3] - kin.forward_tcp(q - step)[:3, 3])
+                    actual[1][:, j] *= 0.001 / (2 * h)
+                    actual[2][0, j] = (kin.tilt_and_jacobian(q + step)[0] - kin.tilt_and_jacobian(q - step)[0]) / (2 * h)
+                    s_plus, s_minus = (kin.desired_wrist_feature(q + d, 40).xy for d in (step, -step))
+                    actual[3][:, j] = (s_plus - s_minus) / (2 * h)
+                expected = [Jc, Jtcp, Jtilt, kin.desired_xy_jacobian(Tc, tcp, Jc, Jtcp, 40)]
+                for index, (exact, approx) in enumerate(zip(expected, actual, strict=True)):
+                    error = np.max(abs(exact - approx))
+                    self.max_jacobian_errors[index] = max(self.max_jacobian_errors[index], error)
+                    self.assertLess(error, 1e-5)
+
+    def test_motor_sign_flips_jacobian_column(self):
+        cfg = load_config()
+        cfg["geometry"]["model_sign"][1] = -1
+        swapped = SO101Kinematics(cfg)
+        q = self.pose()
+        q_swapped = q.copy()
+        q_swapped[1] *= -1
+        np.testing.assert_allclose(swapped.forward_camera(q_swapped), self.kin.forward_camera(q))
+        expected = self.kin.camera_jacobian_cam_frame(q)
+        expected[:, 1] *= -1
+        np.testing.assert_allclose(swapped.camera_jacobian_cam_frame(q_swapped), expected)
+
+    def test_desired_feature_matches_projection_and_roll(self):
+        self.max_projection_error_px = 0.0
+        for roll in np.linspace(-150, -25, 6):
+            for tilt in (12.0, 25.0, 34.0):
+                with self.subTest(roll=roll, tilt=tilt):
+                    q = self.pose(roll=roll, tilt=tilt)
+                    T = self.kin.forward_camera(q)
+                    z_top = 49.0
+                    xyz = self.kin.forward_tcp(q)[:3, 3].copy()
+                    xyz[2] = z_top
+                    R = T[:3, :3].T
+                    projected = cv2.projectPoints(xyz[None], cv2.Rodrigues(R)[0], -R @ T[:3, 3],
+                                                  self.kin.K, self.kin.dist)[0].ravel()
+                    star = self.kin.desired_wrist_feature(q, z_top)
+                    error = np.linalg.norm(projected - star.uv_dist)
+                    self.max_projection_error_px = max(self.max_projection_error_px, error)
+                    self.assertLess(error, 1e-3)
+                    np.testing.assert_allclose(star.uv, star.xy * self.kin.focal + self.kin.K[:2, 2])
+                    self.assertGreater(star.z_cam_m, 0)
+
+    def test_xy_converges_across_roll_range_with_camera_and_servo_lag(self):
+        kin = self.kin
+        target = np.array([232.0, -22.0, 50.0])
+        self.max_convergence_error_mm = 0.0
+        for roll in np.linspace(-150, -25, 6):
+            for tilt in (17.0, 30.0):
+                with self.subTest(roll=roll, tilt=tilt):
+                    q = self.pose((244, -30, 98), roll, tilt)
+                    delayed = q.copy()
+                    controller = StackedIBVSController(self.cfg, kin)
+                    for frame in range(180):
+                        camera = kin.forward_camera(delayed)
+                        p = camera[:3, :3].T @ (target - camera[:3, 3])
+                        xy = p[:2] / p[2]
+                        uv = xy * kin.focal + kin.K[:2, 2]
+                        obj = WristObservation(uv, xy, frame / 30, 0.0, 0.0, False, False,
+                                               3000, 1.0, p[2] / 1000, target, 0.0,
+                                               np.zeros(2), np.zeros(2), 0.0, True)
+                        command = controller.solve(q, obj, target[2], 90.0, tilt, 1 / 30)
+                        delayed, q = q, q + (1.0 - np.exp(-1 / (30 * 0.038))) * (command.q_next_deg - q)
+                    error = np.linalg.norm(kin.forward_tcp(q)[:2, 3] - target[:2])
+                    self.max_convergence_error_mm = max(self.max_convergence_error_mm, error)
+                    self.assertLess(error, 0.5)
+
+    def test_safety_and_workspace_margin(self):
+        kin = self.kin
+        self.assertAlmostEqual(kin.workspace_signed_margin_mm([215, 210]), 10.0)
+        self.assertAlmostEqual(kin.workspace_signed_margin_mm([215, 225]), -5.0)
+        np.testing.assert_allclose(kin.workspace_outward_normal([215, 210]), [0, 1])
+        q = self.pose()
+        kin.check_step_safety(q, q + 0.1)
+        with self.assertRaisesRegex(ValueError, "step"):
+            kin.check_step_safety(q, q + 3.0)
+        with self.assertRaises(ValueError):
+            kin.check_step_safety(q, np.r_[q[:4], 0])
+        with self.assertRaises(ValueError):
+            kin.topdown_ik([100, 0, 55], 25.0, 0.0)
+        with self.assertRaises(ValueError):
+            kin.topdown_ik([220, 0, 0.6], 25.0, 0.0)
+
+    def test_physical_envelope_rejects_tcp_safe_pose_with_fixed_jaw_penetration(self):
+        q = np.array([-5.1749186116, -24.0433173144, 68.6766407767, 29.0602099766, -91.0926062928])
+        frames, tool = self.kin.forward_chain(q)
+        legacy_heights = np.r_[frames[:, 2, 3], tool[2, 3], self.kin.forward_camera(q)[2, 3],
+                               self.kin.forward_tcp(q, self.kin.tcp_offset_mm)[2, 3]]
+        self.assertTrue((legacy_heights > self.kin.clearance_z_mm).all())
+        self.assertAlmostEqual(self.kin.forward_tcp(q)[2, 3], 1.0, places=6)
+        with np.load(self.cfg["geometry"]["clearance_envelope_file"], allow_pickle=False) as mesh:
+            fixed_floor = np.min(mesh["fixed_jaw_mm"] @ tool[2, :3] + tool[2, 3])
+        self.assertAlmostEqual(self.cfg["geometry"]["table_z_mm"] - fixed_floor, 1.88, places=3)
+        self.assertLessEqual(self.kin.minimum_envelope_z_mm(q), fixed_floor)
+        with self.assertRaisesRegex(ValueError, "physical envelope"):
+            self.kin.check_step_safety(q, q)
+        safe_pick = self.pose((230, -20, 22.0))
+        self.kin.check_step_safety(safe_pick, safe_pick)
+
+    def test_full_yaw_jacobian_matches_central_differences(self):
+        controller = StackedIBVSController(self.cfg, self.kin)
+        self.max_yaw_jacobian_error = 0.0
+        for roll, tilt, angle in ((-130, 18, 20), (-91, 25, -12), (-56, 32, 37), (-28, 26, -21)):
+            q = self.pose(roll=roll, tilt=tilt)
+            obs = replace(self.observe(q, [230, -20, 60]), base_yaw_deg=angle)
+            _, jacobian = controller.yaw_error_and_jacobian(q, obs)
+            h = 2e-6
+            steps = np.rad2deg(h) * np.eye(5)
+            numeric = np.array([
+                np.deg2rad(controller.roll_error(q + step, obs) - controller.roll_error(q - step, obs)) / (2 * h)
+                for step in steps
+            ])
+            error = float(np.max(abs(jacobian - numeric)))
+            self.max_yaw_jacobian_error = max(self.max_yaw_jacobian_error, error)
+            self.assertLess(error, 1e-5)
+            self.assertGreater(abs(jacobian[0]), 0.5)
+            self.assertGreater(np.max(abs(jacobian[1:4])), 1e-3)
+
+    def test_topdown_ik_square_yaw(self):
+        position = np.array([241, -35, 87])
+        q = self.kin.topdown_ik(position, 25.0, 15.0, seed=self.pose())
+        np.testing.assert_allclose(self.kin.forward_tcp(q)[:3, 3], position, atol=1e-5)
+        obs = replace(self.observe(q, [241, -35, 47]), base_yaw_deg=15.0)
+        self.assertLess(abs(StackedIBVSController(self.cfg, self.kin).roll_error(q, obs)), 1e-3)
+
+    def test_disparity_correction_resolution_and_invalid(self):
+        depth = np.array([[0, 2500, 4500, 65535]], dtype=np.uint16)
+        stream = Gemini305Stream(self.cfg)
+        result = apply_disparity_shift_mm(depth, 0.1, stream.c_inv_mm)
+        self.assertEqual(result.dtype, np.float32)
+        self.assertEqual(result[0, 0], 0.0)
+        self.assertAlmostEqual(float(result[0, 1]), 246.7254209, places=4)
+        alternate = load_config()
+        alternate["gemini305"]["profile"] = [1280, 800, 30]
+        self.assertNotEqual(Gemini305Stream(alternate).c_inv_mm, stream.c_inv_mm)
+        with self.assertRaises(ValueError):
+            apply_disparity_shift_mm(depth, 0.0, stream.c_inv_mm)
+
+    def test_robust_table_fit_and_rejection(self):
+        random = np.random.default_rng(10)
+        pts = np.c_[random.uniform(-100, 100, (1200, 2)), 390 + random.normal(0, 0.25, 1200)]
+        pts[:245, 2] -= 46
+        normal = [0.0, 0.0, -1.0]
+        good = check_bare_table_plane(pts, normal, 390)
+        self.assertTrue(good.passed)
+        self.assertLess(good.normal_error_deg, 0.12)
+        self.assertFalse(check_bare_table_plane(pts, normal, 394).passed)
+        tilted = pts @ Rotation.from_euler("y", 2.0, degrees=True).as_matrix().T
+        self.assertFalse(check_bare_table_plane(tilted, normal, 390).passed)
+        with self.assertRaises(ValueError):
+            check_bare_table_plane(np.zeros((60, 3)), normal, 390)
+
+    def test_rgbd_roi_saturation_eroded_slice_and_zero_depth(self):
+        K = np.array([[280, 0, 85], [0, 280, 60], [0, 0, 1]], dtype=float)
+        dist = np.zeros(5)
+        T = np.diag([1.0, -1.0, -1.0, 1.0])
+        T[:3, 3] = [200, 0, 300]
+        workspace = np.array([[150, -40], [250, -40], [250, 40], [150, 40]])
+        roi = build_workspace_roi_mask((120, 170), K, dist, T, workspace, (0, 90))
+        self.assertEqual(roi[60, 85], 255)
+        self.assertEqual(roi[60, 167], 0)
+        hsv = np.zeros((120, 170, 3), dtype=np.uint8)
+        hsv[11:109, 117:153] = [110, 160, 200]
+        hsv[33:87, 64:119] = [110, 240, 200]
+        bgr = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+        bounds = [([90, 50, 60], [125, 255, 255])]
+        mask = blue_mask(bgr, bounds, min_saturation=165)
+        self.assertEqual(mask[50, 130], 0)
+        z = np.full((120, 170), 300, dtype=np.float32)
+        z[33:87, 64:108] = 246.0
+        z[33:87, 108:119] = 270.0  # blue front wall
+        z[33:37, 74:78] = 0.0
+        z[33:35, 80:100] = 190.0  # border outliers, rejected by inward erosion
+        estimate = detect_blue_cube_from_rgbd(bgr, z, K, dist, T, roi, bounds, -2.4,
+                                             workspace_xy_mm=workspace)
+        self.assertIsNotNone(estimate)
+        self.assertAlmostEqual(estimate.top_z_base_mm, 54.0, places=4)
+        self.assertLess(abs(estimate.center_xyz_base_mm[0] - 200), 2.0)
+        self.assertGreater(estimate.valid_depth_ratio, 0.9)
+        self.assertIsNone(detect_blue_cube_from_rgbd(bgr, z * 0, K, dist, T, roi, bounds, -2.4))
+
+    def test_wrist_accepts_shadowed_blue_and_gemini_enforces_cold_light_floor(self):
+        q = self.pose()
+        point = np.array([230.0, -20.0, 60.0])
+        frame = render_top(self.kin, q, point, self.cfg["image_size"])
+        hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+        target = hsv[:, :, 1] > 0
+        hsv[target, 1] = 135
+        frame = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+        thresholds = self.cfg["wrist_tracker"]["hsv"]
+        self.assertTrue(blue_mask(frame, thresholds).any())
+        self.assertFalse(blue_mask(frame, thresholds, min_saturation=165).any())
+        tracker = WristBlueTracker(self.cfg, self.kin)
+        obs = tracker.observe(frame, 0.0, q, np.zeros(5), point[2])
+        self.assertIsNotNone(obs)
+        self.assertTrue(obs.orientation_valid)
+
+    def test_wrist_tracker_ruler_and_velocity_reset(self):
+        tracker = WristBlueTracker(self.cfg, self.kin)
+        q, point = self.pose(), np.array([230.0, -20.0, 60.0])
+        clear = self.observe(q, point, tracker=tracker)
+        self.assertTrue(clear.orientation_valid)
+        self.assertLess(np.linalg.norm(clear.center_base_mm - point), 0.35)
+        self.assertFalse(clear.velocity_valid)
+        observed = self.observe(q, point + [0, 1.5, 0], t=0.033, tracker=tracker)
+        self.assertTrue(observed.velocity_valid)
+        self.assertGreater(observed.target_speed_mm_s, 35)
+        self.assertGreater(np.linalg.norm(observed.s_dot_ext_px_s), 12)
+        blocked = self.observe(q, point, t=0.066, tracker=tracker, ruler=True)
+        self.assertTrue(blocked.partial_occlusion)
+        self.assertFalse(blocked.orientation_valid)
+        self.assertFalse(blocked.velocity_valid)
+        missing = np.zeros((720, 1280, 3), np.uint8)
+        self.assertIsNone(tracker.observe(missing, 0.1, q, np.zeros(5), point[2]))
+        back = self.observe(q, point, t=0.133, tracker=tracker)
+        np.testing.assert_array_equal(back.s_dot_ext, [0.0, 0.0])
+        self.assertFalse(self.observe(q, point, t=0.9, tracker=tracker).velocity_valid)
+        self.assertEqual(wrap_angle_90(91), 1)
+
+    def test_wrist_velocity_compensates_camera_motion(self):
+        tracker = WristBlueTracker(self.cfg, self.kin)
+        q = self.pose()
+        target = np.array([230.0, -20.0, 60.0])
+        qdot = np.deg2rad([10, 6, -7, 4, 5])
+        for index in range(11):
+            t = index / 30
+            obs = self.observe(q + np.rad2deg(qdot * t), target, tracker=tracker, t=t, q_dot=qdot)
+        self.assertTrue(obs.velocity_valid)
+        self.assertLess(np.linalg.norm(obs.s_dot_ext_px_s), 3.0)
+
+    def test_interaction_matrix_sign(self):
+        q = self.pose()
+        kin = self.kin
+        target = np.array([233.0, -4.0, 58.0])
+        step = np.array([0.2, -0.12, 0.14, 0.17, -0.2])
+        h = 1e-5
+
+        def project(angles):
+            T = kin.forward_camera(angles)
+            p = T[:3, :3].T @ (target - T[:3, 3])
+            return p[:2] / p[2], p[2] / 1000
+
+        xy, z = project(q)
+        expected = (project(q + np.rad2deg(h * step))[0] - project(q - np.rad2deg(h * step))[0]) / (2 * h)
+        np.testing.assert_allclose(interaction_xy(*xy, z) @ kin.camera_jacobian_cam_frame(q) @ step,
+                                   expected, atol=1e-7)
+
+    def test_state_machine_acquire_track_only_and_stale_ext(self):
+        kin = self.kin
+        machine = M21StateMachine(self.cfg, kin, StackedIBVSController(self.cfg, kin), track_only=True)
+        q = self.pose((230, -20, 100))
+        top = np.array([230.0, -20.0, 60.0])
+        ext = ExternalCubeEstimate(top, 60.0, 3000, 0.9, 0.9, (0, 0, 60, 60), -1.0)
+        self.assertEqual(machine.step(0.0, q, np.zeros(5), None, ext).kind, ActionType.HOLD)
+        move = machine.step(0.1, q, np.zeros(5), None, replace(ext, timestamp_s=0.1))
+        self.assertEqual(move.kind, ActionType.SMOOTH_MOVE)
+        machine.complete_action(0.2, move, True)
+        self.assertEqual(machine.state, State.IBVS_TRACK)
+        obs = replace(self.observe(q, top), velocity_valid=True)
+        for index in range(30):
+            now = 0.3 + index / 30
+            action = machine.step(now, q, np.zeros(5), replace(obs, timestamp_s=now), ext)
+            self.assertEqual(action.kind, ActionType.STREAM_JOINTS)
+        self.assertEqual(machine.state, State.IBVS_TRACK)
+
+    def test_descent_rejects_invalid_velocity_even_with_zero_speed(self):
+        controller = StackedIBVSController(self.cfg, self.kin)
+        machine = M21StateMachine(self.cfg, self.kin, controller)
+        point = np.array([230.0, -20.0, 60.0])
+        q = self.pose((230, -20, 92))
+        machine.state = State.IBVS_DESCENT
+        machine.z_top_mm = point[2]
+        machine._descent_anchor = point[:2]
+        machine._descent_external = point.copy()
+        machine._descent_z = 92.0
+        ext = ExternalCubeEstimate(point, 60, 1300, 0.9, 0.9, (0, 0, 35, 35), 0.0)
+        obs = replace(self.observe(q, point), velocity_valid=False, target_speed_mm_s=0.0)
+        self.assertFalse(machine.grasp_observation_ok(0.0, q, obs, ext))
+        self.assertTrue(machine.grasp_observation_ok(0.0, q, replace(obs, velocity_valid=True), ext))
+        action = machine.step(0.0, q, np.zeros(5), obs, ext)
+        self.assertEqual(machine.state, State.IBVS_TRACK)
+        self.assertEqual(action.kind, ActionType.STREAM_JOINTS)
+        self.assertGreater(self.kin.forward_tcp(action.q_deg)[2, 3], self.kin.forward_tcp(q)[2, 3])
+
+    def test_pregrasp_settles_above_cube_then_final_plunge_uses_gemini_through_occlusion(self):
+        controller = StackedIBVSController(self.cfg, self.kin)
+        machine = M21StateMachine(self.cfg, self.kin, controller, fixed_top_z_mm=60, require_external=True)
+        point = np.array([230.0, -20.0, 60.0])
+        q = self.pose((230, -20, 85))
+        machine.state = State.IBVS_DESCENT
+        machine._descent_anchor = point[:2]
+        machine._descent_external = point.copy()
+        machine._descent_z = 85.0
+        obs = replace(self.observe(q, point), velocity_valid=True)
+        ext = ExternalCubeEstimate(point, 60, 1300, 0.9, 0.9, (0, 0, 35, 35), 0.0)
+        self.assertEqual(machine._hover_z(), 125.0)
+        action = None
+        for now in [0.0, 0.05, 0.10, 0.15, 0.20]:
+            action = machine.step(now, q, np.zeros(5), replace(obs, timestamp_s=now),
+                                  replace(ext, timestamp_s=now))
+            if action.kind is ActionType.EXECUTE_GRASP:
+                break
+            self.assertGreaterEqual(self.kin.forward_tcp(action.q_deg)[2, 3], 85.0 - 1e-6)
+        self.assertEqual(action.kind, ActionType.EXECUTE_GRASP)
+        self.assertGreater(len(action.via_deg), 0)
+        for waypoint in (*action.via_deg, action.q_deg):
+            np.testing.assert_allclose(self.kin.forward_tcp(waypoint)[:2, 3], point[:2], atol=1e-5)
+        self.assertAlmostEqual(self.kin.forward_tcp(action.q_deg)[2, 3], 42.0, places=5)
+        self.assertTrue(machine.final_grasp_observation_ok(0.0, action.q_deg, None, ext))
+        self.assertFalse(machine.final_grasp_observation_ok(0.0, action.q_deg, None, None))
+        self.assertFalse(machine.final_grasp_observation_ok(1.0, action.q_deg, None, ext))
+        moved = replace(ext, center_xyz_base_mm=point + [8, 0, 0])
+        self.assertFalse(machine.final_grasp_observation_ok(0.0, action.q_deg, None, moved))
+
+    def test_track_only_does_not_timeout_tracking_or_recovery(self):
+        controller = StackedIBVSController(self.cfg, self.kin)
+        machine = M21StateMachine(self.cfg, self.kin, controller, track_only=True, fixed_top_z_mm=60)
+        q = self.pose((230, -20, 125))
+        point = [230, -20, 60]
+        obs = self.observe(q, point)
+        action = machine.step(0.0, q, np.zeros(5), obs, None)
+        machine.complete_action(0.1, action, True)
+        late = 2.0 * self.cfg["state_machine"]["timeout_s"]
+        self.assertEqual(machine.step(late, q, np.zeros(5), replace(obs, timestamp_s=late), None).kind,
+                         ActionType.STREAM_JOINTS)
+        for offset in (1.0, 2.0, 100.0):
+            self.assertEqual(machine.step(late + offset, q, np.zeros(5), None, None).kind, ActionType.HOLD)
+        self.assertEqual(machine.state, State.LOST_RECOVERY)
+
+    def test_state_machine_failed_grasp_retries_once(self):
+        machine = M21StateMachine(self.cfg, self.kin, StackedIBVSController(self.cfg, self.kin))
+        action = StateAction(ActionType.EXECUTE_GRASP)
+        for time_s, expected in ((1.0, State.LOST_RECOVERY), (2.0, State.ABORTED)):
+            machine.state = State.FINAL_GRASP
+            machine._issue(action)
+            machine.complete_action(time_s, action, False, "Test grip miss")
+            self.assertEqual(machine.state, expected)
+
+    def test_minimum_jerk_and_gripper_load(self):
+        start, target = np.zeros(6), np.array([12, -1, 0.8, 3, 8, 44.0])
+        limits = np.r_[np.full(5, 0.7), 2.0]
+        path = np.vstack([start, *minimum_jerk_samples(start, target, limits)])
+        np.testing.assert_allclose(path[-1], target)
+        self.assertTrue((np.abs(np.diff(path, axis=0)) <= limits).all())
+        np.testing.assert_allclose(path[1] - start, target - path[-2])
+        self.assertEqual(load_magnitude(-42), 42)
+        self.assertEqual(load_magnitude(1024 + 42), 42)
+
+    def fake_servo(self):
+        bus = MagicMock()
+        bus.motors = {name: SimpleNamespace(id=i, model="sts3215") for i, name in enumerate(MOTORS)}
+        bus.calibration = {name: SimpleNamespace(range_min=200, range_max=3900) for name in MOTORS}
+        bus.model_resolution_table = {"sts3215": 4096}
+        degrees_per_tick = 360 / 4095
+        bus._normalize.side_effect = lambda d: {i: ((n - 2050) * degrees_per_tick
+                                                    if i < 5 else (n - 200) / 37) for i, n in d.items()}
+        bus._unnormalize.side_effect = lambda d: {i: int(n / degrees_per_tick + 2050)
+                                                  if i < 5 else int(n * 37 + 200) for i, n in d.items()}
+        arm = SO101ServoBus(self.cfg, self.kin)
+        arm.robot = SimpleNamespace(bus=bus)
+        q = self.pose()
+        ticks = {name: int(round(value / degrees_per_tick + 2050))
+                 for name, value in zip(JOINTS, q, strict=True)}
+        ticks["gripper"] = 2150
+        bus.sync_read.return_value = ticks
+        return arm, bus, ticks
+
+    def test_bus_quantization_disconnect_and_current_hold(self):
+        arm, bus, ticks = self.fake_servo()
+        actual, _ = arm.motor_snapshot()
+        target = actual[:5] + 0.37
+        result = arm.send_stream_goal(target, 45.45, self.kin.bounds, actual_pose=actual)
+        np.testing.assert_allclose(result, target, atol=(360 / 4095) / 2)
+        arm.hold_current_pose(self.kin.bounds)
+        self.assertEqual(bus.sync_write.call_args.args[1], ticks)
+        self.assertIsNone(arm._last_sent_q)
+        arm.disconnect()
+        bus.disconnect.assert_called_once_with(disable_torque=False)
+
+    def test_streaming_reversal_respects_measured_and_last_quantized_goal(self):
+        arm, bus, _ = self.fake_servo()
+        pose, _ = arm.motor_snapshot()
+        delta = np.array([1.05, 0, 0, 0, 0])
+        first = arm.send_stream_goal(pose[:5] + delta, None, self.kin.bounds, actual_pose=pose)
+        second = arm.send_stream_goal(pose[:5] - delta, None, self.kin.bounds, actual_pose=pose)
+        self.assertGreater(first[0] - pose[0], 1.0)
+        self.assertLessEqual(np.max(abs(second - first)), self.kin.max_step_deg)
+        self.assertLessEqual(np.max(abs(second - pose[:5])), self.kin.max_step_deg)
+        np.testing.assert_array_equal(arm._last_sent_q, second)
+        self.assertEqual(bus.sync_write.call_count, 2)
+
+    def test_gripper_closes_gradually_and_checks_cancel_each_step(self):
+        arm, bus, ticks = self.fake_servo()
+        stamp = 0.0
+        commands, checks = [ticks["gripper"]], []
+
+        def sleep(dt):
+            nonlocal stamp
+            stamp += dt
+
+        def write(_register, values, **_options):
+            if set(values) == {"gripper"}:
+                commands.append(values["gripper"])
+                ticks["gripper"] = max(1817, values["gripper"])
+
+        def read(register, _motor, **_options):
+            return ticks["gripper"] if register == "Present_Position" else 53
+
+        bus.sync_write.side_effect = write
+        bus.read.side_effect = read
+        pose, _ = arm.motor_snapshot()
+        with (patch("task2_visual_servoing.core.servo_bus.time.monotonic", side_effect=lambda: stamp),
+              patch("task2_visual_servoing.core.servo_bus.time.sleep", side_effect=sleep)):
+            held, tick, load = arm.close_gripper_and_verify(
+                pose[:5], self.kin.bounds, check_cancel=lambda: checks.append(stamp) or False)
+        self.assertEqual((held, tick, load), (True, 1817, 53))
+        self.assertEqual(commands[-1], 1792)
+        self.assertLessEqual(max(abs(np.diff(commands))), 16)
+        self.assertGreater(len(commands), 20)
+        self.assertGreaterEqual(len(checks), len(commands))
+        np.testing.assert_allclose(np.diff(checks[1:]), 0.025)
+
+    def test_gripper_cancellation_and_io_error_freeze_all_measured_ticks(self):
+        for fail in ("cancel", "serial"):
+            with self.subTest(fail=fail):
+                arm, bus, ticks = self.fake_servo()
+                commanded = []
+
+                def write(_register, values, **_options):
+                    if set(values) == {"gripper"}:
+                        commanded.append(values["gripper"])
+                        if fail == "serial" and len(commanded) == 2:
+                            raise OSError("mocked write failure")
+                        ticks["gripper"] -= 7  # Actual motion lags the goal.
+
+                bus.sync_write.side_effect = write
+                bus.read.side_effect = lambda register, *args, **kwargs: (
+                    ticks["gripper"] if register == "Present_Position" else 0)
+                pose, _ = arm.motor_snapshot()
+                with (patch("task2_visual_servoing.core.servo_bus.time.sleep"),
+                      self.assertRaises(MotionCanceled if fail == "cancel" else OSError)):
+                    arm.close_gripper_and_verify(pose[:5], self.kin.bounds,
+                                                 check_cancel=lambda: fail == "cancel" and len(commanded) == 2)
+                self.assertEqual(len(commanded), 2)
+                self.assertEqual(bus.sync_write.call_args.args[1], ticks)
+                self.assertNotEqual(ticks["gripper"], commanded[-1])
+                self.assertIsNone(arm._last_sent_q)
+
+    def test_smooth_motion_stops_at_four_point_five_degrees_of_lag(self):
+        arm, bus, ticks = self.fake_servo()
+        pose, _ = arm.motor_snapshot()
+        arm._last_sent_q = pose[:5].copy()
+        target = pose[:5] + [8, 0, 0, 0, 0]
+        with (patch("task2_visual_servoing.core.servo_bus.time.sleep"),
+              self.assertRaisesRegex(RuntimeError, "4.5°")):
+            arm.move_smooth_to(target, None, self.kin.bounds)
+        self.assertEqual(bus.sync_write.call_args.args[1], ticks)
+        for command in bus.sync_write.call_args_list[:-1]:
+            decoded = arm._decode(command.args[1])
+            self.assertLessEqual(np.max(abs(decoded - pose[:5])), 4.5)
+        self.assertIsNone(arm._last_sent_q)
+
+    def test_smooth_up_feedforward_compensates_mocked_static_sag(self):
+        arm, bus, ticks = self.fake_servo()
+        pose, _ = arm.motor_snapshot()
+        target = pose[:5] + [0, -6, 0, 0, 0]
+
+        def write(_register, values, **_options):
+            ticks.update(values)
+            if set(values) == set(JOINTS):
+                for name, sag in zip(JOINTS, (1, 23, 23, -2, -3), strict=True):
+                    ticks[name] += sag  # Upward static lag with 2.02° on the loaded axes.
+
+        bus.sync_write.side_effect = write
+        with patch("task2_visual_servoing.core.servo_bus.time.sleep"):
+            arm.move_smooth_to(target, None, self.kin.bounds, fine=True, z_dir="up")
+        last = arm._decode(bus.sync_write.call_args.args[1])
+        self.assertAlmostEqual(target[1] - last[1], 2.0, delta=0.1)
+        measured, _ = arm.motor_snapshot()
+        self.assertLessEqual(np.max(abs(measured[:5] - target)), 1.2)
+        self.assertIsNone(arm._last_sent_q)
+
+    def test_gemini_startup_confirms_mode_then_locks_and_restores(self):
+        module = "task2_visual_servoing.perception.gemini305_rgbd"
+        stream = Gemini305Stream(self.cfg)
+        ob = MagicMock()
+        devices = ob.Context.return_value.query_devices.return_value
+        device = devices.get_device_by_index.return_value
+        devices.get_count.return_value = 1
+        device.get_device_info.return_value.get_name.return_value = "Orbbec Gemini 305"
+        device.get_current_preset_name.return_value = "Default"
+        pipeline = ob.Pipeline.return_value
+        ob.AlignFilter.return_value.get_config_value.side_effect = [1.0, 1.0, 0.0]
+        ob.SpatialFastFilter.return_value.get_radius_range.return_value = SimpleNamespace(min=1, max=5)
+        ob.OBPropertyID = SimpleNamespace(**{
+            "OB_PROP_" + name: name for name in (*Gemini305Stream.AUTO, *Gemini305Stream.MANUAL)
+        })
+        automatic = {}
+        events = []
+
+        def property_write(name, value):
+            automatic[name] = value
+            events.append((name, value))
+
+        device.set_bool_property.side_effect = property_write
+        device.get_bool_property.side_effect = lambda name: automatic[name]
+        device.get_int_property.return_value = 100
+        pipeline.start.side_effect = lambda _: events.append("start")
+        pipeline.stop.side_effect = lambda: events.append("stop")
+        pipeline.wait_for_frames.side_effect = lambda _: events.append("warmup")
+        clock = iter(range(0, 1000, 1))
+        with (patch(module + "._load_sdk", return_value=ob),
+              patch(module + ".Thread"),
+              patch(module + ".time.monotonic", side_effect=lambda: next(clock) / 10),
+              patch.object(stream, "_camera_model"),
+              patch.object(stream, "_wait_valid_frame", return_value=(None, np.ones((20, 20)), 0.0)),
+              patch.object(stream, "_check_startup_plane")):
+            stream.start()
+            stream.close()
+        device.load_preset.assert_called_once_with("Default")
+        self.assertEqual(events[:4], [(p, True) for p in Gemini305Stream.AUTO] + ["start"])
+        first_lock = events.index((Gemini305Stream.AUTO[0], False))
+        self.assertIn("warmup", events[4:first_lock])
+        self.assertEqual(events[-4:], [(p, True) for p in Gemini305Stream.AUTO] + ["stop"])
+        self.assertEqual(device.set_int_property.call_count, 5)
+        self.assertEqual(ob.AlignFilter.return_value.set_config_value.call_count, 3)
+        self.assertEqual(len(stream._filters), 3)
+
+    def test_gemini_drops_dirty_frames_before_filtering(self):
+        stream = Gemini305Stream(self.cfg)
+        stream.pipeline = MagicMock()
+        stream._align = MagicMock()
+        frames = stream._align.process.return_value.as_frame_set.return_value
+        frames.get_depth_frame.return_value.get_data.return_value = bytes(stream.height * stream.width * 2)
+        filt = MagicMock()
+        stream._filters = [("ThresholdFilter", filt)]
+        self.assertIsNone(stream._read_frame())
+        filt.process.assert_not_called()
+
+    def test_gemini_restores_all_automation_even_on_property_failure(self):
+        stream = Gemini305Stream(self.cfg)
+        stream.device, stream.pipeline = MagicMock(), MagicMock()
+        device, pipeline = stream.device, stream.pipeline
+        stream._streaming = True
+        stream._auto_ids = (1, 2, 3)
+        device.set_bool_property.side_effect = [RuntimeError("first property"), None, None]
+        device.get_bool_property.return_value = True
+        with self.assertWarnsRegex(RuntimeWarning, "AE/AWB"):
+            stream.close()
+        self.assertEqual([call.args for call in device.set_bool_property.call_args_list],
+                         [(1, True), (2, True), (3, True)])
+        pipeline.stop.assert_called_once()
+
+    def test_gemini_unstarted_worker_does_not_skip_automation_or_pipeline_cleanup(self):
+        stream = Gemini305Stream(self.cfg)
+        stream.device, stream.pipeline = MagicMock(), MagicMock()
+        device, pipeline = stream.device, stream.pipeline
+        stream.worker = Thread()
+        stream._streaming = True
+        stream._auto_ids = (1, 2, 3)
+        device.get_bool_property.return_value = True
+        stream.close()
+        self.assertEqual([call.args for call in device.set_bool_property.call_args_list],
+                         [(1, True), (2, True), (3, True)])
+        pipeline.stop.assert_called_once()
+        self.assertIsNone(stream.worker)
+
+    def test_headless_show_fails_before_hardware_or_window_cleanup(self):
+        module = "task2_visual_servoing.scripts.run_m21_ibvs_pick"
+        output = io.StringIO()
+        with (patch(module + ".cv2.currentUIFramework", return_value=""),
+              patch(module + ".SO101ServoBus") as arm,
+              patch(module + ".WristCameraStream") as wrist,
+              patch(module + ".Gemini305Stream") as gemini,
+              patch(module + ".cv2.destroyAllWindows") as destroy,
+              redirect_stderr(output)):
+            self.assertEqual(runner_main(["--show"]), 1)
+        self.assertIn("OpenCV HighGUI is unavailable", output.getvalue())
+        self.assertIn("--save-overlay", output.getvalue())
+        for mocked in (arm, wrist, gemini, destroy):
+            mocked.assert_not_called()
+
+    def test_save_overlay_writes_png_headlessly(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "wrist.png"
+            image = np.full((48, 64, 3), (16, 32, 48), np.uint8)
+            with patch("cv2.imshow", side_effect=AssertionError("Unexpected GUI use")):
+                _save_overlay(path, image)
+                np.testing.assert_array_equal(cv2.imread(str(path)), image)
+                _save_overlay(path, np.zeros_like(image))
+            np.testing.assert_array_equal(cv2.imread(str(path)), np.zeros_like(image))
+            self.assertEqual(list(Path(directory).iterdir()), [path])
+
+    def test_directshow_request_and_offline_cli(self):
+        stream = WristCameraStream("dshow:USB HD Camera", (1280, 720))
+        with patch("task2_visual_servoing.core.wrist_stream.shutil.which", return_value="/tmp/ffmpeg.exe"):
+            command = stream._directshow_command("USB HD Camera")
+        self.assertIn("nobuffer", command)
+        self.assertIn("low_delay", command)
+        self.assertNotIn("-vf", command)
+        with patch("task2_visual_servoing.scripts.run_m21_ibvs_pick._run_live") as live:
+            self.assertEqual(runner_main(["--dry-run", "--track-only", "--no-gemini",
+                                          "--fixed-top-z-mm", "60"]), 0)
+            live.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

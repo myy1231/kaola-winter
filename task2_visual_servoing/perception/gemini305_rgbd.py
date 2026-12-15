@@ -1,0 +1,541 @@
+"""Gemini 305 的对齐深度校正、裸桌自检与蓝块顶面测量，供 M2.1 引导和下探监测。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from importlib import import_module
+from pathlib import Path
+import sys
+from threading import Event, Thread
+import time
+import warnings
+
+import cv2
+import numpy as np
+
+
+@dataclass(frozen=True)
+class ExternalCubeEstimate:
+    """base 系顶面中心及 Z（mm），附 RGB 像素范围、置信度和单调时钟时间戳（s）。"""
+
+    center_xyz_base_mm: np.ndarray
+    top_z_base_mm: float
+    mask_area_px: int
+    valid_depth_ratio: float
+    confidence: float
+    bbox: tuple[int, int, int, int]
+    timestamp_s: float | None = None
+
+
+@dataclass(frozen=True)
+class PlaneCheck:
+    """Gemini RGB camera 系平面自检报告，法向夹角用 deg，偏移和残差用 mm。"""
+
+    passed: bool
+    normal: np.ndarray
+    offset_mm: float
+    normal_error_deg: float
+    offset_error_mm: float
+    inlier_ratio: float
+    rmse_mm: float
+
+
+def apply_disparity_shift_mm(depth_raw_u16: np.ndarray, depth_scale_mm: float,
+                             c_inv_mm: float) -> np.ndarray:
+    """反投影前应用 1 参数视差零点深度校正，返回 Z 深度图（mm）。
+
+    输入 SDK 原始深度、帧比例尺（mm/原始单位）和当前分辨率的 c（mm⁻¹）。
+    c 由封板时的高纹理棋盘格拟合，蓝块用于独立验收。输出保留图像尺寸，
+    仍用 0 表示无效深度。
+    """
+    if not np.isfinite([depth_scale_mm, c_inv_mm]).all() or depth_scale_mm <= 0:
+        raise ValueError("Invalid depth scale or disparity shift")
+    valid = depth_raw_u16 > 0
+    z = depth_raw_u16[valid].astype(np.float64) * depth_scale_mm
+    # 双目视差零点偏移在倒数深度域为常数，按 1 / (1/z + c) 逐像素恢复距离。
+    denominator = 1.0 / z + c_inv_mm
+    corrected = np.zeros(depth_raw_u16.shape, dtype=np.float32)
+    corrected[valid] = np.divide(1.0, denominator, out=np.zeros_like(z), where=denominator > 0)
+    return corrected
+
+
+def check_bare_table_plane(points_cam_mm: np.ndarray, ref_normal: np.ndarray, ref_offset_mm: float,
+                           max_normal_deg: float = 1.0, max_offset_mm: float = 3.0) -> PlaneCheck:
+    """对 Gemini RGB camera 系点云（mm）拟合桌面 n·p+d=0，再比对封板平面。
+
+    返回统一法向符号后的拟合结果、法向差（deg）、偏移差（mm）、内点率和判定。
+    """
+    points = np.asarray(points_cam_mm, dtype=float)
+    points = points[np.isfinite(points).all(axis=1)]
+    if len(points) < 30:
+        raise ValueError("Too few valid points for bare-table self-check")
+    ref_normal = np.asarray(ref_normal, dtype=float)
+    magnitude = np.linalg.norm(ref_normal)
+    if not np.isfinite(magnitude) or magnitude < 1e-9:
+        raise ValueError("Invalid reference table normal")
+    ref_normal = ref_normal / magnitude
+    rng = np.random.default_rng(42)
+    if len(points) > 2500:
+        points = points[rng.choice(len(points), 2500, replace=False)]
+    # 用 RANSAC 的点到平面距离挑出台面内点，减弱稀疏杂物的影响。
+    best = np.zeros(len(points), dtype=bool)
+    for _ in range(160):
+        a, b, c = points[rng.choice(len(points), 3, replace=False)]
+        normal = np.cross(b - a, c - a)
+        norm = np.linalg.norm(normal)
+        if norm < 1e-8:
+            continue
+        normal /= norm
+        inliers = abs((points - a) @ normal) < 3.0
+        if inliers.sum() > best.sum():
+            best = inliers
+    if best.sum() < 30:
+        raise ValueError("No dominant bare-table plane")
+    inliers = points[best]
+    mean = inliers.mean(axis=0)
+    # 用全部内点精修，最小方差方向为法向。先对齐符号再比较夹角和有符号偏移。
+    covariance = (inliers - mean).T @ (inliers - mean)
+    eigenvalues, eigenvectors = np.linalg.eigh(covariance)
+    if eigenvalues[1] / len(inliers) < 25.0:
+        raise ValueError("Bare-table inliers do not span a plane")
+    normal = eigenvectors[:, 0]
+    if normal @ ref_normal < 0:
+        normal = -normal
+    offset = float(-normal @ mean)
+    normal_error = float(np.rad2deg(np.arccos(np.clip(normal @ ref_normal, -1, 1))))
+    offset_error = float(offset - ref_offset_mm / magnitude)
+    ratio = float(best.mean())
+    rmse = float(np.sqrt(np.mean((inliers @ normal + offset) ** 2)))
+    passed = normal_error <= max_normal_deg and abs(offset_error) <= max_offset_mm and ratio >= 0.4
+    return PlaneCheck(passed, normal, offset, normal_error, offset_error, ratio, rmse)
+
+
+def build_workspace_roi_mask(image_shape: tuple, K: np.ndarray, dist: np.ndarray, T_base_ext: np.ndarray,
+                             workspace_xy_mm: np.ndarray, z_levels_mm: tuple = (0.0, 90.0)) -> np.ndarray:
+    """将 base 系工作区截面或棱柱（mm）投影到 Gemini RGB 图，生成像素 ROI。"""
+    workspace = np.asarray(workspace_xy_mm, dtype=float)
+    # RGB 畸变下投影边缘会弯曲，沿边采样能让凸包更完整地覆盖工作区。
+    fraction = np.linspace(0, 1, 16)[:, None, None]
+    next_vertex = np.roll(workspace, -1, axis=0)
+    perimeter = (workspace + fraction * (next_vertex - workspace)).reshape(-1, 2)
+    faces = [np.c_[perimeter, np.full(len(perimeter), z)] for z in z_levels_mm]
+    vertical = np.concatenate([
+        np.c_[workspace, np.full(len(workspace), z)] for z in np.linspace(min(z_levels_mm), max(z_levels_mm), 16)
+    ])
+    camera_pts = (np.vstack((*faces, vertical)) - T_base_ext[:3, 3]) @ T_base_ext[:3, :3]
+    if np.any(camera_pts[:, 2] <= 0):
+        raise ValueError("Gemini workspace prism extends behind camera")
+    pixels = cv2.projectPoints(camera_pts, np.zeros(3), np.zeros(3), K, dist)[0]
+    mask = np.zeros(image_shape[:2], dtype=np.uint8)
+    cv2.fillConvexPoly(mask, cv2.convexHull(np.rint(pixels).astype(np.int32)), 255)
+    return mask
+
+
+def color_mask(bgr: np.ndarray, hsv_ranges: list, *, min_saturation: int = 0) -> np.ndarray:
+    """把 BGR 转 HSV，合并颜色阈值区间。"""
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    mask = np.zeros(hsv.shape[:2], np.uint8)
+    for low, high in hsv_ranges:
+        minimum = (int(low[0]), max(min_saturation, int(low[1])), int(low[2]))
+        mask |= cv2.inRange(hsv, minimum, tuple(map(int, high)))
+    return mask
+
+
+def blue_mask(bgr: np.ndarray, blue_hsv: list, *, min_saturation: int = 0) -> np.ndarray:
+    return color_mask(bgr, blue_hsv, min_saturation=min_saturation)
+
+
+def _backproject(depth_mm: np.ndarray, select: np.ndarray, K: np.ndarray, dist: np.ndarray) -> np.ndarray:
+    """去畸变后用对齐深度恢复 Gemini RGB camera 系 XYZ（mm）。"""
+    y, x = np.nonzero(select)
+    if not len(x):
+        return np.empty((0, 3))
+    pixels = np.column_stack((x, y)).astype(np.float64)
+    xy = cv2.undistortPointsIter(pixels[:, None], K, dist, None, None,
+                                (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 12, 1e-10))
+    z = depth_mm[y, x].astype(float)
+    return np.column_stack((xy.reshape(-1, 2) * z[:, None], z))
+
+
+def detect_blue_cube_from_rgbd(rgb_bgr: np.ndarray, depth_corr_mm: np.ndarray, K: np.ndarray,
+                              dist: np.ndarray, T_base_ext: np.ndarray, roi_mask: np.ndarray,
+                              blue_hsv: list, table_z_mm: float, erode_px: int = 3,
+                              top_percentile: float = 75.0, *,
+                              workspace_xy_mm: np.ndarray | None = None,
+                              ) -> ExternalCubeEstimate | None:
+    """从 D2C 对齐的 BGR 图与已校正深度（mm）提取蓝块顶面。
+
+    K、dist 属于 Gemini RGB，T_base_ext 将 camera 点变换到 base，table_z_mm
+    和可选工作区多边形也用 base 系 mm。erode_px 是掩膜内缩半径（px），
+    top_percentile 是顶面高度分位数（0–100）。返回最佳顶面估计或 None。
+    """
+    if rgb_bgr.shape[:2] != depth_corr_mm.shape or roi_mask.shape != depth_corr_mm.shape:
+        raise ValueError("Gemini RGB, aligned depth and ROI sizes disagree")
+    # 冷光灯下深色背景会泛蓝，提高饱和度下限并用投影 ROI 排除工作区外的干扰。
+    mask = blue_mask(rgb_bgr, blue_hsv, min_saturation=165) & np.where(roi_mask, 255, 0).astype(np.uint8)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * erode_px + 1,) * 2)
+    # 闭运算连回铅笔纹理造成的小裂缝，再恢复 ROI 边界。
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    mask[roi_mask == 0] = 0
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    best = None
+    best_score = 0.0
+    valid_map = np.isfinite(depth_corr_mm) & (depth_corr_mm > 0)
+    for contour in contours:
+        area = int(cv2.contourArea(contour))
+        if area < 64:
+            continue
+        component = cv2.drawContours(np.zeros_like(mask), [contour], -1, 255, cv2.FILLED)
+        # 内缩去掉边缘容易混入背景视差的像素，有效深度过少的轮廓直接舍弃。
+        core = (cv2.erode(component, kernel) != 0) & (roi_mask != 0)
+        valid = core & valid_map
+        ratio = np.count_nonzero(valid) / max(1, np.count_nonzero(core))
+        if ratio < 0.3:
+            continue
+        points = _backproject(depth_corr_mm, valid, K, dist)
+        base = points @ T_base_ext[:3, :3].T + T_base_ext[:3, 3]
+        if workspace_xy_mm is not None:
+            # 同一像素射线可能穿过 ROI 内外，反投影后用 base XY 再裁剪一遍。
+            polygon = np.asarray(workspace_xy_mm, dtype=float)
+            edges = np.roll(polygon, -1, axis=0) - polygon
+            relative = base[:, None, :2] - polygon
+            crosses = edges[:, 0] * relative[:, :, 1] - edges[:, 1] * relative[:, :, 0]
+            base = base[(crosses >= 0).all(axis=1) | (crosses <= 0).all(axis=1)]
+        base = base[base[:, 2] >= table_z_mm + 10.0]
+        if len(base) < 25:
+            continue
+        # 默认取 Z 的 75% 分位作为顶面高度，减小低处立面点和零星高飞点的影响。
+        top = float(np.percentile(base[:, 2], top_percentile))
+        top_slice = base[(base[:, 2] >= top - 10) & (base[:, 2] <= top + 4)]
+        if len(top_slice) < 20:
+            continue
+        # 宽带筛过后只用 [top - 3, top + 4] mm 薄层估计 XY，减轻 45° 斜拍时
+        # 近侧立面造成的 +X 偏移。用 5% 和 95% 分位中点抑制孤立飞点。
+        upper = top_slice[top_slice[:, 2] >= top - 3]
+        if len(upper) < 20:
+            continue
+        low, high = np.percentile(upper[:, :2], [5, 95], axis=0)
+        center = np.r_[0.5 * (low + high), top]
+        confidence = float(ratio * min(1.0, len(upper) / 120))
+        score = len(upper) * confidence
+        if score > best_score:
+            best = ExternalCubeEstimate(center, top, area, ratio, confidence, cv2.boundingRect(contour))
+            best_score = score
+    return best
+
+
+def _load_sdk(sdk_path: str | None):
+    """按可选 SDK 路径、环境或本机临时安装目录查找 Orbbec Python 模块。"""
+    if sdk_path:
+        sys.path.insert(0, str(Path(sdk_path).expanduser().resolve()))
+    try:
+        return import_module("pyorbbecsdk")
+    except ModuleNotFoundError as error:
+        if error.name != "pyorbbecsdk" or sdk_path:
+            raise
+        for path in sorted(Path("/tmp").glob("kaola-gemini305.*/sdk"), reverse=True):
+            if (path / "pyorbbecsdk").is_dir():
+                sys.path.insert(0, str(path))
+                return import_module("pyorbbecsdk")
+        raise
+
+
+class Gemini305Stream:
+    """使用封板档位取流，自检通过后由后台发布带单调时间戳的顶面估计。"""
+
+    AUTO = ("COLOR_AUTO_EXPOSURE_BOOL", "DEPTH_AUTO_EXPOSURE_BOOL", "COLOR_AUTO_WHITE_BALANCE_BOOL")
+    MANUAL = ("COLOR_EXPOSURE_INT", "COLOR_GAIN_INT", "DEPTH_EXPOSURE_INT", "DEPTH_GAIN_INT",
+              "COLOR_WHITE_BALANCE_INT")
+
+    def __init__(self, cfg: dict, sdk_path: str | None = None):
+        self.cfg = cfg["gemini305"]
+        self.calibration = self.cfg["calibration"]
+        self.T_base_ext = np.asarray(self.calibration["T_base_ext"], dtype=float)
+        self.sdk_path = sdk_path
+        self._max_age_s = cfg["state_machine"]["external_max_age_s"]
+        self.width, self.height, self.fps = self.cfg["profile"]
+        profile = f"{self.width}x{self.height}"
+        # 视差零点参数随分辨率独立标定，读取当前档位对应的 c。
+        self.c_inv_mm = self.calibration["depth_calibration"][profile]["disparity_shift_c_inv_mm"]
+        self.pipeline = None
+        self.device = None
+        self.worker = None
+        self._stop = Event()
+        self._latest = None
+        self._latest_frame = None
+        self.latest_depth_scale_mm: float | None = None
+        self._error = None
+        self._streaming = False
+        self._auto_ids = ()
+        self.plane_report = None
+
+    def _set_automation(self, enabled: bool) -> None:
+        errors = []
+        for prop in self._auto_ids:
+            try:
+                self.device.set_bool_property(prop, enabled)
+                if bool(self.device.get_bool_property(prop)) != enabled:
+                    raise RuntimeError(f"Gemini automation property {prop} readback disagrees")
+            except Exception as error:
+                errors.append(error)
+        if errors:
+            raise RuntimeError(f"Gemini AE/AWB update failed: {errors}") from errors[0]
+
+    def _configure_filters(self, ob) -> None:
+        """安装范围、去噪和轻度空间滤波，避免时域滤波引入动态目标拖影。"""
+        self._filters = []
+        for name in ("ThresholdFilter", "NoiseRemovalFilter", "SpatialFastFilter"):
+            try:
+                filt = getattr(ob, name)()
+                if name == "ThresholdFilter" and not filt.set_value_range(*self.cfg["threshold_mm"]):
+                    raise RuntimeError("SDK rejected threshold range")
+                if name == "SpatialFastFilter":
+                    params = filt.get_filter_params()
+                    limits = filt.get_radius_range()
+                    params.radius = min(limits.max, max(limits.min, 2))
+                    filt.set_filter_params(params)
+                filt.enable(True)
+                self._filters.append((name, filt))
+            except Exception as error:
+                warnings.warn(f"Gemini optional {name} unavailable: {error}", RuntimeWarning, stacklevel=2)
+
+    def start(self, *, skip_plane_check: bool = False) -> None:
+        """按封板档位开启同步 RGB-D，使用 Default 预设和 SW_TD1 软件对齐。
+
+        按配置预热 AE/AWB（s），验证整图深度有效率并锁定收敛值。裸桌自检
+        通过才启动后台检测，启动失败则清理取流并恢复自动曝光和白平衡。
+        """
+        if self.pipeline is not None:
+            raise RuntimeError("Gemini stream already started")
+        try:
+            ob = _load_sdk(self.sdk_path)
+            self._stop.clear()
+            self._latest = self._latest_frame = self._error = self.plane_report = None
+            self.latest_depth_scale_mm = None
+            self._context = ob.Context()
+            devices = self._context.query_devices()
+            matches = []
+            for index in range(devices.get_count()):
+                device = devices.get_device_by_index(index)
+                if "305" in device.get_device_info().get_name():
+                    matches.append(device)
+            if len(matches) != 1:
+                raise RuntimeError(f"Expected one Gemini 305, found {len(matches)}")
+            self.device = matches[0]
+            self.device.load_preset("Default")
+            deadline = time.monotonic() + 5.0
+            preset = None
+            while time.monotonic() < deadline:
+                try:
+                    preset = self.device.get_current_preset_name()
+                except Exception:
+                    preset = None
+                if preset == "Default":
+                    break
+                time.sleep(0.15)
+            if preset != "Default":
+                raise RuntimeError("Gemini Default preset readback failed")
+
+            self.pipeline = ob.Pipeline(self.device)
+            config = ob.Config()
+            for sensor, fmt in ((ob.OBSensorType.COLOR_SENSOR, ob.OBFormat.MJPG),
+                                (ob.OBSensorType.DEPTH_SENSOR, ob.OBFormat.Y16)):
+                profiles = self.pipeline.get_stream_profile_list(sensor)
+                config.enable_stream(profiles.get_video_stream_profile(self.width, self.height, fmt, self.fps))
+            # 关闭管线内对齐，由软件滤镜将深度对到畸变 RGB 像素网格，保留深度空洞。
+            config.set_align_mode(ob.OBAlignMode.DISABLE)
+            self._align = ob.AlignFilter(align_to_stream=ob.OBStreamType.COLOR_STREAM)
+            for name, value in (("TargetDistortion", 1.0), ("MatchTargetRes", 1.0), ("GapFillCopy", 0.0)):
+                self._align.set_config_value(name, value)
+                if self._align.get_config_value(name) != value:
+                    raise RuntimeError(f"Gemini alignment readback failed for {name}")
+            self._configure_filters(ob)
+            self._auto_ids = tuple(getattr(ob.OBPropertyID, "OB_PROP_" + p) for p in self.AUTO)
+            # 先开彩色和深度 AE、彩色 AWB，避免沿用上次暗曝光造成纯色顶面深度塌陷。
+            self._set_automation(True)
+            self.pipeline.enable_frame_sync()
+            self.pipeline.start(config)
+            self._streaming = True
+            warm_until = time.monotonic() + self.cfg["ae_warmup_s"]
+            while time.monotonic() < warm_until:
+                self.pipeline.wait_for_frames(150)
+            self._camera_model()
+            self._wait_valid_frame()
+            # 锁定已经收敛的曝光、增益与白平衡，抑制人手进出造成的亮度变化。
+            manual_ids = [getattr(ob.OBPropertyID, "OB_PROP_" + p) for p in self.MANUAL]
+            values = [self.device.get_int_property(prop) for prop in manual_ids]
+            self._set_automation(False)
+            for prop, value in zip(manual_ids, values, strict=True):
+                self.device.set_int_property(prop, value)
+                if self.device.get_int_property(prop) != value:
+                    raise RuntimeError(f"Gemini locked property {prop} readback disagrees")
+            settle_until = time.monotonic() + 0.2
+            while time.monotonic() < settle_until:
+                self.pipeline.wait_for_frames(150)
+            frame = self._wait_valid_frame()
+            if not skip_plane_check:
+                self._check_startup_plane(frame[1])
+            self._latest_frame = frame
+            worker = Thread(target=self._capture, name="gemini305-rgbd", daemon=True)
+            # 启动前先保存线程引用，使中途退出仍能清理取流线程。
+            self.worker = worker
+            worker.start()
+        except BaseException:
+            self.close()
+            raise
+
+    def _camera_model(self) -> None:
+        """核对 SDK 返回的 RGB 分辨率与请求档位一致，读取内参/畸变并构建工作区像素 ROI。"""
+        params = self.pipeline.get_camera_param()
+        rgb = params.rgb_intrinsic
+        if (rgb.width, rgb.height) != (self.width, self.height):
+            raise RuntimeError("Gemini intrinsics profile disagrees with requested profile")
+        self.K = np.array([[rgb.fx, 0, rgb.cx], [0, rgb.fy, rgb.cy], [0, 0, 1.0]])
+        order = ("k1", "k2", "p1", "p2", "k3", "k4", "k5", "k6")
+        self.dist = np.array([getattr(params.rgb_distortion, k) for k in order])
+        self.roi = build_workspace_roi_mask(
+            (self.height, self.width), self.K, self.dist, self.T_base_ext,
+            self.calibration["workspace_xy_mm"],
+            (self.calibration["table_z_mm"], self.cfg["roi_top_mm"]),
+        )
+
+    def _read_frame(self) -> tuple | None:
+        """返回同步 BGR、对齐且校正过的深度（mm）及接收时刻（s），无合格帧时返回 None。"""
+        frames = self.pipeline.wait_for_frames(150)
+        timestamp = time.monotonic()
+        if frames is None or frames.get_depth_frame() is None or frames.get_color_frame() is None:
+            return None
+        aligned = self._align.process(frames)
+        if aligned is None:
+            return None
+        frames_aligned = aligned.as_frame_set()
+        depth = frames_aligned.get_depth_frame()
+        color = frames_aligned.get_color_frame()
+        if depth is None or color is None:
+            return None
+        shape = (self.height, self.width)
+
+        def depth_array(frame):
+            return np.frombuffer(frame.get_data(), dtype=np.uint16).reshape(shape)
+
+        raw = depth_array(depth)
+        # 滤波前先检查整图非零率，防止起始脏帧被当作可用观测。
+        if np.count_nonzero(raw) / raw.size < self.cfg["valid_depth_ratio"]:
+            return None
+        for name, filt in self._filters.copy():
+            try:
+                filtered = filt.process(depth)
+                if filtered is not None:
+                    depth = filtered.as_depth_frame()
+            except Exception as error:
+                self._filters.remove((name, filt))
+                warnings.warn(f"Gemini {name} disabled after SDK error: {error}", RuntimeWarning, stacklevel=2)
+        scale = depth.get_depth_scale()
+        corrected = apply_disparity_shift_mm(depth_array(depth), scale, self.c_inv_mm)
+        rgb = cv2.imdecode(np.frombuffer(color.get_data(), dtype=np.uint8), cv2.IMREAD_COLOR)
+        if rgb is None or rgb.shape[:2] != shape:
+            return None
+        self.latest_depth_scale_mm = float(scale)
+        return rgb, corrected, timestamp
+
+    def _wait_valid_frame(self) -> tuple:
+        deadline = time.monotonic() + self.cfg["startup_timeout_s"]
+        while time.monotonic() < deadline:
+            frame = self._read_frame()
+            if frame is not None:
+                return frame
+        raise RuntimeError("Gemini did not produce a synchronized frame with >=75% valid depth")
+
+    def _check_startup_plane(self, depth: np.ndarray) -> None:
+        """对校正后的 RGB 对齐深度（mm）做裸桌自检，失败时阻止启动。
+
+        在工作区投影内采样，拟合 Gemini RGB camera 系平面，和封板记录比对。
+        默认要求法向差 ≤ 1 deg、偏移差绝对值 ≤ 3 mm、内点率 ≥ 40%。
+        沿桌面平移和面内偏航对该项检查不敏感，须配合物理机位标记。
+        """
+        ref = self.calibration["bare_table_plane_rgb_cam"]
+        floor = self.calibration["table_z_mm"]
+        mask = build_workspace_roi_mask(depth.shape, self.K, self.dist, self.T_base_ext,
+                                        self.calibration["workspace_xy_mm"], (floor,))
+        # 使用桌面截面的内区并稀疏采样，减少边缘杂点和拟合开销。
+        mask = cv2.erode(mask, np.ones((9, 9), np.uint8))
+        sample = np.zeros(depth.shape, dtype=bool)
+        sample[::4, ::4] = True
+        points = _backproject(depth, sample & (mask != 0) & (depth > 0), self.K, self.dist)
+        self.plane_report = check_bare_table_plane(points, ref["normal"], ref["offset_mm"])
+        if not self.plane_report.passed:
+            raise RuntimeError(f"Gemini bare-table self-check failed: {self.plane_report}")
+
+    def _capture(self) -> None:
+        """后台消费 RGB-D 帧并发布最近一次顶面估计，供控制循环读取。"""
+        try:
+            while not self._stop.is_set():
+                frame = self._read_frame()
+                if frame is None:
+                    continue
+                rgb, depth, timestamp = frame
+                self._latest_frame = frame
+                cube = detect_blue_cube_from_rgbd(
+                    rgb, depth, self.K, self.dist, self.T_base_ext, self.roi,
+                    self.cfg["blue_hsv"], self.calibration["table_z_mm"], self.cfg["erode_px"],
+                    self.cfg["top_percentile"], workspace_xy_mm=self.calibration["workspace_xy_mm"],
+                )
+                if cube is not None:
+                    cube = replace(cube, timestamp_s=timestamp)
+                if cube is not None:
+                    self._latest = cube
+        except Exception as error:
+            self._latest = None
+            self._latest_frame = None
+            self._error = error
+
+    def get_latest_frame(self, max_age_s: float | None = None) -> tuple[np.ndarray, np.ndarray, float] | None:
+        """读取同一同步帧的 BGR、校正深度（mm）和时间戳（s）。"""
+        if self._error is not None:
+            raise RuntimeError("Gemini capture failed") from self._error
+        frame = self._latest_frame
+        if frame is not None and time.monotonic() - frame[2] <= (self._max_age_s if max_age_s is None else max_age_s):
+            return frame
+        return None
+
+    def get_latest_cube(self) -> ExternalCubeEstimate | None:
+        """返回尚未过期的蓝块估计，无新鲜观测时返回 None。"""
+        if self._error is not None:
+            raise RuntimeError("Gemini capture failed") from self._error
+        cube = self._latest
+        if cube is not None and time.monotonic() - cube.timestamp_s <= self._max_age_s:
+            return cube
+        return None
+
+    def close(self) -> None:
+        """停止后台线程和管线，退出时尝试恢复彩色与深度 AE 及彩色 AWB。"""
+        self._stop.set()
+        worker, self.worker = self.worker, None
+        try:
+            try:
+                if worker is not None and worker.is_alive():
+                    worker.join(2.0)
+            except Exception as error:
+                warnings.warn(f"Could not join Gemini capture worker: {error}", RuntimeWarning, stacklevel=2)
+        finally:
+            try:
+                if self.device is not None:
+                    self._set_automation(True)
+            except Exception as error:
+                warnings.warn(str(error), RuntimeWarning, stacklevel=2)
+            finally:
+                try:
+                    if self._streaming:
+                        self.pipeline.stop()
+                finally:
+                    try:
+                        if worker is not None and worker.is_alive():
+                            worker.join(1.0)
+                    except Exception as error:
+                        warnings.warn(f"Could not join Gemini capture worker: {error}", RuntimeWarning, stacklevel=2)
+                    finally:
+                        self.pipeline = self.device = None
+                        self._streaming = False
+                        self._auto_ids = ()
+                        self._context = None
+                        self._latest = self._latest_frame = None

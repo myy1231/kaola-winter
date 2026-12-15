@@ -1,0 +1,234 @@
+{
+  "all_passed": true,
+  "control_hz": 30,
+  "camera_latency_frames": 1,
+  "servo_time_constant_s": 0.038,
+  "scenarios": [
+    {
+      "scenario": "static",
+      "passed": true,
+      "final_state": "DONE",
+      "final_xy_mm": 0.2226136492223014,
+      "mean_moving_lag_mm": null,
+      "safety_violations": 0,
+      "min_workspace_margin_mm": 65.77297973632812,
+      "boundary_braking_steps": 0,
+      "descent_retreats": 0,
+      "push_to_retreat_s": null,
+      "external_recoveries": 0,
+      "settled_recovery_xy_mm": null,
+      "elapsed_s": 9.5,
+      "plunge_occluded_frames": 38,
+      "transitions": [
+        [
+          0.0,
+          "ACQUIRE_HOVER",
+          "startup"
+        ],
+        [
+          0.567,
+          "IBVS_TRACK",
+          "Initial hover"
+        ],
+        [
+          1.8,
+          "IBVS_DESCENT",
+          "Wrist target settled"
+        ],
+        [
+          4.033,
+          "FINAL_GRASP",
+          "Settled at pregrasp height"
+        ],
+        [
+          9.5,
+          "DONE",
+          "Grasp verified and lifted"
+        ]
+      ],
+      "failure": null
+    },
+    {
+      "scenario": "moving",
+      "passed": true,
+      "final_state": "DONE",
+      "final_xy_mm": 0.41591891972845385,
+      "mean_moving_lag_mm": 10.026007238363123,
+      "safety_violations": 0,
+      "min_workspace_margin_mm": 60.74053955078125,
+      "boundary_braking_steps": 0,
+      "descent_retreats": 0,
+      "push_to_retreat_s": null,
+      "external_recoveries": 0,
+      "settled_recovery_xy_mm": null,
+      "elapsed_s": 11.666666666666666,
+      "plunge_occluded_frames": 43,
+      "transitions": [
+        [
+          0.0,
+          "ACQUIRE_HOVER",
+          "startup"
+        ],
+        [
+          0.633,
+          "IBVS_TRACK",
+          "Initial hover"
+        ],
+        [
+          3.6,
+          "IBVS_DESCENT",
+          "Wrist target settled"
+        ],
+        [
+          5.833,
+          "FINAL_GRASP",
+          "Settled at pregrasp height"
+        ],
+        [
+          11.667,
+          "DONE",
+          "Grasp verified and lifted"
+        ]
+      ],
+      "failure": null
+    },
+    {
+      "scenario": "push",
+      "passed": true,
+      "final_state": "DONE",
+      "final_xy_mm": 0.42490738598144634,
+      "mean_moving_lag_mm": null,
+      "safety_violations": 0,
+      "min_workspace_margin_mm": 65.5640869140625,
+      "boundary_braking_steps": 0,
+      "descent_retreats": 1,
+      "push_to_retreat_s": 0.06666666666666643,
+      "external_recoveries": 0,
+      "settled_recovery_xy_mm": null,
+      "elapsed_s": 13.333333333333334,
+      "plunge_occluded_frames": 41,
+      "transitions": [
+        [
+          0.0,
+          "ACQUIRE_HOVER",
+          "startup"
+        ],
+        [
+          0.567,
+          "IBVS_TRACK",
+          "Initial hover"
+        ],
+        [
+          1.867,
+          "IBVS_DESCENT",
+          "Wrist target settled"
+        ],
+        [
+          2.767,
+          "IBVS_TRACK",
+          "Descent interrupted by target motion, occlusion or loss"
+        ],
+        [
+          5.4,
+          "IBVS_DESCENT",
+          "Wrist target settled"
+        ],
+        [
+          7.633,
+          "FINAL_GRASP",
+          "Settled at pregrasp height"
+        ],
+        [
+          13.333,
+          "DONE",
+          "Grasp verified and lifted"
+        ]
+      ],
+      "failure": null
+    },
+    {
+      "scenario": "boundary",
+      "passed": true,
+      "final_state": "IBVS_TRACK",
+      "final_xy_mm": null,
+      "mean_moving_lag_mm": null,
+      "safety_violations": 0,
+      "min_workspace_margin_mm": 2.561920166015625,
+      "boundary_braking_steps": 25,
+      "descent_retreats": 0,
+      "push_to_retreat_s": null,
+      "external_recoveries": 1,
+      "settled_recovery_xy_mm": 0.14247387864684682,
+      "elapsed_s": 8.7,
+      "plunge_occluded_frames": 0,
+      "transitions": [
+        [
+          0.0,
+          "ACQUIRE_HOVER",
+          "startup"
+        ],
+        [
+          0.433,
+          "IBVS_TRACK",
+          "Initial hover"
+        ],
+        [
+          2.8,
+          "LOST_RECOVERY",
+          "Wrist target lost"
+        ],
+        [
+          8.333,
+          "IBVS_TRACK",
+          "External re-acquisition"
+        ]
+      ],
+      "failure": null
+    }
+  ],
+  "moving_without_feedforward": {
+    "scenario": "moving",
+    "passed": true,
+    "final_state": "DONE",
+    "final_xy_mm": 0.42451157087761615,
+    "mean_moving_lag_mm": 15.844234166992557,
+    "safety_violations": 0,
+    "min_workspace_margin_mm": 60.83212280273437,
+    "boundary_braking_steps": 0,
+    "descent_retreats": 0,
+    "push_to_retreat_s": null,
+    "external_recoveries": 0,
+    "settled_recovery_xy_mm": null,
+    "elapsed_s": 12.366666666666667,
+    "plunge_occluded_frames": 43,
+    "transitions": [
+      [
+        0.0,
+        "ACQUIRE_HOVER",
+        "startup"
+      ],
+      [
+        0.633,
+        "IBVS_TRACK",
+        "Initial hover"
+      ],
+      [
+        4.3,
+        "IBVS_DESCENT",
+        "Wrist target settled"
+      ],
+      [
+        6.533,
+        "FINAL_GRASP",
+        "Settled at pregrasp height"
+      ],
+      [
+        12.367,
+        "DONE",
+        "Grasp verified and lifted"
+      ]
+    ],
+    "failure": null
+  },
+  "feedforward_lag_reduction_pct": 36.72141466294555
+}

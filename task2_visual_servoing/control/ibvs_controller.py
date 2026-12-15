@@ -1,0 +1,175 @@
+"""M2.1 腕部 IBVS 的 5 任务堆栈加权 DLS，求解五轴的下一帧位置指令。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from ..core.kinematics import SO101Kinematics, Bounds, interaction_xy
+from ..perception.wrist_tracker import WristObservation
+
+
+@dataclass(frozen=True)
+class IBVSCommand:
+    """下一帧角度（deg）、实际采用的速度（rad/s）和误差诊断（px、deg）。"""
+
+    q_next_deg: np.ndarray
+    q_dot_rad_s: np.ndarray
+    error_px: float
+    yaw_error_deg: float
+    boundary_braking: bool
+
+
+class StackedIBVSController:
+    """联合跟踪图像 XY、高度、俯角和偏航，并在积分后验证候选关节步。"""
+
+    def __init__(self, cfg: dict, kin: SO101Kinematics, bounds: Bounds | None = None):
+        self.cfg = cfg["ibvs"]
+        self.kin = kin
+        self.bounds = kin.bounds if bounds is None else bounds
+        self.weight = np.asarray(self.cfg["weights"], dtype=float)
+        self.reset()
+
+    def reset(self) -> None:
+        """清零上一帧速度，避免跨状态或重新获取目标后沿用旧指令。"""
+        self.previous = np.zeros(5)
+
+    @staticmethod
+    def _yaw_edge(rotation: np.ndarray, base_yaw_deg: float) -> tuple[float, np.ndarray, np.ndarray]:
+        # 把两条正交边投到 tool 的 XY 平面，选最接近夹爪对齐轴的一条。
+        # 在两边等价的位置会切换分支，雅可比只对当前选中的边求导。
+        angles = np.deg2rad(base_yaw_deg + np.array([0.0, 90.0]))
+        edges = np.column_stack((np.cos(angles), np.sin(angles), [0.0, 0.0]))
+        projected = edges @ rotation[:, :2]
+        errors = (np.rad2deg(np.arctan2(projected[:, 1], projected[:, 0])) + 90.0) % 180.0 - 90.0
+        index = int(np.argmin(abs(errors)))
+        return float(errors[index]), edges[index], projected[index]
+
+    def roll_error(self, q_deg: np.ndarray, obs: WristObservation) -> float:
+        """用已校正透视的顶面边求偏航误差（deg），供抓取门限判断。"""
+        return self._yaw_edge(self.kin.forward_tool(q_deg)[:3, :3], obs.base_yaw_deg)[0]
+
+    def yaw_error_and_jacobian(self, q_deg: np.ndarray, obs: WristObservation) -> tuple[float, np.ndarray]:
+        """返回偏航误差（deg）和五轴导数（误差 rad / 电机 rad）。"""
+        rotation, axes = self.kin.tool_rotation_and_axes(q_deg)
+        error, edge, (x, y) = self._yaw_edge(rotation, obs.base_yaw_deg)
+        dx = np.cross(axes, rotation[:, 0]) @ edge
+        dy = np.cross(axes, rotation[:, 1]) @ edge
+        J_yaw = (x * dy - y * dx) / max(x * x + y * y, 1e-12)
+        return error, J_yaw
+
+    def _brake(self, q_deg: np.ndarray, velocity: np.ndarray, tcp: np.ndarray,
+               Jtcp: np.ndarray) -> tuple[np.ndarray, bool]:
+        """在 base 工作区边缘限制 TCP 朝外法向速度（m/s），通过修正关节速度（rad/s）实现。"""
+        margin = self.cfg["workspace_margin_mm"]
+        guard = self.cfg["workspace_guard_mm"]
+        closed_tcp = self.kin.forward_tcp(q_deg, self.kin.tcp_offset_mm)[:3, 3]
+        closed_jac = (self.kin.tcp_jacobian_base(q_deg, self.kin.tcp_offset_mm)
+                      if self.kin.workspace_signed_margin_mm(closed_tcp[:2]) < margin + 5 else Jtcp)
+        rows, limits = [], []
+        for point, jac in ((tcp, Jtcp), (closed_tcp, closed_jac)):
+            distance = self.kin.workspace_signed_margin_mm(point[:2])
+            if distance >= margin:
+                continue
+            rows.append(self.kin.workspace_outward_normal(point[:2]) @ jac[:2])
+            # 朝外速度上限随可用净距线性缩小，使 TCP 渐近于内侧预留边界。
+            # 只削减超限的法向分量，仍可沿边缘走或向工作区内退。
+            limits.append(max(0.0, distance - guard) * 0.001 * 3.5)
+        braked = False
+        for _ in range(3):
+            for row, limit in zip(rows, limits, strict=True):
+                excess = float(row @ velocity) - limit
+                norm_sq = float(row @ row)
+                if excess > 1e-9 and norm_sq > 1e-12:
+                    velocity = velocity - row * (excess / norm_sq)
+                    braked = True
+        return velocity, braked
+
+    def solve(self, q_deg: np.ndarray, wrist_obs: WristObservation, z_top_mm: float, z_des_mm: float,
+              tilt_des_deg: float, dt: float, *, descent: bool = False, v_z_ff_m_s: float = 0.0,
+              xy_enabled: bool = True, min_tcp_z_mm: float | None = None) -> IBVSCommand:
+        """用腕部观测和当前五轴角度（deg）解一次 5 任务加权 DLS。
+
+        顶面、期望 TCP 和可选下限高度均为 base 系 Z（mm），俯角为 deg，
+        步进周期为 s，高度速度前馈为 m/s。返回通过几何检查的下一帧关节角
+        和积分后实际采用的速度。缓降使用独立速度上限，退避可关闭 XY 追踪输入。
+        """
+        cfg = self.cfg
+        if not 0 < dt <= 0.25:
+            raise ValueError("Invalid IBVS timestep")
+        camera, tcp, Jc, Jtcp, tilt, Jtilt = self.kin.task_geometry(q_deg)
+        desired = self.kin.desired_wrist_feature(q_deg, z_top_mm)
+        # 观测中心由曝光时刻的姿态反投影得到，重投影到当前 camera，
+        # 使观测点和当前期望点在同一姿态下相减。
+        point = camera[:3, :3].T @ (wrist_obs.center_base_mm - camera[:3, 3])
+        if point[2] <= 0:
+            raise ValueError("Wrist target is behind the current camera")
+        observed_xy = point[:2] / point[2]
+        e_xy = observed_xy - desired.xy
+        err_px = float(np.linalg.norm(e_xy * self.kin.focal))
+        gain = cfg["lambda_min"] + (cfg["lambda_max"] - cfg["lambda_min"]) * min(
+            1.0, err_px / cfg["adaptive_err_px"]
+        )
+        # 远处用较高增益追目标，近处用软死区压低噪声引起的抖动，并保留微调能力。
+        deadband = max(0.05, 1.0 - (cfg["deadband_px"] / max(err_px, 1e-9)) ** 2)
+        ff = cfg["k_ff"] * (cfg["occluded_ff_scale"] if wrist_obs.partial_occlusion else 1.0)
+        # 目标运动会额外推动图像误差，前馈取负号抵消这部分漂移。
+        # 局部遮挡时质心和速度都更易偏，降低反馈和前馈的作用。
+        if wrist_obs.partial_occlusion:
+            gain *= cfg["occluded_position_scale"]
+        s_dot_des = -gain * deadband * e_xy - ff * wrist_obs.s_dot_ext
+        if not xy_enabled:
+            s_dot_des = np.zeros(2)
+        J_img = interaction_xy(*observed_xy, point[2] * 0.001) @ Jc
+        J_star = self.kin.desired_xy_jacobian(camera, tcp, Jc, Jtcp, z_top_mm)
+        # 期望绿十字也随斜装相机和 TCP 移动。误差是观测减期望，故 J_err = J_img - J_star。
+        J_err = J_img - J_star
+
+        yaw_error, J_yaw = self.yaw_error_and_jacobian(q_deg, wrist_obs)
+        yaw_dot = 0.0
+        if xy_enabled and wrist_obs.orientation_valid:
+            if abs(yaw_error) > cfg["yaw_deadband_deg"]:
+                yaw_dot = -cfg["lambda_roll"] * np.deg2rad(yaw_error)
+                motor_direction = yaw_dot * J_yaw[4]
+                room = (self.bounds[1][4] - q_deg[4] if motor_direction > 0
+                        else q_deg[4] - self.bounds[0][4])
+                yaw_dot *= np.clip(room / cfg["roll_brake_deg"], 0.0, 1.0)
+        else:
+            # 无可靠边缘时把第五项换成 F5 零速度软约束，避免夹爪追随错误朝向。
+            J_yaw = np.array([0.0, 0.0, 0.0, 0.0, 1.0])
+
+        # 依次堆叠归一化图像 x、y、base 高度、俯角和偏航。
+        # 默认 weights[2] = 20 优先满足高度任务，减少水平追踪牵连 Z 引起的净空损失。
+        J = np.vstack((J_err, Jtcp[2], Jtilt, J_yaw))
+        rhs = np.r_[s_dot_des, -cfg["lambda_z"] * (tcp[2] - z_des_mm) * 0.001 + v_z_ff_m_s,
+                    -cfg["lambda_tilt"] * (tilt - np.deg2rad(tilt_des_deg)), yaw_dot]
+        # 阻尼限制近奇异姿态的速度放大，各轴再等比限速以保留求解方向。
+        weighted = J.T * self.weight
+        velocity = np.linalg.solve(weighted @ J + cfg["damping"] ** 2 * np.eye(5), weighted @ rhs)
+        speed = np.deg2rad(cfg["descent_speed_deg_s"] if descent else cfg["track_speed_deg_s"])
+        velocity *= min(1.0, speed / max(np.max(abs(velocity)), 1e-12))
+        accel_step = np.deg2rad(cfg["max_accel_deg_s2"]) * dt
+        # 低通与加速度限幅平滑帧间指令，边界制动随后约束外向速度。
+        alpha = dt / (cfg["output_tau_s"] + dt)
+        velocity = self.previous + np.clip(alpha * (velocity - self.previous), -accel_step, accel_step)
+        velocity, braked = self._brake(q_deg, velocity, tcp, Jtcp)
+        max_step = self.kin.max_step_deg
+        velocity *= min(1.0, min(speed, np.deg2rad(max_step) / dt) / max(np.max(abs(velocity)), 1e-12))
+
+        self.kin.check_step_safety(q_deg, q_deg, bounds=self.bounds)
+        low, high = self.bounds
+        # 完整步不可行就缩短，直到找到经过净空检查的步长，必要时原地保持。
+        for scale in (1.0, 0.5, 0.25, 0.125, 0.0):
+            candidate = np.clip(q_deg + np.rad2deg(velocity * dt * scale), low, high)
+            if (min_tcp_z_mm is not None and scale > 0
+                    and self.kin.forward_tcp(candidate)[2, 3] < min(min_tcp_z_mm, tcp[2]) - 1e-7):
+                continue
+            try:
+                self.kin.check_step_safety(q_deg, candidate, bounds=self.bounds, max_step_deg=max_step)
+            except ValueError:
+                braked = True
+                continue
+            self.previous = np.deg2rad(candidate - q_deg) / dt
+            return IBVSCommand(candidate, self.previous.copy(), err_px, yaw_error, braked)
+        raise RuntimeError("No safe IBVS step from current pose")

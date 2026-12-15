@@ -1,0 +1,539 @@
+[
+  {
+    "scenario": "static_aligned",
+    "passed": true,
+    "final_state": "DONE",
+    "safety_violations": 0,
+    "final_xy_mm": 0.07334068420817386,
+    "final_yaw_deg": 0.024851526745209185,
+    "place_tilt_deg": 0.0,
+    "hover_tilt_deg": 20.0,
+    "grasp_tilt_deg": null,
+    "retreats": 0,
+    "returned_home": true,
+    "elapsed_s": 15.467,
+    "rgbd_frames": 465,
+    "median_vision_ms": 34.223,
+    "verified": true,
+    "transitions": [
+      [
+        0.0,
+        "LOCK_GREEN_TARGET",
+        "startup"
+      ],
+      [
+        1.7,
+        "TRACK_HOVER",
+        "Transit complete"
+      ],
+      [
+        3.733,
+        "GUARDED_DESCENT",
+        "Static target and relative pose settled"
+      ],
+      [
+        6.133,
+        "RELEASE_AND_RETREAT",
+        "Pre-release pose settled"
+      ],
+      [
+        15.433,
+        "DONE",
+        "Released, retreated and returned home"
+      ]
+    ],
+    "failure": null,
+    "home_max_error_deg": null,
+    "guarded_phases": [],
+    "descent_max_step_ticks": null,
+    "descent_tick_rate_violations": 0
+  },
+  {
+    "scenario": "far_workspace_tilt_fallback",
+    "passed": true,
+    "final_state": "DONE",
+    "safety_violations": 0,
+    "final_xy_mm": 0.1550368128325563,
+    "final_yaw_deg": 0.28968431000284056,
+    "place_tilt_deg": 5.0,
+    "hover_tilt_deg": 20.0,
+    "grasp_tilt_deg": null,
+    "retreats": 0,
+    "returned_home": true,
+    "elapsed_s": 15.767,
+    "rgbd_frames": 474,
+    "median_vision_ms": 35.155,
+    "verified": true,
+    "transitions": [
+      [
+        0.0,
+        "LOCK_GREEN_TARGET",
+        "startup"
+      ],
+      [
+        2.833,
+        "TRACK_HOVER",
+        "Transit complete"
+      ],
+      [
+        4.833,
+        "GUARDED_DESCENT",
+        "Static target and relative pose settled"
+      ],
+      [
+        6.967,
+        "RELEASE_AND_RETREAT",
+        "Pre-release pose settled"
+      ],
+      [
+        15.733,
+        "DONE",
+        "Released, retreated and returned home"
+      ]
+    ],
+    "failure": null,
+    "home_max_error_deg": null,
+    "guarded_phases": [],
+    "descent_max_step_ticks": null,
+    "descent_tick_rate_violations": 0
+  },
+  {
+    "scenario": "nudged_green_retreat",
+    "passed": true,
+    "final_state": "DONE",
+    "safety_violations": 0,
+    "final_xy_mm": 0.18029552827308862,
+    "final_yaw_deg": 0.2223657548482123,
+    "place_tilt_deg": 0.0,
+    "hover_tilt_deg": 20.0,
+    "grasp_tilt_deg": null,
+    "retreats": 1,
+    "returned_home": true,
+    "elapsed_s": 19.033,
+    "rgbd_frames": 572,
+    "median_vision_ms": 42.195,
+    "verified": true,
+    "transitions": [
+      [
+        0.0,
+        "LOCK_GREEN_TARGET",
+        "startup"
+      ],
+      [
+        1.533,
+        "TRACK_HOVER",
+        "Transit complete"
+      ],
+      [
+        3.6,
+        "GUARDED_DESCENT",
+        "Static target and relative pose settled"
+      ],
+      [
+        4.367,
+        "RETREAT_HOVER",
+        "Green target shifted during descent"
+      ],
+      [
+        5.033,
+        "LOCK_GREEN_TARGET",
+        "Retreated above target; reacquiring green lock"
+      ],
+      [
+        5.3,
+        "TRACK_HOVER",
+        "Green target relocked after retreat"
+      ],
+      [
+        7.0,
+        "GUARDED_DESCENT",
+        "Static target and relative pose settled"
+      ],
+      [
+        9.433,
+        "RELEASE_AND_RETREAT",
+        "Pre-release pose settled"
+      ],
+      [
+        19.0,
+        "DONE",
+        "Released, retreated and returned home"
+      ]
+    ],
+    "failure": null,
+    "home_max_error_deg": null,
+    "guarded_phases": [],
+    "descent_max_step_ticks": null,
+    "descent_tick_rate_violations": 0
+  },
+  {
+    "scenario": "hand_intrusion_retreat",
+    "passed": true,
+    "final_state": "DONE",
+    "safety_violations": 0,
+    "final_xy_mm": 0.08846392100672076,
+    "final_yaw_deg": 0.15788174717826564,
+    "place_tilt_deg": 0.0,
+    "hover_tilt_deg": 20.0,
+    "grasp_tilt_deg": null,
+    "retreats": 1,
+    "returned_home": true,
+    "elapsed_s": 18.9,
+    "rgbd_frames": 568,
+    "median_vision_ms": 38.158,
+    "verified": true,
+    "transitions": [
+      [
+        0.0,
+        "LOCK_GREEN_TARGET",
+        "startup"
+      ],
+      [
+        1.533,
+        "TRACK_HOVER",
+        "Transit complete"
+      ],
+      [
+        3.6,
+        "GUARDED_DESCENT",
+        "Static target and relative pose settled"
+      ],
+      [
+        4.433,
+        "RETREAT_HOVER",
+        "Hand intrusion during descent"
+      ],
+      [
+        6.333,
+        "LOCK_GREEN_TARGET",
+        "Retreated above target; reacquiring green lock"
+      ],
+      [
+        6.6,
+        "TRACK_HOVER",
+        "Green target relocked after retreat"
+      ],
+      [
+        7.333,
+        "GUARDED_DESCENT",
+        "Static target and relative pose settled"
+      ],
+      [
+        9.767,
+        "RELEASE_AND_RETREAT",
+        "Pre-release pose settled"
+      ],
+      [
+        18.867,
+        "DONE",
+        "Released, retreated and returned home"
+      ]
+    ],
+    "failure": null,
+    "home_max_error_deg": null,
+    "guarded_phases": [],
+    "descent_max_step_ticks": null,
+    "descent_tick_rate_violations": 0
+  },
+  {
+    "scenario": "full_m21_to_m22_vertical_grasp",
+    "passed": true,
+    "final_state": "DONE",
+    "safety_violations": 0,
+    "final_xy_mm": 0.04260178338927451,
+    "final_yaw_deg": 0.01847763017011772,
+    "place_tilt_deg": 0.0,
+    "hover_tilt_deg": 20.0,
+    "grasp_tilt_deg": 0.0,
+    "retreats": 0,
+    "returned_home": true,
+    "elapsed_s": 15.6,
+    "rgbd_frames": 469,
+    "median_vision_ms": 40.588,
+    "verified": true,
+    "transitions": [
+      [
+        0.0,
+        "LOCK_GREEN_TARGET",
+        "startup"
+      ],
+      [
+        2.033,
+        "TRACK_HOVER",
+        "Transit complete"
+      ],
+      [
+        4.067,
+        "GUARDED_DESCENT",
+        "Static target and relative pose settled"
+      ],
+      [
+        6.467,
+        "RELEASE_AND_RETREAT",
+        "Pre-release pose settled"
+      ],
+      [
+        15.567,
+        "DONE",
+        "Released, retreated and returned home"
+      ]
+    ],
+    "failure": null,
+    "home_max_error_deg": null,
+    "guarded_phases": [],
+    "descent_max_step_ticks": null,
+    "descent_tick_rate_violations": 0
+  },
+  {
+    "scenario": "realistic_grasp_flexure",
+    "passed": true,
+    "final_state": "DONE",
+    "safety_violations": 0,
+    "final_xy_mm": 0.16245033757934302,
+    "final_yaw_deg": 0.06842288501933069,
+    "place_tilt_deg": 5.0,
+    "hover_tilt_deg": 20.0,
+    "grasp_tilt_deg": null,
+    "retreats": 0,
+    "returned_home": true,
+    "elapsed_s": 13.2,
+    "rgbd_frames": 397,
+    "median_vision_ms": 40.759,
+    "verified": true,
+    "transitions": [
+      [
+        0.0,
+        "LOCK_GREEN_TARGET",
+        "startup"
+      ],
+      [
+        1.533,
+        "TRACK_HOVER",
+        "Transit complete"
+      ],
+      [
+        3.6,
+        "GUARDED_DESCENT",
+        "Static target and relative pose settled"
+      ],
+      [
+        5.9,
+        "RELEASE_AND_RETREAT",
+        "Pre-release pose settled"
+      ],
+      [
+        13.167,
+        "DONE",
+        "Released, retreated and returned home"
+      ]
+    ],
+    "failure": null,
+    "home_max_error_deg": null,
+    "guarded_phases": [],
+    "descent_max_step_ticks": null,
+    "descent_tick_rate_violations": 0
+  },
+  {
+    "scenario": "quantized_sts3215_zero_slip",
+    "passed": true,
+    "final_state": "DONE",
+    "safety_violations": 0,
+    "final_xy_mm": 0.1286214801151598,
+    "final_yaw_deg": 0.07048646632014766,
+    "place_tilt_deg": 0.0,
+    "hover_tilt_deg": 20.0,
+    "grasp_tilt_deg": null,
+    "retreats": 0,
+    "returned_home": true,
+    "elapsed_s": 14.287,
+    "rgbd_frames": 537,
+    "median_vision_ms": 33.844,
+    "verified": true,
+    "transitions": [
+      [
+        0.0,
+        "LOCK_GREEN_TARGET",
+        "startup"
+      ],
+      [
+        1.375,
+        "TRACK_HOVER",
+        "Transit complete"
+      ],
+      [
+        2.809,
+        "GUARDED_DESCENT",
+        "Static target and relative pose settled"
+      ],
+      [
+        5.042,
+        "RELEASE_AND_RETREAT",
+        "Pre-release pose settled"
+      ],
+      [
+        13.877,
+        "DONE",
+        "Released, retreated and returned home"
+      ]
+    ],
+    "failure": null,
+    "home_max_error_deg": 0.037802197802193405,
+    "guarded_phases": [
+      "extraction",
+      "home",
+      "opening",
+      "touchdown",
+      "transit"
+    ],
+    "descent_max_step_ticks": 6,
+    "descent_tick_rate_violations": 0
+  },
+  {
+    "scenario": "quantized_sts3215_tool_x_slip",
+    "passed": true,
+    "final_state": "DONE",
+    "safety_violations": 0,
+    "final_xy_mm": 0.3195393265791934,
+    "final_yaw_deg": 0.10629494151049812,
+    "place_tilt_deg": 0.0,
+    "hover_tilt_deg": 20.0,
+    "grasp_tilt_deg": null,
+    "retreats": 0,
+    "returned_home": true,
+    "elapsed_s": 14.395,
+    "rgbd_frames": 541,
+    "median_vision_ms": 20.467,
+    "verified": true,
+    "transitions": [
+      [
+        0.0,
+        "LOCK_GREEN_TARGET",
+        "startup"
+      ],
+      [
+        1.4,
+        "TRACK_HOVER",
+        "Transit complete"
+      ],
+      [
+        2.9,
+        "GUARDED_DESCENT",
+        "Static target and relative pose settled"
+      ],
+      [
+        5.1,
+        "RELEASE_AND_RETREAT",
+        "Pre-release pose settled"
+      ],
+      [
+        13.985,
+        "DONE",
+        "Released, retreated and returned home"
+      ]
+    ],
+    "failure": null,
+    "home_max_error_deg": 0.037802197802193405,
+    "guarded_phases": [
+      "extraction",
+      "home",
+      "opening",
+      "touchdown",
+      "transit"
+    ],
+    "descent_max_step_ticks": 6,
+    "descent_tick_rate_violations": 0
+  },
+  {
+    "scenario": "production_executor_quantized",
+    "passed": true,
+    "final_state": "DONE",
+    "safety_violations": 0,
+    "final_xy_mm": 0.2922468694634236,
+    "final_yaw_deg": 0.017417839544492608,
+    "place_tilt_deg": 0.0,
+    "hover_tilt_deg": 20.0,
+    "grasp_tilt_deg": null,
+    "retreats": 2,
+    "returned_home": true,
+    "elapsed_s": 24.492,
+    "rgbd_frames": 0,
+    "median_vision_ms": null,
+    "verified": true,
+    "transitions": [
+      [
+        0.0,
+        "LOCK_GREEN_TARGET",
+        "startup"
+      ],
+      [
+        0.633,
+        "RETREAT_HOVER",
+        "Guard canceled smooth motion"
+      ],
+      [
+        1.433,
+        "LOCK_GREEN_TARGET",
+        "Retreated above target; reacquiring green lock"
+      ],
+      [
+        1.7,
+        "TRACK_HOVER",
+        "Green target relocked after retreat"
+      ],
+      [
+        3.1,
+        "GUARDED_DESCENT",
+        "Static target and relative pose settled"
+      ],
+      [
+        6.1,
+        "RELEASE_AND_RETREAT",
+        "Pre-release pose settled"
+      ],
+      [
+        6.133,
+        "RETREAT_HOVER",
+        "Guard canceled smooth motion"
+      ],
+      [
+        8.817,
+        "LOCK_GREEN_TARGET",
+        "Retreated above target; reacquiring green lock"
+      ],
+      [
+        9.084,
+        "TRACK_HOVER",
+        "Green target relocked after retreat"
+      ],
+      [
+        9.85,
+        "GUARDED_DESCENT",
+        "Static target and relative pose settled"
+      ],
+      [
+        12.117,
+        "RELEASE_AND_RETREAT",
+        "Pre-release pose settled"
+      ],
+      [
+        24.082,
+        "DONE",
+        "Released, retreated and returned home"
+      ]
+    ],
+    "failure": null,
+    "home_max_error_deg": 0.037802197802193405,
+    "guarded_phases": [
+      "descent",
+      "extraction",
+      "home",
+      "opening",
+      "post_guard_stall",
+      "retreat_hover",
+      "touchdown",
+      "transit"
+    ],
+    "descent_max_step_ticks": 6,
+    "descent_tick_rate_violations": 0
+  }
+]

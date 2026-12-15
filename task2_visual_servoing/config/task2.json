@@ -1,0 +1,469 @@
+{
+  "port": "/dev/serial/by-id/usb-1a86_USB_Single_Serial_5B90100526-if00",
+  "robot_id": "so101_follower",
+  "camera": "dshow:USB HD Camera",
+  "image_size": [
+    1280,
+    720
+  ],
+  "home_deg": [
+    -6.5,
+    -53.62,
+    31.47,
+    85.84,
+    -90.46
+  ],
+  "joint_min_deg": [
+    -110.0,
+    -100.0,
+    -90.0,
+    -95.0,
+    -155.0
+  ],
+  "joint_max_deg": [
+    110.0,
+    100.0,
+    92.0,
+    95.0,
+    -20.0
+  ],
+  "joint_margin_deg": 5.0,
+  "grip_open": 45.45,
+  "grip_close": 21.83,
+  "holding_range": [
+    22.63,
+    24.34
+  ],
+  "motion": {
+    "profile": "minimum_jerk",
+    "control_hz": 40.0,
+    "fast_step_deg": 1.0,
+    "fine_step_deg": 0.55,
+    "gripper_step": 2.0,
+    "acceleration": 45,
+    "transit_settle_frames": 2,
+    "precise_settle_frames": 4,
+    "fine_settle_deg": 1.2,
+    "transit_settle_deg": 1.8,
+    "gravity_feedforward_limit_deg": 2.0
+  },
+  "gripper_ticks": {
+    "open_tick": 2150,
+    "close_goal_tick": 1792,
+    "close_torque_limit": 220,
+    "holding_tick_range": [
+      1804,
+      1830
+    ],
+    "min_holding_load": 35,
+    "open_tcp_offset_delta_mm": [
+      -8.0,
+      0.0,
+      0.0
+    ]
+  },
+  "gravity_feedforward_ticks": {
+    "down": [
+      3,
+      5,
+      3,
+      8,
+      -2
+    ],
+    "up": [
+      1,
+      35,
+      28,
+      -2,
+      -3
+    ]
+  },
+  "camera_fourcc": "YUYV",
+  "camera_warmup_frames": 5,
+  "wrist_roll_safe_deg": [
+    -150.0,
+    -25.0
+  ],
+  "geometry": {
+    "workspace_xy_mm": [
+      [
+        160.0,
+        -220.0
+      ],
+      [
+        390.0,
+        -220.0
+      ],
+      [
+        390.0,
+        220.0
+      ],
+      [
+        160.0,
+        220.0
+      ]
+    ],
+    "table_z_mm": -2.4,
+    "table_clearance_mm": 3.0,
+    "camera_file": "wrist_camera.json",
+    "tcp_offset_mm": [
+      -15.129,
+      3.501,
+      1.712
+    ],
+    "model_sign": [
+      1,
+      1,
+      1,
+      1,
+      1
+    ],
+    "model_zero_deg": [
+      6.5,
+      3.618946253628849,
+      -6.4712313569342825,
+      -5.840888184914938,
+      0.46
+    ],
+    "position_tol_mm": 1.5,
+    "tilt_tol_deg": 3.5,
+    "urdf_file": "../models/so101/so101_new_calib.urdf",
+    "clearance_envelope_file": "table_clearance_envelope.npz"
+  },
+  "gemini305": {
+    "calibration_file": "gemini305_calibration.json",
+    "profile": [
+      848,
+      530,
+      30
+    ],
+    "ae_warmup_s": 1.5,
+    "startup_timeout_s": 10.0,
+    "valid_depth_ratio": 0.75,
+    "threshold_mm": [
+      150,
+      1400
+    ],
+    "roi_top_mm": 100.0,
+    "blue_hsv": [
+      [
+        [
+          94,
+          165,
+          60
+        ],
+        [
+          125,
+          255,
+          255
+        ]
+      ]
+    ],
+    "erode_px": 3,
+    "top_percentile": 75.0,
+    "green_hsv": [
+      [
+        [
+          50,
+          110,
+          55
+        ],
+        [
+          91,
+          255,
+          255
+        ]
+      ]
+    ],
+    "green_min_saturation": 110,
+    "cube_edge_mm": 40.0,
+    "offline_camera_models": {
+      "848x530": {
+        "K": [
+          [
+            407.98956298828125,
+            0,
+            427.5482482910156
+          ],
+          [
+            0,
+            408.00067138671875,
+            266.0103454589844
+          ],
+          [
+            0,
+            0,
+            1
+          ]
+        ],
+        "dist": [
+          -1.1361650228500366,
+          0.6114382147789001,
+          0.00023259791487362236,
+          0.00013315737305674702,
+          -0.08967989683151245,
+          -1.1182961463928223,
+          0.5866788029670715,
+          -0.0800471231341362
+        ]
+      },
+      "1280x800": {
+        "K": [
+          [
+            611.9840698242188,
+            0,
+            645.3220825195312
+          ],
+          [
+            0,
+            612.000732421875,
+            401.01531982421875
+          ],
+          [
+            0,
+            0,
+            1
+          ]
+        ],
+        "dist": [
+          -1.1361650228500366,
+          0.6114382147789001,
+          0.00023259791487362236,
+          0.00013315737305674702,
+          -0.08967989683151245,
+          -1.1182961463928223,
+          0.5866788029670715,
+          -0.0800471231341362
+        ]
+      }
+    }
+  },
+  "wrist_tracker": {
+    "roi": null,
+    "min_area_fraction": 0.002,
+    "max_area_fraction": 0.25,
+    "exclude_image_size": [
+      1280,
+      720
+    ],
+    "exclude_polygons": [
+      [
+        [
+          592,
+          480
+        ],
+        [
+          585,
+          473
+        ],
+        [
+          566,
+          472
+        ],
+        [
+          528,
+          492
+        ],
+        [
+          306,
+          705
+        ],
+        [
+          298,
+          719
+        ],
+        [
+          545,
+          719
+        ],
+        [
+          557,
+          617
+        ],
+        [
+          572,
+          606
+        ],
+        [
+          577,
+          564
+        ],
+        [
+          593,
+          548
+        ]
+      ]
+    ],
+    "hsv": [
+      [
+        [
+          90,
+          110,
+          60
+        ],
+        [
+          125,
+          255,
+          255
+        ]
+      ]
+    ],
+    "cube_edge_mm": 40.0,
+    "continuity_gate_px": 155.0,
+    "area_ratio_bounds": [
+      0.65,
+      1.55
+    ],
+    "max_aspect_ratio": 1.55,
+    "velocity_tau_s": 0.085,
+    "max_dt_s": 0.15,
+    "morph_size_px": 5,
+    "capture_latency_s": 0.025,
+    "min_rectified_area_ratio": 0.78,
+    "min_area_ratio_near_gripper": 0.91
+  },
+  "ibvs": {
+    "control_hz": 30.0,
+    "lambda_min": 1.8,
+    "lambda_max": 4.2,
+    "adaptive_err_px": 35.0,
+    "deadband_px": 2.2,
+    "k_ff": 0.9,
+    "occluded_ff_scale": 0.15,
+    "lambda_z": 5.0,
+    "lambda_tilt": 4.0,
+    "lambda_roll": 4.0,
+    "yaw_deadband_deg": 1.0,
+    "roll_brake_deg": 10.0,
+    "damping": 0.03,
+    "weights": [
+      1.0,
+      1.0,
+      20.0,
+      0.45,
+      0.4
+    ],
+    "track_speed_deg_s": 38.0,
+    "descent_speed_deg_s": 22.0,
+    "max_accel_deg_s2": 260.0,
+    "output_tau_s": 0.025,
+    "workspace_margin_mm": 14.0,
+    "workspace_guard_mm": 0.4,
+    "occluded_position_scale": 0.35
+  },
+  "state_machine": {
+    "tilt_deg": 25.0,
+    "hover_offset_mm": 65.0,
+    "grasp_depth_mm": 18.0,
+    "lift_mm": 65.0,
+    "descent_speed_mm_s": 24.0,
+    "settle_s": 0.6,
+    "final_settle_s": 0.13,
+    "settle_xy_mm": 2.0,
+    "settle_speed_mm_s": 10.0,
+    "max_descent_error_mm": 5.0,
+    "push_speed_mm_s": 25.0,
+    "push_shift_mm": 7.5,
+    "min_grasp_margin_mm": 8.0,
+    "lost_s": 0.25,
+    "recovery_timeout_s": 7.0,
+    "external_max_age_s": 0.25,
+    "wrist_max_age_s": 0.13,
+    "min_external_confidence": 0.35,
+    "max_grasp_retries": 1,
+    "timeout_s": 75.0,
+    "initial_search_xyz_mm": [
+      225.0,
+      0.0,
+      80.0
+    ],
+    "pregrasp_clearance_mm": 25.0,
+    "grasp_tilt_deg": null
+  },
+  "m22_stack": {
+    "cube_edge_mm": 40.0,
+    "pick_grasp_tilt_deg": 0.0,
+    "pick_grasp_tilt_fallbacks_deg": [
+      5.0,
+      10.0,
+      15.0,
+      25.0
+    ],
+    "green_expected_height_mm": 40.0,
+    "green_height_tol_mm": 8.0,
+    "green_lock_frames": 8,
+    "hover_clearance_mm": 42.0,
+    "transit_clearance_mm": 55.0,
+    "pre_release_clearance_mm": 8.0,
+    "contact_clearance_mm": 1.5,
+    "retreat_clearance_mm": 55.0,
+    "hover_tilt_candidates_deg": [
+      15.0,
+      20.0,
+      25.0
+    ],
+    "place_tilt_candidates_deg": [
+      0.0,
+      5.0,
+      10.0,
+      15.0,
+      20.0,
+      25.0
+    ],
+    "place_tilt_warn_deg": 5.0,
+    "pbvs": {
+      "control_hz": 30.0,
+      "k_xy": 2.2,
+      "k_z": 3.0,
+      "k_tilt": 3.5,
+      "k_yaw": 3.2,
+      "xy_deadband_mm": 0.4,
+      "yaw_deadband_deg": 0.4,
+      "damping": 0.03,
+      "weights": [
+        1.0,
+        1.0,
+        1.8,
+        0.5,
+        0.6
+      ],
+      "track_speed_deg_s": 30.0,
+      "descent_speed_deg_s": 18.0,
+      "max_accel_deg_s2": 220.0,
+      "output_tau_s": 0.035,
+      "workspace_margin_mm": 14.0,
+      "workspace_guard_mm": 0.4,
+      "roll_brake_deg": 10.0,
+      "max_visual_offset_mm": 18.0,
+      "max_visual_yaw_offset_deg": 15.0,
+      "grasp_offset_tau_s": 0.15
+    },
+    "state_machine": {
+      "settle_xy_mm": 1.5,
+      "settle_yaw_deg": 1.5,
+      "settle_z_mm": 2.0,
+      "settle_s": 0.7,
+      "final_settle_s": 0.2,
+      "descent_speed_mm_s": 18.0,
+      "descent_max_xy_mm": 4.0,
+      "descent_max_yaw_deg": 4.0,
+      "target_shift_abort_mm": 4.5,
+      "target_yaw_abort_deg": 5.0,
+      "hand_intrusion_enabled": true,
+      "hand_min_height_above_green_mm": 22.0,
+      "hand_max_height_base_mm": 300.0,
+      "hand_min_area_px": 220,
+      "hand_trigger_frames": 3,
+      "hand_clear_s": 0.6,
+      "external_max_age_s": 0.3,
+      "min_green_confidence": 0.4,
+      "min_blue_confidence": 0.35,
+      "release_settle_s": 0.25,
+      "timeout_s": 90.0,
+      "verify_frames": 10,
+      "verify_max_xy_mm": 3.0,
+      "verify_max_yaw_deg": 2.0,
+      "verify_height_tol_mm": 8.0
+    }
+  }
+}

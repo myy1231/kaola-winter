@@ -1,0 +1,421 @@
+# SO-ARM101 × Gemini 305 真机调试与人机协作学习手册
+
+> **定位**：面向本项目的 **Task 2（M2.1 动态蓝块 IBVS 追抓 → M2.2 绿块 40×40 四边对齐 PBVS 精准叠放与自动回 Home）** 真机联调实战手册。  
+> **编写原则**：与即将开展的真机调试、参数微调、异常排障强相关的内容**结合当前代码逐层讲透**；纯数学推导和外围理论**只讲工程直觉并附优质外部链接**。  
+> **适用代码基线**：独立目录 [task2_visual_servoing/](../task2_visual_servoing/)（不改动 Task 1 的 `src/` 与 `config/local.json`）及 2026-12-11 重固机位封板标定 [gemini305_calibration.json](../task2_visual_servoing/config/gemini305_calibration.json)。
+
+---
+
+## 目录
+
+- [第 0 章：全局地图与四步渐进式真机开跑](#第-0-章全局地图与四步渐进式真机开跑)
+- [第 1 章（详讲）：M2.1 腕部 IBVS 闭环伺服与调参实战](#第-1-章详讲m21-腕部-ibvs-闭环伺服与调参实战)
+- [第 2 章（详讲）：状态机门限、遮挡判定与盲区下探抓取](#第-2-章详讲状态机门限遮挡判定与盲区下探抓取)
+- [第 3 章（详讲）：Gemini 305 被动双目与腕部 RGB 实机避坑](#第-3-章详讲gemini-305-被动双目与腕部-rgb-实机避坑)
+- [第 4 章（详讲）：SO-ARM101 机械特性、舵机总线与 6 道安全护栏](#第-4-章详讲so-arm101-机械特性舵机总线与-6-道安全护栏)
+- [第 5 章（详讲）：M2.2 绿块 40×40 四边对齐叠放（PBVS）与全流程联调](#第-5-章详讲m22-绿块-4040-四边对齐叠放pbvs与全流程联调)
+- [第 6 章（工具箱）：真机排障速查表与高效反馈模板](#第-6-章工具箱真机排障速查表与高效反馈模板)
+- [第 7 章（略写）：底层延伸理论与精选外部学习资料](#第-7-章略写底层延伸理论与精选外部学习资料)
+
+---
+
+## 第 0 章：全局地图与四步渐进式真机开跑
+
+### 0.1 M2.1 单帧 30 Hz 闭环到底是怎么跑起来的？
+
+在 Task 1 里，机械臂是 **Look-then-Move（看一次 → 算路径 → 走过去 → 悬停补看一次）**；进入 Task 2 后，机械臂变成一个 **30 Hz 实时闭环控制系统**（每 `33.3 ms` 刷新一次指令）。理解下面这张数据流图，你就抓住了整套代码的骨架：
+
+```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 260, "nodeSpacing": 26, "rankSpacing": 32, "padding": 10}, "themeVariables": {"lineColor": "#8295aa"}}}%%
+flowchart TD
+    W["腕部 USB 相机<br/>BGR 帧 + 时间戳"] --> S["回溯关节角<br/>对齐到曝光时刻"]
+    R["SO101ServoBus<br/>读取关节角 q"] --> S
+    S -->|camera_q| T["WristBlueTracker<br/>分割、投影、扣除自运动"]
+    T -->|WristObservation| M["M21StateMachine<br/>判断门限，选择动作"]
+    G["Gemini 305<br/>D2C 对齐与视差校正"] -->|顶面高度与中心| M
+    M -->|跟踪或缓降| I["StackedIBVSController<br/>5 任务雅可比、DLS 与制动"]
+    M -->|初始悬停、恢复或抓取| J["平滑运动与抓取<br/>轨迹插值、闭爪负载核验"]
+    I -->|q_next_deg| B["SO101ServoBus<br/>安全检查、量化、同步写入"]
+    J --> B
+
+    classDef focus fill:#193e58,stroke:#66bff2,color:#f5faff
+    class M focus
+    linkStyle default stroke:#8295aa,stroke-width:2px
+```
+
+| 对照代码 | 数据从哪里来、用到哪里 |
+| :--- | :--- |
+| 曝光时刻的关节角 | 腕部相机用 `dshow` 读取 `1280×720` 图像。帧时间戳减去 `capture_latency_s` 后，用前五轴的历史记录 `pose_history` 插值得到 `camera_q`。 |
+| 两路观测 | `WristObservation` 给出蓝块中心、偏航、遮挡和速度。Gemini 305 后台线程处理 `848×530` 图像，提供顶面高度 `top_z_base_mm` 和三维中心 `center_xyz_base_mm`。 |
+| 下一帧指令 | 跟踪和缓降时，IBVS 控制器计算目标关节角 `q_next_deg`。初始悬停、恢复和抓取使用平滑轨迹（Minimum-Jerk）。两条路径都经过安全检查和步长量化，再由 `sync_write` 同步写入。 |
+
+> **核心直觉**：在这张图里，**Gemini 305（外置）是“战略之眼”**（看全局、测未知垫块高度、丢失后重引导、下探盲区监控目标有没有被撞跑）；**腕部 USB 相机是“战术之眼”**（近景零遮挡、以 30 Hz 把爪子死死锁在方块正上方）。
+
+### 0.2 四步渐进式真机开跑（强烈建议按顺序过关）
+
+永远不要一上来就跑全自动带垫块抓取叠放。**所有实机联调统一使用已加固的主入口 [run_task2_pick_stack.py](../task2_visual_servoing/scripts/run_task2_pick_stack.py)**（内含启动模式校验门控、写前观测时效保护、目标驱动平滑轨迹断流取消与量化限速）；原独立脚本 [run_m21_ibvs_pick.py](../task2_visual_servoing/scripts/run_m21_ibvs_pick.py) 冻结保留作历史 M2.1 归档基线，不再用于实机联调（其 `--no-gemini --fixed-top-z-mm` 仅作离线/归档对照）。
+
+先用 `--pick-only` 按以下 4 步隔离验证 M2.1 上半场，再按第 5 章推进到 M2.2 叠放与全流程：
+
+| 阶段 | 推荐命令（先在手边准备好随时 `Ctrl+C`） | 本步只验证什么？ | 过关标准 |
+| :--- | :--- | :--- | :--- |
+| **Step 0：离线体检** | `.venv-arm/bin/python -m task2_visual_servoing.scripts.run_task2_pick_stack --dry-run --pick-only` | 配置、URDF、FK/IK、竖直下探与安全包络无误（**不动机械臂**） | 输出 `离线预检通过 / Offline preflight passed. Grasp 0° and lift.` |
+| **Step 1：只读桌面测姿体检** | `.venv-arm/bin/python -m task2_visual_servoing.scripts.check_green_cube_rgbd --save outputs/rgbd_check.png` | **不动机械臂**，验证 Gemini 305 裸桌自检、AE 预热锁曝光、蓝/绿双块 HSV 分离与测高 | 裸桌自检通过；绿块/蓝块线框贴合、高度约 `37.6 mm`、置信度达标 |
+| **Step 2：M2.1 接入 Gemini 悬停跟踪** | `.venv-arm/bin/python -m task2_visual_servoing.scripts.run_task2_pick_stack --pick-only --track-only --save-overlay outputs/m21_overlay.png` | 启动自检 + 腕部 IBVS 实时追静态/缓慢挪动蓝块 + 未知高度垫块自适应抬升（注：M2.1 依赖腕部遮挡/速度异常门限，不含 M2.2 深度人手守卫） | 用**长柄惰性工具**缓慢挪动或垫高蓝块（通电期间严禁将手伸入工作区），手臂柔顺跟随无震荡；绿十字与黄点重合；`F5` 随块转动 |
+| **Step 3：M2.1 完整动态追抓** | `.venv-arm/bin/python -m task2_visual_servoing.scripts.run_task2_pick_stack --pick-only --save-overlay outputs/m21_overlay.png` | 全套抓取：悬停跟踪 → 手离场静止收敛 → 受控缓降 → 竖直盲区下探闭爪 → 抬升验证 | 稳稳抓起、居中不侧推打翻、抬升不脱手（注意 `--pick-only` 结束时持物保力矩，需人工接稳再处理） |
+
+> **小提示**：在 WSL2 下如果没有开 X11/WSLg 弹窗，用 `--save-overlay outputs/m21_overlay.png`（约每秒刷新 2 次，原子覆写不花屏）直接在 VS Code 里打开该图片即可实时盯着看。如果开了显示环境，再加 `--show`（按 `Esc` 或 `q` 安全退出并保力矩冻结）。
+
+---
+
+## 第 1 章（详讲）：M2.1 腕部 IBVS 闭环伺服与调参实战
+
+这一章是你真机调试时**最频繁动参数、最需要听懂原理**的核心。对应代码：[ibvs_controller.py](../task2_visual_servoing/control/ibvs_controller.py) 和 [task2.json](../task2_visual_servoing/config/task2.json) 的 `"ibvs"` 段。
+
+### 1.1 一眼看懂 Overlay 画面：三步定位“谁的锅”
+
+在 `--show` 或 `--save-overlay` 画面上，你会看到两个十字准星（见 [run_m21_ibvs_pick.py](../task2_visual_servoing/scripts/run_m21_ibvs_pick.py#L85-L100)）：
+- **黄色十字**（局部遮挡时变**橙色十字**）：腕部跟踪器算出来的**当前蓝块顶面中心 `obs.uv`**。
+- **绿色十字**：运动学模型算出来的**当前姿态下“能正中夹到块”的理想像素点 `desired.uv_dist`**。
+
+真机调试时，先盯着这两个十字看 3 秒，问题立刻一分为三：
+
+```mermaid
+%%{init: {"htmlLabels":false,"flowchart": {"wrappingWidth": 260, "nodeSpacing": 20, "rankSpacing": 32, "padding": 10}, "themeVariables": {"lineColor": "#8295aa"}}}%%
+flowchart TD
+    Q["对比黄、绿十字"] --> A["黄十字偏离蓝块中心<br/>或乱跳、变橙"]
+    Q --> B["黄十字稳定<br/>绿十字滞后或振荡"]
+    Q --> C["两处十字重合<br/>夹爪仍然偏向一侧"]
+    A --> A1["查感知<br/>wrist_tracker"]
+    B --> B1["查控制<br/>ibvs"]
+    C --> C1["查标定与几何<br/>TCP 与相机外参"]
+    classDef focus fill:#193e58,stroke:#66bff2,color:#f5faff
+    class A1,B1,C1 focus
+    linkStyle default stroke:#8295aa,stroke-width:2px
+```
+
+| 排查方向 | 优先检查 |
+| :--- | :--- |
+| 感知 | `wrist_tracker` 的 HSV 阈值、反光、固定指掩膜和 `area_ratio` |
+| 控制 | `ibvs` 的增益、阻尼、死区、前馈和边界制动 |
+| 标定与几何 | 顶面高度 `z_top_mm`、开爪 TCP `open_tcp`、相机外参 `T_tool_cam` 和重力静差 |
+
+### 1.2 我们的 IBVS 控制器到底怎么算下一帧关节角？
+
+教科书里的 IBVS 通常只控制 2D 像素点，但 SO-101 只有 5 个自由度，而且我们需要一边追像素，一边锁住悬停高度、25° 俯角和夹爪朝向。所以代码实现的是 **5 任务堆栈加权阻尼最小二乘（Stacked 5-Task Weighted DLS）**，公式非常干净：
+
+$$
+\dot{\mathbf{q}} = \left(\mathbf{J}^T \mathbf{W} \mathbf{J} + \mu^2 \mathbf{I}\right)^{-1} \mathbf{J}^T \mathbf{W} \mathbf{r}
+$$
+
+你不需要手算矩阵，但必须知道里面的 **5 行任务** 和 **核心符号** 分别对应机械臂的什么动作：
+
+1. **前 2 行：图像误差任务（让绿十字追上黄点）**
+   - 误差 \(\mathbf{e}_{xy} = \text{observed\_xy} - \text{desired\_xy}\)（在去畸变的归一化相机平面计算，避免镜头边缘广角畸变拉歪方向）。
+   - **交互矩阵 \(L_s(x, y, Z)\)**（[kinematics.py](../task2_visual_servoing/core/kinematics.py#L52-L59)）：把“相机 6 维速度”翻译成“图像特征点移动速度”。**注意它里面除以了 \(Z\)（相机到物块距离）**——如果 Gemini 305 测高偏矮，控制器以为物块更远/更近，增益比例就会失真。
+   - **动态期望雅可比 \(J^*\)**（`desired_xy_jacobian`）：因为我们的腕部相机是斜装的，机械臂移动或俯仰变化时，**绿十字自己也会在画面里移动**。代码用 `J_err = J_img - J_star` 把“黄点动”和“绿十字动”同时算进去了，避免互相扯皮。
+   - **期望图像速度**：
+     $$
+     \dot{\mathbf{s}}_{\text{des}} = -\lambda(\|\mathbf{e}\|) \cdot \text{deadband} \cdot \mathbf{e}_{xy} - k_{\text{ff}} \cdot \dot{\mathbf{s}}_{\text{ext}}
+     $$
+     前一项是“哪里偏了往哪拉”（反馈），后一项是“物块正在往哪跑就提前往哪跟”（前馈）。
+2. **第 3 行：高度保持任务（`weights[2] = 20.0`，权重最高！）**
+   - 死死盯住末端 TCP 高度等于 `z_des_mm`（悬停时为 `z_top_mm + 65 mm`，缓降时匀速下移）。权重设到 `20.0` 是为了宁可水平稍微慢半拍，也绝不让爪子乱掉高度撞桌或蹭块。
+3. **第 4 行：俯仰角保持任务（`tilt_des_deg = 25.0°`，权重 `0.45`）**
+   - 保持腕部近似 25° 俯视进给，防止角度太斜抓偏、或太直进入奇异区。
+4. **第 5 行：方块偏航对齐任务（`yaw_error`，权重 `0.4`）**
+   - 识别 40 mm 方块顶面两条正交边中更接近当前夹爪的那一条（利用 90° 对称性，误差永远在 `[-45°, +45°]`），驱动 `F5 (wrist_roll)` 对准。如果方块被局部遮挡、边算不准，第 5 行自动切为锁定 5 轴不动（`[0,0,0,0,1]`），防止夹爪乱拧。
+
+### 1.3 真机调参宝典（对应 [task2.json](../task2_visual_servoing/config/task2.json#L249-L277)）
+
+下面把实机最可能微调的参数按**物理手感**归类，调参时切记**每次只动 1 个参数，幅度 20%–30%**：
+
+| 参数名 | 当前值 | 物理含义（白话） | 调大了会怎样？ | 调小了会怎样？ |
+| :--- | :---: | :--- | :--- | :--- |
+| **`lambda_min` / `lambda_max`** | `1.8` / `4.2` | **比例增益**（远时用 `max` 快追，靠近 `< adaptive_err_px(35 px)` 时平滑降到 `min`） | 追得快，但太大一定在目标附近**来回震荡/过冲** | 稳、不抖，但跟手慢，甚至克服不了舵机静摩擦停在半路 |
+| **`deadband_px`** | `2.2` | **软死区半径（像素）**。误差小于此值时增益平滑压低到 5% | 静止时更“沉得住气”不嗡嗡抽动，但最终对准精度变糙 | 精修更死磕，但容易把 1–2 px 相机噪点放大成电机高频颤动 |
+| **`output_tau_s`** | `0.025 s` | **输出一阶低通滤波时间常数**（控制指令的“柔顺度”） | 动作丝滑、抗噪强，但**相位滞后增大**，容易追过头再回摆 | 反应极敏锐、延迟小，但机械臂显得生硬、有颗粒感 |
+| **`damping` (\(\mu\))** | `0.03` | **DLS 奇异点阻尼** | 伸直/靠近边界时更稳、不抽风，但整体响应变绵软 | 追踪更干脆，但一靠近工作区远端容易单轴猛甩 |
+| **`k_ff`** | `0.9` | **目标移动速度前馈系数**（搭配 `wrist_tracker.velocity_tau_s = 0.085`） | 手拖方块时跟得更紧、几乎不落后；太大如果视觉速度有噪点会引起**前冲震荡** | 拖块时稳，但机械臂始终落后方块一截 |
+| **`capture_latency_s`** | `0.025 s` | **腕部图像管道延迟补偿**（`dshow` 取帧+解码落后于读舵机的秒数） | 若实机管道延迟其实是 60–80 ms，这个值偏小会导致运动补偿算错，**机械臂一动就自己把自己吓出一股假目标速度**，进而引发震荡！ | 设太大同理会反向过补偿；这是 **WSL2 `dshow` 联调最值得关注的参数之一** |
+| **`track_speed_deg_s` / `max_accel_deg_s2`** | `38.0` / `260.0` | 跟踪态关节最大角速度 / 角加速度上限 | 追快移动块更有余量，但舵机跟随滞后风险增加 | 更安全柔和，适合初次上机试水（首测可临时降到 `25°/s`） |
+| **`weights`** | `[1, 1, 20, 0.45, 0.4]` | 5 任务优先级 `[x, y, z, tilt, yaw]` | 某项权重越高越优先满足，可能挤压其他项 | 若发现高度总稳但 XY 慢或反之，微调相对比例即可 |
+| **`workspace_margin_mm` / `roll_brake_deg`** | `14.0 mm` / `10.0°` | 靠近工作区边缘/5 轴限位前的**平滑制动缓冲带** | 提前减速，不易撞硬限位报停 | 有效工作范围更大，但撞限位刹车更突兀 |
+
+> **关键调试规律——“增益 × 延迟 = 震荡”**：  
+> 如果你在 Step 1 看到手臂在静止蓝块上方以 `2–4 Hz` 持续画圈或左右点头，**不要只盯着视觉**！闭环伺服震荡只有两个经典根因：① `lambda_min / lambda_max` 相对实际通信+图像总延迟过大；② `capture_latency_s`（目前 `25 ms`）低估了宿主机 `ffmpeg.exe dshow` 管线的真实延迟（实机若约 `50–80 ms`，可在调试中实测微调，或先临时把 `k_ff` 降为 `0` 对比验证是不是前馈在放大震荡）。
+
+---
+
+## 第 2 章（详讲）：状态机门限、遮挡判定与盲区下探抓取
+
+对应代码：[m21_state_machine.py](../task2_visual_servoing/control/m21_state_machine.py) 与已加固主入口 [run_task2_pick_stack.py](../task2_visual_servoing/scripts/run_task2_pick_stack.py)（`--pick-only`；原 [run_m21_ibvs_pick.py](../task2_visual_servoing/scripts/run_m21_ibvs_pick.py) 冻结保留仅作历史归档阅读）。  
+很多时候你会觉得“明明已经对准了，怎么机械臂傻停在上面不下降？”或者“刚降到一半怎么又缩回去了？”——答案 100% 在状态机的门限里。
+
+### 2.1 M2.1 七态流转图
+
+先沿**蓝色实线**看一次成功抓取，再看**黄色虚线**如何回到跟踪或重新找块。**红色虚线**指向终止状态。节点中的英文名与代码中的 `State` 一一对应。
+
+```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 260, "nodeSpacing": 48, "rankSpacing": 42, "padding": 10}, "themeVariables": {"lineColor": "#8295aa"}}}%%
+flowchart TD
+    A("初始悬停<br/>ACQUIRE_HOVER") -->|到位| T("悬停跟踪<br/>IBVS_TRACK")
+    T -->|稳定 0.6 s| D("跟踪缓降<br/>IBVS_DESCENT")
+    T -.->|丢失| R("丢失恢复<br/>LOST_RECOVERY")
+    R -.->|重获| T
+    D -->|稳定 0.13 s| F("下探抓取<br/>FINAL_GRASP")
+    D -.->|受扰| T
+    F -.->|下探中断| T
+    F -.->|重试| R
+    F -->|抬升成功| OK(["抓取完成 · DONE"])
+    R -.->|超时| X(["终止 · ABORTED"])
+    A -.->|启动失败| X
+    F -.->|重试耗尽| X
+
+    classDef focus fill:#193e58,stroke:#66bff2,color:#f5faff
+    class A,T,D,F focus
+    style OK fill:#123e32,stroke:#57ca99,color:#e0fff2
+    style R fill:#473416,stroke:#ebba66,color:#fff6db
+    style X fill:#51282f,stroke:#fa8b92,color:#fff0ef
+    linkStyle 0,1,4,8 stroke:#3899d4,stroke-width:2.5px
+    linkStyle 2,3,5,6,7 stroke:#cc963b,stroke-width:2px
+    linkStyle 9,10,11 stroke:#d36b76,stroke-width:2px
+```
+
+**按当前状态查跳转条件**（完整抓取模式，使用默认配置）
+
+| 当前状态 | 进入下一步的条件 | 回退或终止的条件 |
+| :--- | :--- | :--- |
+| 初始悬停 | 读到 Gemini 顶面高度，`SMOOTH_MOVE` 到达初始悬停位后开始跟踪 | 等待超时或找不到安全的 IK 解时终止 |
+| 悬停跟踪 | 第 2.2 节的 9 项条件连续满足 `settle_s = 0.6 s` 后缓降 | 腕部连续丢失目标达到 `lost_s = 0.25 s` 时进入恢复 |
+| 跟踪缓降 | 到达顶面上方 `25 mm`，连续稳定 `final_settle_s = 0.13 s` 后下探 | 目标被推、突然加速、遮挡或误差超限时，先抬升再继续跟踪 |
+| 下探抓取 | 闭爪核验通过，抬升至顶面上方 `65 mm` 且未脱手，进入 `DONE` | Gemini 检出移位超过 `7.5 mm` 等情况时中断下探，返回跟踪。空夹或脱手时进入恢复，最多重试 1 次，再失败则终止 |
+| 丢失恢复 | 回到悬停高度，腕部重新看到目标或 Gemini 引导重新到位后恢复跟踪 | 超过 `recovery_timeout_s = 7.0 s` 仍未恢复则终止 |
+
+### 2.2 卡在 `IBVS_TRACK` 不下降？逐项核对这 9 个硬条件
+
+代码位置：[m21_state_machine.py](../task2_visual_servoing/control/m21_state_machine.py#L313-L320)。只有以下 **9 条同时连续满足 `settle_s = 0.6 s`**，才会切到 `IBVS_DESCENT`：
+
+1. 未开 `--track-only`；
+2. 腕部目标**无局部遮挡**（`not obs.partial_occlusion`）；
+3. 偏航角有效（`obs.orientation_valid`）；
+4. 速度估计有效且方块速度 **`<= 10.0 mm/s`**（`settle_speed_mm_s`）；
+5. 开启 Gemini 时，外置估计未过期（`<= 0.25 s` 且 `confidence >= 0.35`）；
+6. 水平对准误差 **`<= 2.0 mm`**（`settle_xy_mm`）；
+7. 悬停高度误差 **`< 1.5 mm`**；
+8. 腕部偏航对齐误差 **`<= 3.0°`**（`roll_error`）；
+9. 方块距工作区边缘留有 **`>= 8.0 mm`** 安全余量（`min_grasp_margin_mm`）。
+
+> **为什么需要记这 9 条？** 实机如果“看着对准了却一直不降”，你只要告诉我终端停在 `IBVS_TRACK`、肉眼是 XY 晃动还是爪子角度差一点、还是画面里十字变成了橙色（遮挡），我就可以加一行诊断打印，1 分钟定位卡死在哪一条。
+
+### 2.3 为什么降到一半会弹回悬停？（`IBVS_DESCENT` 与滞回门限）
+
+进入 `IBVS_DESCENT` 后，手臂以 `24 mm/s` 边下降边继续 IBVS 微调，直到离方块顶面 `pregrasp_clearance_mm = 25 mm`。期间每帧都在检查 `grasp_observation_ok`（[m21_state_machine.py](../task2_visual_servoing/control/m21_state_machine.py#L138-L157)）：
+- 方块相对开始下降时的锚点移动超过 **`push_shift_mm = 7.5 mm`**（无论是腕部还是 Gemini 看到的）；
+- 跟随误差扩大超过 **`max_descent_error_mm = 5.0 mm`**；
+- 检测到方块瞬时速度 **`> 25.0 mm/s`**（有人突然来推块）；
+- 腕部视角触发了 `partial_occlusion`（例如快接近顶面时，活动指边缘开始蹭进方块轮廓，且面积比掉到 `min_area_ratio_near_gripper = 0.91` 以下）；
+- 偏航误差恶化超过 **`6.0°`**。
+
+注意这里体现了控制系统经典的 **滞回设计（Hysteresis）**：**进入门限严**（XY `< 2 mm`、偏航 `< 3°`、速度 `< 10 mm/s`），**打断门限宽**（XY `> 5 mm`、移位 `> 7.5 mm`、偏航 `> 6°`、速度 `> 25 mm/s`），目的是既能对人手突发捣乱瞬间缩手，又不至于因为 1 mm 噪声反复起落。
+
+### 2.4 最后 25 mm 盲区下探（`FINAL_GRASP`）发生了什么？
+
+当手臂在 `+25 mm` 处稳住 `final_settle_s = 0.13 s` 后，再往下压，蓝色夹爪必然挡住腕部相机里的蓝块。所以代码在这里切为 **“固定 XY 走廊分步下探 + 外置 Gemini 监护”**：
+1. 规划一条垂直向下 `43 mm`（从 `+25 mm` 降到顶面以下 `grasp_depth_mm = 18 mm`）的分段 IK 轨迹（每 8 mm 一个路点，防止关节插值走弧线撞块）；
+2. 下探途中每 `8 ms` 问一次 Gemini 305：如果方块移位 `> 7.5 mm` 或 TCP 偏离走廊 `> 5 mm`，立即 `MotionCanceled` 中止并切回 `IBVS_TRACK`；
+3. 下探到位后复查一次，随后以低力矩限制（`close_torque_limit = 220`）逐步闭爪到 `close_goal_tick = 1792`，必须连续 4 帧同时满足：
+   - 夹爪实际位置落在 `holding_tick_range = [1804, 1830]`（空夹会直接关到 `~1796`，说明没抓到）；
+   - 夹爪实际负载 `Present_Load >= 35`（`min_holding_load`）。
+4. 确认抓实后，带**上行重力前馈（`z_dir="up"`）** 垂直抬升 `lift_mm = 65 mm`，抬升途中持续监控夹爪负载防止半路滑脱！
+
+---
+
+## 第 3 章（详讲）：Gemini 305 被动双目与腕部 RGB 实机避坑
+
+对应代码：[gemini305_rgbd.py](../task2_visual_servoing/perception/gemini305_rgbd.py)、[wrist_tracker.py](../task2_visual_servoing/perception/wrist_tracker.py) 与项目记忆中的 **7 条硬约束**。
+
+### 3.1 Gemini 305 启动时的 5 步初始化（哪步报错看这里）
+
+调用 `gemini.start()` 时（[gemini305_rgbd.py](../task2_visual_servoing/perception/gemini305_rgbd.py#L265-L337)），程序会严格走完 5 道安检门：
+1. **切回 `Default` 预设**（严禁 `Close Range Default`）并配置 `SW_TD1` 软件对齐（`AlignFilter` 开 `TargetDistortion=1.0`）+ 轻量滤波链（`ThresholdFilter [150, 1400] mm` + `NoiseRemovalFilter` + `SpatialFastFilter radius=2`，**刻意不开强 `TemporalFilter` 防止动态拖影**）。
+2. **先开 AE/AWB 自动预热 `1.5 s`**（`ae_warmup_s`）：让彩色和深度曝光在当前冷光灯下自动收敛，彻底杜绝遗留暗曝光引发的深度塌陷。
+3. **等待整图有效深度 `>= 75%`**，丢弃开流起始脏帧。
+4. **读取当前收敛值并锁定手动曝光/增益/白平衡**（防止人手伸进工作区时画面忽明忽暗导致 HSV 失效）；程序退出或异常时在 `close()` 里自动恢复 AE/AWB。
+5. **开机裸桌 RANSAC 平面自检（`_check_startup_plane`）**：
+   - 把桌面工作区点云拟合出平面，和 12-11 封板的 `bare_table_plane_rgb_cam` 比对：法向偏差 `<= 1.0°`、高度偏差 `<= 3.0 mm`、内点率 `>= 40%` 才放行。
+   - **一定要启动时让桌面工作区尽量空旷/无大面积遮挡**，否则平面自检会误报失败！
+   - **牢记自检盲区**：桌面是无限平面，**如果你不小心把支架/底座沿桌面平移或面内旋转了，裸桌自检依然会通过**！所以每次上机先用肉眼核对桌面物理定位标记，确认支架和底座没挪位。
+
+### 3.2 为什么被动双目这么挑“曝光”和“表面纹理”？
+
+- **物理原理（一句话版）**：Gemini 305 是**被动 RGB 双目**（左右两颗彩色镜头看同一个物体，通过找相同纹理的水平像素错位——**视差 \(d\)**——按 \(Z = \frac{f \cdot B}{d}\) 算深度）。它没有红外激光散斑投射器。
+- **深度塌陷的本质**：如果蓝块顶面纯色光滑，或相机欠曝黑成一团，双目立体匹配算法在纯蓝区域找不到可靠纹理，只能借用周围/斜边缘的视差去猜，结果就是 `848×530` 下凭空出现空洞或 `-3 ~ -7.5 mm` 的负向塌陷（你 12-11 已经亲手复现并验证：铅笔涂痕 + 正常 AE 收敛后，测高误差立刻从 `-7 mm` 收敛到 `-0.33 / -0.94 mm`）。
+- **视差零点校正 \(c\)**：双目系统误差在视差域是一个常数偏移，所以反投影前必须逐像素执行：
+  $$
+  z_{\text{true}} = \frac{1}{\frac{1}{z_{\text{meas}}} + c}
+  $$
+  其中 `848×530` 和 `1280×800` 的 `c` 不同（代码按 `task2.json` 的 `profile` 自动从封板 JSON 里读取，绝对不能混用）。
+
+### 3.3 45° 斜拍顶面为什么容易产生 `+X` 偏移？代码怎么治的？
+
+Gemini 305 从前上方 ~45° 斜看 `40×40×40 mm` 蓝块时，镜头里同时能看到**顶面**和**朝向镜头的近侧立面（`+X` 侧）**。如果简单拿蓝色掩膜的 2D 质心反投影，中心必然往立面方向偏 `+2 ~ +4 mm`。
+
+[detect_blue_cube_from_rgbd](../task2_visual_servoing/perception/gemini305_rgbd.py#L137-L192) 用了一套 5 步组合拳来治它：
+1. **高饱和度掩膜（`min_saturation = 165`）+ 3D 棱柱 ROI 裁剪**：防冷光灯下深色桌面泛蓝，并切掉视野右侧的灰色主臂和鼠标手；
+2. **微闭运算 + 向内腐蚀 `erode_px = 3`**：闭运算把铅笔涂痕造成的微小掩膜裂纹粘合，向内腐蚀剥掉方块边缘容易出飞点的深度边界像素；
+3. **3D 点云再按 `workspace_xy_mm` 和 `Z >= table_z + 10 mm` 硬裁切**；
+4. **取 `top_percentile = 75%` 作为顶面高度 `top`**，再只截取 `[top - 3 mm, top + 4 mm]` 这一层极薄的顶面切片（把立面点彻底切掉）；
+5. 对薄片 XY 取 `[5%, 95%]` 分位数的中点，抗孤立离群飞点。
+
+### 3.4 腕部跟踪器（`WristBlueTracker`）的三个巧思
+
+看 [wrist_tracker.py](../task2_visual_servoing/perception/wrist_tracker.py)，你调试时如果发现腕部视觉异常，核心排查这三处：
+1. **`exclude_polygons` 屏蔽区**：腕部画面左下角拍得到蓝色固定夹指，配置里用多边形把它涂黑了；同时如果蓝块轮廓碰到屏蔽区边界（`touches_gripper`），面积完整度门槛会从 `0.78` 提高到 `0.91`，主动标记 `partial_occlusion = True`（十字变橙），防止半遮挡质心把爪子带偏。
+2. **先反投影到水平顶面，再求质心和朝向**：斜着看正方形，透视投影下是个梯形，直接算 2D 质心会偏移、2D `minAreaRect` 角度也会歪。代码把去畸变轮廓射线全部打到 `Z = z_top_mm` 水平面上，还原成真实正方形后再求中心和 `base_yaw`。
+3. **扣掉相机自身运动，提取纯目标速度 `s_dot_ext`**：腕部相机装在机械臂上，机械臂自己动也会让蓝块在画面里移动。代码用“实测像素速度 − \(L_s J_c \dot{q}\)（机械臂运动引起的像素光流）”算出的才是人手拖动方块的真实外部速度！**这也解释了为什么 `capture_latency_s`（图像时间戳与关节读取时间戳的对齐）很关键**：如果时间没对齐，“扣掉的相机运动”和“画面里的运动”错开了一两帧，就会扣出一股假的目标速度。
+
+---
+
+## 第 4 章（详讲）：SO-ARM101 机械特性、舵机总线与 6 道安全护栏
+
+### 4.1 单侧活动指非对称夹爪：分清“视觉偏”还是“推块偏”
+
+这是 SO-101 实机抓取最容易误判的地方（已在 Task 1 的 [抓取居中与精校实测交接文档.md](抓取居中与精校实测交接文档.md) 里彻底验证过）：
+- **结构特点**：SO-101 **固定指完全不动，只有活动指绕铰链张合**。
+- **物理后果**：
+  - 张爪到 `open_tick = 2150` 时，两指内面几何中点比闭爪持物中心偏向活动指侧，所以我们配置了 `open_tcp_offset_delta_mm = [-8.0, 0.0, 0.0]`；
+  - 闭爪抓取 40 mm 蓝块时，活动指必然会把蓝块向固定指方向轻推 `~8 mm` 才夹紧，同时 3D 打印件/舵机齿隙会产生 `3–5 mm` 的柔性扭转。
+- **调试决策铁律**：
+  - 手机从**正前方/侧前方**录下“下探到位 → 闭爪瞬间”；
+  - 如果下探到位瞬间，蓝块紧贴固定指甚至被固定指顶歪 → **`open_tcp_offset_delta_mm[0]` 不够负**（或 `F1` 重力/零位滞后）；
+  - 如果下探到位时方块在两指中间很舒适，但闭爪瞬间被活动指猛推了一截才歪 → 检查 `open_tcp` 是否过负或下探深度 `grasp_depth_mm` 是否太浅；
+  - **绝不用闭爪瞬间的编码器位置去反推修改 `T_base_ext` 或 `T_tool_cam`**！
+
+### 4.2 重力静差前馈（`gravity_feedforward_ticks`）
+
+STS3215 是位置控制舵机，没有力矩前馈环，靠自身 PID 扛重力时会有几个 tick 的稳态下垂（1 tick ≈ `0.088°`，在 250 mm 臂长上 10 tick 就是 ~3.8 mm 偏差）：
+- **下行（`down`）** 与 **上行（`up`）** 方向不同，静摩擦力方向相反，所以分别标定了两套前馈：`down = [3, 5, 3, 8, -2]`、`up = [1, 35, 28, -2, -3]`（注意 `F1` 竖直轴几乎不受重力，`down[0]` 已从历史偏大的 `6` 调小为 `3`）。
+- **在 IBVS 跟踪态**，视觉闭环本身就会把重力静差自动“拉回零”（这是闭环相对开环最大的威力）；重力前馈主要在 **开环平滑移动（`SMOOTH_MOVE`）和 `FINAL_GRASP` 垂直抬升（`z_dir="up"`）** 阶段发挥作用。
+
+### 4.3 读懂代码里的 6 道硬安全护栏（报错翻译表）
+
+[servo_bus.py](../task2_visual_servoing/core/servo_bus.py) 和 [kinematics.py](../task2_visual_servoing/core/kinematics.py) 写死了 6 道保护，**触发运动中护栏时会立即尝试保力矩冻结在当前姿态并回读核验 `Goal_Position`（绝不主动掉电砸桌）；若总线通信中断或冻结回读与目标不匹配，程序会立即抛出不可恢复的 `RuntimeError` 强制退出循环；启动阶段的模式/漂移校验失败会直接保力矩安全断开串口（若顺序上力矩中途失败则会明示已上力矩轴并保留力矩防砸桌，需先人工托稳再处理）**。遇到报错直接查下表：
+
+| 终端报错关键词 | 触发了哪道护栏？ | 现场最常见原因与处理 |
+| :--- | :--- | :--- |
+| `EEPROM calibration does not match` | **护栏 1：EEPROM 与本地校准核对** | 接错了臂/重刷过零位。禁止强行跳过，先核对校准文件。 |
+| `Joint step ... exceeds ...` / `Goal differs from feedback by more than 4.5°` | **护栏 2：单步步长 & 跟踪偏差限幅** | 目标跳变太大，或某轴卡滞/负载过大跟不上指令。检查是否撞物或 `fast_step_deg` / `acceleration` 设置。 |
+| `Wrist roll is outside its cable-safe range` | **护栏 3：F5 相机线缆防缠绕限位** | `F5` 超出 `[-150°, -25°]`。手动把腕部摆回安全角度再启动。 |
+| `... is below table clearance` / `physical envelope is below table clearance` | **护栏 4：桌面净空 & 3D 物理包络防撞** | 连杆、TCP、夹爪扫掠面或相机外壳 (`table_clearance_envelope.npz`) 算出来低于 `table_z(-2.4) + 3.0 = +0.6 mm`。检查 `z_top_mm` 是否测矮了或 `grasp_depth_mm` 设太深。 |
+| `TCP is outside the calibrated workspace` | **护栏 5：工作区多边形边界** | `open_tcp` 或 `closed_tcp` 越出 `X∈[160, 390], Y∈[-220, 220]`。把蓝块往工作区中央挪一点。 |
+| `reports status ..., temperature ...°C` / `load ... exceeds the arm limit` | **护栏 6：0.75 s 周期舵机健康巡检** | 某关节温度 `>= 55°C`、硬件状态码非 0、或臂关节负载 `>= 550`（撞东西/堵转）。立即查机械干涉并让舵机降温。 |
+
+---
+
+## 第 5 章（详讲）：M2.2 绿块 40×40 四边对齐叠放（PBVS）与全流程联调
+
+对应代码：[cube_model_rgbd.py](../task2_visual_servoing/perception/cube_model_rgbd.py)、[pbvs_controller.py](../task2_visual_servoing/control/pbvs_controller.py)、[m22_state_machine.py](../task2_visual_servoing/control/m22_state_machine.py)、[run_task2_pick_stack.py](../task2_visual_servoing/scripts/run_task2_pick_stack.py) 与 [check_green_cube_rgbd.py](../task2_visual_servoing/scripts/check_green_cube_rgbd.py)。
+
+### 5.1 为什么用“标定模型 3D 联合拟合 + Look-at-Both PBVS”而不是神经网络？
+
+1. **下半场必须换外置 Gemini 305 主导**：抓起 40 mm 蓝块后，腕部画面被爪内蓝块遮死，必须由前上方斜俯视的 Gemini 305 主导 3D 视觉伺服。
+2. **目标定版与色相隔离**：目标块为橙框内**静止平放于桌面、带铅笔涂痕的 `40×40×40 mm` 绿色方块**（顶面约 `37.6 mm`，无其他颜色干扰），四边对齐指标为**中心误差 `≤ 2–3 mm`、90° 对称偏航 `≤ 2°`**。配置中严格分离色相：`green_hsv H∈[50, 91], S≥110` 与 `blue_hsv H∈[94, 125], S≥165` 零重叠。
+3. **无神经网络的 Model-Based RGB-D 几何拟合**：因为方块边长（`40 mm`）和 Gemini 305 标定精度（`0.284 px` / `0.73–0.94 mm`）均精确已知，代码先用视差校正深度反投影定位，再将标准 3D 立方体投影凸包与去畸变可见边界的**双向 SDF 距离**以及**深度表面残差**联合优化求解 `(x, y, yaw)`（触地阶段开启 6-DoF `estimate_tilt=True` 实测持物法向倾角）。实测 CPU 单帧仅 `~17–26 ms`，闭环仿真中心误差 `0.04–0.43 mm`、偏航 `0.02°–0.29°`，远超神经网络在无标注小目标上的工程性价比与确定性。
+4. **FK 蓝色夹爪剔除 + Look-at-Both 双目标作差**：SO-101 蓝色夹爪与蓝块颜色几乎相同；代码按当前关节角正运动学投影夹爪/连杆生成 `robot_mask` 遮罩，保留两指间与下方的可见蓝面，同时追踪爪内蓝块底面与桌面绿块顶面，把工具系闭爪滑移/柔度偏移（3–5 mm）在线滤波吸收，并通过 $\Delta \mathbf{p} = \mathbf{p}_{\text{green\_top}} - \mathbf{p}_{\text{blue\_bottom}}$ 直接抵消外参平移残差。
+5. **5-DoF 竖直衔接（`25° → 0°–5°`）**：M2.1 跟踪与缓降仍用 `25°`，仅在联动模式 `FINAL_GRASP` 下压时竖直到 `0°–5°`；M2.2 悬停跟踪用 `15°–20°`，受保护缓降时平滑竖直并自动选择使**实测蓝块法向倾角最小**的可达俯角（近中区 `0°`，远工作区自动回退 `5°`）。
+
+### 5.2 M2.2 七态状态机与核心安全机制
+
+`M22StateMachine` 包含 7 个状态：`LOCK_GREEN_TARGET → TRACK_HOVER → GUARDED_DESCENT → RELEASE_AND_RETREAT → RETREAT_HOVER / DONE / ABORTED`。
+- **全分辨率 3 态深度人手/空洞守卫（含已知物理盲区）**：`detect_hand_intrusion_rgbd` 在工作区 ROI 内以**全分辨率**对异常高出目标与无效深度空洞执行连通域检测，输出 `clear` / `intrusion` / `unknown`（深度突然出现大片空洞也视为 `unknown` 立即暂停/回抬，绝不盲走）。注意其固有光学盲区：绿块顶面上方 `22 mm` 以内的极低位空间，以及 FK 投影剔除的机械臂/夹爪自身阴影区。
+- **确认开爪边界 + 空爪垂直抽离 + 自动回 `home_deg`**：触地阶段每帧复核实测持物姿态与倾角；开爪后必须同时确认**发出了开爪写入**且**夹爪实测 tick 越过 `holding_tick_range[1]`（`1830`）**，才允许切入空爪垂直抽离通道抬过 80 mm 叠放顶面，再安全回到 `home_deg`。
+- **写前观测时效保护（`before_write_cancel`）与量化限速**：无论是平滑轨迹还是 30 Hz 流式 PBVS，在真正调用 `sync_write("Goal_Position")` 前均再次核验观测是否过期，并将当前活跃 PBVS 速度上限（如缓降 `18°/s`）直接传入整数 tick 量化器，杜绝过期指令或超速跳步。
+- **撤臂后同帧配对叠放验收**：回到 `home_deg` 后自动连拍 10 帧，同时校验两块同帧相对 XY/偏航/层高，以及遮挡绿块由未遮挡底边/侧面独立拟合出的高度与锁定目标的一致性（不再自动二次重抓）。
+
+### 5.3 M2.2 与全流程分阶段实机开跑顺序
+
+| 阶段 | 推荐命令（手边随时准备 `Ctrl+C`） | 本步只验证什么？ | 过关标准 |
+| :--- | :--- | :--- | :--- |
+| **Step A：离线体检** | `.venv-arm/bin/python -m task2_visual_servoing.scripts.run_task2_pick_stack --dry-run` | 完整 M2.1+M2.2 配置、竖直抓取、悬停/放置俯角、13 点撤离与回 Home（**不动机械臂**） | 输出 `离线预检通过 / Offline preflight passed. Grasp 0°, hover 15°, place 5°, return home (13 retreat points).` |
+| **Step B：绿块桌面只读体检** | `.venv-arm/bin/python -m task2_visual_servoing.scripts.check_green_cube_rgbd --save outputs/green_check.png` | 橙框内静止铅笔涂痕绿块（及蓝块）的掩膜、3D 线框与顶高（**不动机械臂**） | 绿块线框四边贴合、顶高 `≈ 37.6 mm`、深度有效率与置信度稳定 |
+| **Step C：M2.2 悬停跟踪（不放块）** | `.venv-arm/bin/python -m task2_visual_servoing.scripts.run_task2_pick_stack --m22-only --track-only --save-overlay outputs/m22_overlay.png` | 先手动或用 `--pick-only` 稳稳夹起蓝块后，仅测转运悬停、Look-at-Both 对齐与遮挡守卫（**不下降放块**） | 蓝/绿双线框贴合，灰色 FK 遮罩扣住蓝爪；`dXY < 2 mm`、`dYaw < 1.5°`；用**长柄惰性替代物（如纸板/泡沫棒，严禁通电时直接伸手入区）**切入工作区上方时，HUD 显示 `HAND` 并停住 |
+| **Step D：M2.2 独立叠放与回 Home** | `.venv-arm/bin/python -m task2_visual_servoing.scripts.run_task2_pick_stack --m22-only --save-overlay outputs/m22_overlay.png --report-json outputs/stack_report.json` | 完整下半场：锁定绿块 → 悬停收敛 → 受保护缓降竖直 → 确认开爪 → 垂直抽离 → 回 `home_deg` → 验收 | 叠放四边平行对齐，机械臂平稳回 `home_deg`，`stack_report.json` 报告 `passed: true`、`xy_error_mm ≤ 3.0`、`yaw_error_deg ≤ 2.0` |
+| **Step E：Task 2 全自动追抓叠放** | `.venv-arm/bin/python -m task2_visual_servoing.scripts.run_task2_pick_stack --save-overlay outputs/task2_overlay.png --report-json outputs/task2_report.json` | M2.1 追抓蓝块 + M2.2 四边对齐叠放绿块 + 自动回 Home + 同帧验收全闭环 | 一次通过抓→叠→撤→回 Home→验收全流程 |
+
+> **看懂 M2.2 Overlay 画面**：**绿色 3D 线框** = 拟合的目标绿块；**青色 3D 线框** = 拟合的爪内蓝块；**灰色细轮廓** = FK 投影剔除的蓝色夹爪/连杆区域；左上角 HUD 实时显示当前状态、`dXY`、`dYaw`、`dZ` 以及 `HAND` / `DEPTH UNKNOWN` 守卫告警。
+
+---
+
+## 第 6 章（工具箱）：真机排障速查表与高效反馈模板
+
+### 6.1 真机“望闻问切”速查表（按现象查病因）
+
+| # | 真机看到的现象 | 先看哪个证据？ | 最可能的根因（按概率排序） | 常见改进方向 |
+| :-: | :--- | :--- | :--- | :--- |
+| 1 | **静止蓝块上方高频小幅抖动（嗡嗡颤）** | Overlay 黄点是否也在跳？ | ① 黄点跳：HSV 噪点/反光；② 黄点稳：`deadband_px` 小、`lambda_min` 大、`output_tau_s` 小 | 增大 `deadband_px`（如 `2.2 → 3.5`）或 `output_tau_s`（`0.025 → 0.04`） |
+| 2 | **慢速拖块跟得慢，或停下后冲过头再晃回来（过冲）** | 录一小段手机视频 + 关掉前馈对比 | ① 过冲：`capture_latency_s` 偏小或 `lambda_max` 过大；② 跟得慢：`k_ff` 小或 `track_speed_deg_s` 顶满 | 先把 `k_ff=0` 看纯反馈是否过冲；校准 `capture_latency_s`；微调 `lambda_max` 与 `k_ff` |
+| 3 | **绿十字和黄点一直差 10–30 px 不动了** | 终端是否报状态 / 是否靠近边缘 | ① 触发了 `boundary_braking`（工作区边缘）；② 到达 `wrist_roll_safe_deg` 或 `damping` 过大；③ 舵机死区摩擦 | 核对工作区坐标与 `F5` 角度；提高 `lambda_min` |
+| 4 | **对得很准但死活不进入 `IBVS_DESCENT`** | Overlay 十字颜色（黄还是橙？） | 9 项静止条件之一未过（最常见：十字变橙触发 `partial_occlusion`、偏航 `> 3°`、或 `target_speed_mm_s` 抖动 `> 10`） | 让我输出 9 项条件的实时逐项布尔日志，一帧定位卡点 |
+| 5 | **降到一半突然缩回悬停** | 终端打印的跳转 reason | `grasp_observation_ok` 失败（常见：降近后活动指进画触发 `touches_gripper` 遮挡，或 `push_shift_mm / max_descent_error_mm` 偏紧） | 核对下降中 Overlay 截图，视情况调整 `pregrasp_clearance_mm` 或 `exclude_polygons` |
+| 6 | **绿黄重合，但下探闭爪总偏固定指/活动指一侧** | 侧前方手机慢动作视频 | ① 下探前就偏：`open_tcp_offset_delta_mm` 或 `T_tool_cam`；② 闭爪后被推偏：夹爪推距正常但初始偏置不够 | 微调 `open_tcp_offset_delta_mm[0]`（1 mm 步进） |
+| 7 | **下探浅了/深了（差 3–8 mm）** | 对比实测垫块高 vs 程序 `z_top_mm` | ① Gemini 深度塌陷（查纹理/曝光）；② `grasp_depth_mm` 需微调；③ `F2/F3` 下行重力静差 | 先跑只读工具 `check_green_cube_rgbd --save ...` 对比测高与卡尺实测值，立刻分清是深度问题还是机械问题 |
+| 8 | **启动就报 `bare-table self-check failed`** | 终端打印的 `normal_error_deg` / `offset_error_mm` | ① 桌面上放了大物体挡住采样点；② 支架碰歪了；③ 桌面反光严重 | 清空工作区裸桌重跑；若法向仍 `> 1°` 说明支架角度变了需复核/重标 |
+| 9 | **Gemini 报 `No fresh Gemini cube estimate`** | 确认蓝块在 `workspace_xy_mm` 内 | 冷光灯偏暗、`S >= 165` 切太狠、或蓝块表面无纹理深度有效率 `< 30%` | 拍一帧 Gemini RGB+Depth 诊断图看掩膜和有效深度率 |
+| 10 | **抓起后报 `holding False` 或抬升中途停下** | 终端 `Gripper tick ..., load ...` | `tick` 掉出 `[1804, 1830]`（滑脱/偏夹咬边角）或 `load < 35` | 核对实测读数：若抓稳了但 tick 略偏，微调 `holding_tick_range` |
+| 11 | **M2.2 一直卡在 `LOCK_GREEN_TARGET` 或绿块线框飘** | 跑 `check_green_cube_rgbd` 看掩膜与高度 | 绿块反光/曝光偏暗、`green_hsv` 边缘偏青或无铅笔纹理导致深度空洞 | 先复查表面铅笔涂痕与室内冷光；根据 `check_green_cube_rgbd` 实测 HSV 微调 `green_hsv` / `green_min_saturation` |
+| 12 | **M2.2 画面无人却频繁报 `HAND` 或 `DEPTH UNKNOWN` 暂停/回抬** | M2.2 Overlay 灰色 FK 掩膜与 HUD 文字 | ① `DEPTH UNKNOWN`：工作区某处桌面/反光造成大片 0 深度空洞；② `HAND`：夹爪/手臂投影略超出 FK 掩膜边缘 | 核对工作区是否清洁无反光物、检查裸桌机位有无平移；使用 `check_green_cube_rgbd --save ...` 检查深度有效率与 ROI（实机所有 M2.2 运动模式均强制开启深度防侵入守卫，禁止关闭） |
+| 13 | **M2.2 触地前反复回抬 `Touchdown guard interrupted`** | 终端状态日志与 Overlay 青色蓝块线框 | 实测持物法向倾角 `> 8°`、蓝块滑移超限或远端低位深度残差超标 | 确认 M2.1 确实以竖直 `0°–5°` 抓正蓝块，检查蓝块是否未夹紧发生歪斜 |
+| 14 | **叠放肉眼对齐但 `stack_report.json` 报 `passed: false`** | 查看 `stack_report.json` 的 `xy_error_mm / yaw_error_deg / height_delta_mm / paired_frames` | 绿块被蹭移超过容差、撤臂后绿块侧面深度不足、或叠放后层高偏差超限 | 对比 `locked_green` 与验收输出，确认放块瞬间未蹭歪绿块且撤臂已完全回到 `home_deg` 视野外 |
+
+### 6.2 给我的“高质量调试反馈模板”（建议直接复制填空）
+
+每次你在工位跑完测试、想让我帮你分析原因或改参数/改代码时，按下面 5 条发我，**能省去 80% 来回追问**：
+
+```markdown
+### 实机测试反馈
+1. **运行模式与命令**：（例如：Step 2 `run_task2_pick_stack --pick-only --track-only`，或 Step D `--m22-only` / Step E 全流程）
+2. **现场物理布置**：（蓝/绿块大概在桌面什么位置？有无垫块？静止还是用长柄惰性工具缓慢移动？灯光/纹理有无变化？）
+3. **终端关键输出**：（粘贴状态切换日志、报错信息、或 `Gripper tick / load` 数值）
+4. **视觉与动作观察**：
+   - Overlay 里黄/橙十字和绿十字的位置关系：（稳不稳？是否变橙？差大概多少像素/往哪偏？）
+   - 机械臂真实动作现象：（抖动频率/过冲/卡在哪个状态/偏向固定指还是活动指/偏浅几毫米？）
+5. **附件与我的目标**：（附 Overlay 截图或侧拍短视频/关键帧；希望下一步怎么改——例如“优先消抖”或“放宽进入下降的偏航门限”）
+```
+
+---
+
+## 第 7 章（略写）：底层延伸理论与精选外部学习资料
+
+以下底层理论不必在调试前逐行啃完，**用到哪块查哪块即可**。这里只给“为什么值得看”的导读，并附上精选的权威免费资料链接：
+
+### 1. 视觉伺服经典理论（IBVS / PBVS / 交互矩阵）
+- **工程直觉**：我们项目 M2.1（Eye-in-Hand IBVS）和 M2.2（Eye-to-Hand PBVS）分别对应视觉伺服的两大主流范式。如果你想彻底看懂交互矩阵 \(L_s\) 那 6 列是怎么推出来的，以及 IBVS 为什么会出现“相机后退/旋转耦合”问题，下面两篇是机器人学界公认最清晰的入门圣经（短小精悍、图非常清楚）：
+  - **Chaumette & Hutchinson — *Visual Servo Control, Part I: Basic Approaches*（IEEE RAM 2006，IBVS 与 PBVS 基础）**：[Inria HAL 免费全文](https://inria.hal.science/inria-00350283)
+  - **Chaumette & Hutchinson — *Visual Servo Control, Part II: Advanced Approaches*（IEEE RAM 2007，Eye-to-Hand 与混合视觉伺服）**：[Inria HAL 免费 PDF](https://inria.hal.science/inria-00350638/document)
+  - **ViSP（Inria 官方视觉伺服开源库与图文教程）**：[ViSP Documentation & Tutorials](https://visp-doc.inria.fr/doxygen/visp-daily/index.html)（重点看 `IBVS` 和 `PBVS` 仿真示例图，直观感受两种伺服在图像空间和 3D 空间里的轨迹差异）
+
+### 2. 机器人运动学、雅可比矩阵与阻尼最小二乘（DLS）
+- **工程直觉**：理解 `base_link → tool → camera` 的齐次变换链、`v = J q_dot` 速度映射、以及为什么奇异点需要阻尼项 \(\mu^2 I\)。
+  - **Kevin M. Lynch & Frank C. Park — *Modern Robotics: Mechanics, Planning, and Control*（西北大学免费教材 + 光板短视频课程）**：[Modern Robotics 官方主页](https://hades.mech.northwestern.edu/index.php/Modern_Robotics)（优先看 **Chapter 4 正运动学**、**Chapter 5 速度运动学与雅可比**、**Chapter 6 逆运动学**，视频每个 5–10 分钟，极其友好）
+  - **项目内配套文档**：[几何标定与逆运动学.md](几何标定与逆运动学.md)
+
+### 3. 相机内参、去畸变与重投影误差
+- **工程直觉**：搞清像素坐标 `(u, v)`、去畸变归一化坐标 `(x, y)` 和 3D 相机坐标 `(X, Y, Z)` 之间的三角投影关系，就能秒懂 `undistortPointsIter` 和 `plane_intersection`。
+  - **OpenCV 官方 Python 相机标定教程**：[OpenCV Camera Calibration Tutorial](https://docs.opencv.org/4.x/dc/dbb/tutorial_py_calibration.html)
+
+### 4. Orbbec Gemini 305 SDK v2 与深度后处理滤波
+- **工程直觉**：了解 D2C 对齐（软件 `AlignFilter` vs 硬件 D2C）、滤波顺序（Threshold → Noise Removal → Spatial → Temporal → Hole Filling）以及为什么动态伺服慎用强时域滤波。
+  - **Orbbec SDK v2 核心仓库与说明**：[github.com/orbbec/OrbbecSDK_v2](https://github.com/orbbec/OrbbecSDK_v2)
+  - **Orbbec Python 封装与示例**：[github.com/orbbec/pyorbbecsdk](https://github.com/orbbec/pyorbbecsdk)
+  - **项目内实测文档**：[深度相机参数.md](深度相机参数.md)、[深度相机装机与实测交接文档.md](深度相机装机与实测交接文档.md)
+
+### 5. SO-ARM101 机械臂与 Feetech STS3215 舵机底层
+- **工程直觉**：遇到舵机读数异常、负载 `Present_Load` 符号位解析、EEPROM 行程与加速度寄存器 `Acceleration` 含义时直接翻内存表。
+  - **Feetech STS 系列舵机官方内存表**：[FTServo STS Memory Table](https://ftservo.github.io/ftservo-wiki/reference/parameter/memory-sts/)
+  - **HuggingFace LeRobot SO-101 官方文档**：[LeRobot SO-101 Guide](https://huggingface.co/docs/lerobot/so101)
+  - **项目内实测交接**：[项目设备与当前方案.md](项目设备与当前方案.md)、[抓取居中与精校实测交接文档.md](抓取居中与精校实测交接文档.md)
+
+---
+
+> **最后一句话**：真机调试时，你不需要把所有公式背下来，只需要做到——**看清 Overlay 两颗十字、记下终端状态和读数、用侧拍分清“对准偏”还是“闭爪推偏”**，剩下的数学定位与代码调优交给我们一起闭环迭代即可。

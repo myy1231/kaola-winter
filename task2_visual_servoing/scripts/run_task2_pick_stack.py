@@ -1,0 +1,857 @@
+"""Task 2 从臂追抓蓝块并叠放至平放绿块。"""
+
+from __future__ import annotations
+
+import argparse
+from collections import deque
+from collections.abc import Callable
+from contextlib import ExitStack
+from dataclasses import asdict, dataclass, replace
+import json
+from pathlib import Path
+import signal
+import sys
+import time
+
+import cv2
+import numpy as np
+
+from ..config.loader import load_config
+from ..control.ibvs_controller import StackedIBVSController
+from ..control.m21_state_machine import ActionType as PickAction, M21StateMachine
+from ..control.m21_state_machine import State as PickState
+from ..control.m22_state_machine import ActionType, M22StateMachine, State, StateAction, normalize_hand_status
+from ..control.pbvs_controller import LookAtBothPBVSController
+from ..core.kinematics import Bounds, SO101Kinematics
+from ..core.servo_bus import MotionCanceled, SO101ServoBus, load_magnitude
+from ..core.wrist_stream import WristCameraStream
+from ..perception.cube_model_rgbd import (
+    CubePoseEstimate, HandStatus, detect_hand_intrusion_rgbd, detect_held_blue_cube_rgbd, draw_cube_wireframe,
+    fit_cube_pose_rgbd, project_cube_silhouette, project_fk_exclusion_mask, verify_stacked_cubes_rgbd,
+)
+from ..perception.gemini305_rgbd import Gemini305Stream, build_workspace_roi_mask, color_mask
+from ..perception.wrist_tracker import WristBlueTracker
+from .run_m21_ibvs_pick import _annotated_overlay, _preflight_highgui, _save_overlay
+
+
+def _arguments(argv: list[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--pick-only", action="store_true", help="Pick and lift the blue cube, then exit")
+    mode.add_argument("--m22-only", action="store_true", help="Start with an already-grasped blue cube")
+    for key, help_text in (
+        ("dry-run", "Offline IK and clearance preflight"),
+        ("track-only", "Track at hover without initiating grasp or release"),
+        ("disable-hand-guard", "Disable RGB-D hand intrusion detection (only with --dry-run or --pick-only)"),
+        ("show", "Show live overlay, Esc/Q to stop"),
+    ):
+        parser.add_argument("--" + key, action="store_true", help=help_text)
+    parser.add_argument("--save-overlay", type=Path, metavar="PNG")
+    parser.add_argument("--report-json", type=Path, metavar="JSON")
+    parser.add_argument("--sdk-path")
+    parser.add_argument("--config", type=Path)
+    args = parser.parse_args(argv)
+    if args.disable_hand_guard and not (args.dry_run or args.pick_only):
+        parser.error("--disable-hand-guard is only allowed with --dry-run or --pick-only")
+    if args.save_overlay is not None and args.save_overlay.suffix.lower() != ".png":
+        parser.error("--save-overlay requires a .png file")
+    return args
+
+
+def _pick_machine(cfg: dict, kin: SO101Kinematics, bounds: Bounds, track_only: bool,
+                  poll_fn: Callable[[], None] | None = None) -> M21StateMachine:
+    stack = cfg["m22_stack"]
+    return M21StateMachine(
+        cfg, kin, StackedIBVSController(cfg, kin, bounds), track_only,
+        grasp_tilt_deg=stack["pick_grasp_tilt_deg"],
+        grasp_tilt_fallbacks_deg=tuple(stack["pick_grasp_tilt_fallbacks_deg"]), poll_fn=poll_fn)
+
+
+def _stack_controller(cfg: dict, kin: SO101Kinematics, bounds: Bounds,
+                      pick: M21StateMachine | None) -> LookAtBothPBVSController:
+    return LookAtBothPBVSController(cfg, kin, bounds,
+                                    grasp_q_deg=None if pick is None else pick.last_grasp_q_deg,
+                                    grasp_yaw_deg=None if pick is None else pick.last_grasp_yaw_deg)
+
+
+def _dry_run(cfg: dict, kin: SO101Kinematics, *, pick_only: bool = False) -> None:
+    home = np.asarray(cfg["home_deg"])
+    kin.check_step_safety(home, home)
+    pick = _pick_machine(cfg, kin, kin.bounds, False)
+    settings = cfg["state_machine"]
+    top = cfg["geometry"]["table_z_mm"] + cfg["m22_stack"]["cube_edge_mm"]
+    target = np.asarray(settings["initial_search_xyz_mm"], dtype=float)
+    search = kin.topdown_ik(target, settings["tilt_deg"], None, seed=home)
+    kin.check_step_safety(home, search, max_step_deg=float(max(abs(search-home))))
+    before = target.copy()
+    before[2] = top + settings["pregrasp_clearance_mm"]
+    pregrasp = kin.topdown_ik(before, settings["tilt_deg"], 5., seed=search)
+    kin.check_step_safety(search, pregrasp, max_step_deg=float(max(abs(pregrasp-search))))
+    pick._plan_plunge(kin.forward_tcp(pregrasp)[:3, 3], top-settings["grasp_depth_mm"], pregrasp, 5.)
+    if pick_only:
+        print(f"离线预检通过 / Offline preflight passed. Grasp {pick.last_grasp_tilt_deg:g}° and lift.")
+        return
+    lift = pick._lift_path[-1]
+    controller = _stack_controller(cfg, kin, kin.bounds, pick)
+    machine = M22StateMachine(cfg, kin, controller)
+    green = CubePoseEstimate(np.r_[target[0]+21., target[1]+25., top], 10., 1., 0., 1.)
+    blue = controller.blue_pose(lift)
+    transit = machine._plan_transit(lift, green, blue)
+    q = transit.q_deg
+    hover = machine._ik_bottom(
+        np.r_[green.center_xyz_base_mm[:2], top+cfg["m22_stack"]["hover_clearance_mm"]],
+        machine.hover_tilt_deg, green.yaw_deg, q, blue, lowest_z=True)
+    machine._plan_step(q, hover, blue, top+cfg["m22_stack"]["hover_clearance_mm"]-1.5)
+    q = hover
+    start = float(controller.lowest_bottom_z(q, blue))
+    for z in np.linspace(start, top+cfg["m22_stack"]["pre_release_clearance_mm"], 12)[1:]:
+        mix = np.clip((start-z)/(start-top-cfg["m22_stack"]["pre_release_clearance_mm"]), 0., 1.)
+        tilt = machine.hover_tilt_deg + (machine.place_tilt_deg-machine.hover_tilt_deg)*mix
+        goal = machine._ik_bottom(np.r_[green.center_xyz_base_mm[:2], z], tilt, green.yaw_deg, q,
+                                  blue, lowest_z=True)
+        machine._plan_step(q, goal, blue, top+.5)
+        q = goal
+    release = machine._plan_release(q, green, controller.blue_pose(q))
+    print(f"离线预检通过 / Offline preflight passed. "
+          f"Grasp {pick.last_grasp_tilt_deg:g}°, hover {machine.hover_tilt_deg:g}°, "
+          f"place {machine.place_tilt_deg:g}°, return home ({len(release.retreat_deg)} retreat points).")
+
+
+class _LiveArm:
+    """共享舵机健康时钟、操作员退出和持物负载读数。"""
+
+    def __init__(self, arm: SO101ServoBus, bounds: Bounds, args: argparse.Namespace):
+        self.arm, self.bounds, self.args = arm, bounds, args
+        self.last_health = float("-inf")
+        self.last_overlay = float("-inf")
+        self.completed = False
+
+    def poll(self) -> bool:
+        if self.args.show and cv2.waitKey(1) & 0xFF in (27, ord("q")):
+            raise KeyboardInterrupt
+        now = time.monotonic()
+        if now - self.last_health >= .75:
+            self.arm.check_servo_health()
+            self.last_health = now
+        return False
+
+    def holding_ok(self, tick: int | None = None) -> bool:
+        cfg = self.arm.cfg["gripper_ticks"]
+        bus = self.arm.bus
+        if tick is None:
+            tick = int(bus.read("Present_Position", "gripper", normalize=False))
+        load = load_magnitude(bus.read("Present_Load", "gripper", normalize=False))
+        low, high = cfg["holding_tick_range"]
+        return low <= tick <= high and load >= cfg["min_holding_load"]
+
+    def overlay(self, canvas: np.ndarray, window: str) -> None:
+        if self.args.show:
+            cv2.imshow(window, canvas)
+        now = time.monotonic()
+        if self.args.save_overlay is not None and now - self.last_overlay >= .5:
+            _save_overlay(self.args.save_overlay, canvas)
+            self.last_overlay = now
+
+    def cleanup(self) -> None:
+        if not self.completed:
+            self.arm.hold_current_pose(self.bounds, preserve_gripper_goal=True)
+
+
+def _sample_q(history: deque, stamp: float) -> tuple[np.ndarray, np.ndarray]:
+    a, qa = history[0]
+    for b, qb in list(history)[1:]:
+        dt = max(.001, b-a)
+        qdot = np.deg2rad(qb-qa) / dt
+        if stamp <= b:
+            return qa + np.clip((stamp-a)/dt, 0., 1.)*(qb-qa), qdot
+        a, qa = b, qb
+    return qa, np.zeros(5) if len(history) == 1 else qdot
+
+
+def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305Stream,
+              wrist: WristCameraStream) -> M21StateMachine:
+    machine = _pick_machine(cfg, kin, live.bounds, live.args.track_only, live.poll)
+    tracker = WristBlueTracker(cfg, kin)
+    settings = cfg["state_machine"]
+    history = deque(maxlen=14)
+    obs = None
+    gripper = live.arm.open_gripper_percent()
+    period = 1. / cfg["ibvs"]["control_hz"]
+    holding_stationary = False
+    previous_state = None
+
+    def observe(timeout: float = .01, *, show: bool = True) -> tuple:
+        nonlocal obs
+        try:
+            frame = wrist.read_latest(timeout)
+        except TimeoutError:
+            frame = None
+        before = time.monotonic()
+        pose, _ = live.arm.motor_snapshot()
+        now = time.monotonic()
+        history.append(((before+now)*.5, pose[:5].copy()))
+        _, qdot = _sample_q(history, now)
+        ext = gemini.get_latest_cube()
+        top = machine.z_top_mm if machine.z_top_mm is not None else (
+            ext.top_z_base_mm if ext is not None else None)
+        if obs is not None and now-obs.timestamp_s > settings["wrist_max_age_s"]:
+            tracker.reset()
+            obs = None
+        if frame is not None and top is not None and now-frame.timestamp_s <= settings["wrist_max_age_s"]:
+            stamp = frame.timestamp_s - cfg["wrist_tracker"]["capture_latency_s"]
+            q_image, dq_image = _sample_q(history, stamp)
+            obs = tracker.observe(frame.bgr, frame.timestamp_s, q_image, dq_image, top)
+        if show and frame is not None and (live.args.show or live.args.save_overlay):
+            live.overlay(_annotated_overlay(frame.bgr, frame.fps, kin, pose[:5], top, obs,
+                                            machine.state.name), "M2.1 Wrist")
+        return now, pose, qdot, obs, ext
+
+    while True:
+        cycle = time.monotonic()
+        live.poll()
+        now, pose, qdot, wrist_obs, ext = observe(period * .65)
+        action = machine.step(now, pose[:5], qdot, wrist_obs, ext)
+        if machine.state != previous_state:
+            print(f"M2.1 {machine.state.name}  {machine.last_transition_reason}", flush=True)
+            previous_state = machine.state
+        if action.kind == PickAction.STREAM_JOINTS:
+            def stream_observation_expired() -> bool:
+                t = time.monotonic()
+                return (wrist_obs is None or not 0 <= t-wrist_obs.timestamp_s <= settings["wrist_max_age_s"]
+                        or (machine.state == PickState.IBVS_DESCENT and gemini is not None
+                            and (ext is None or ext.timestamp_s is None
+                                 or not 0 <= t-ext.timestamp_s <= settings["external_max_age_s"])))
+
+            live.poll()
+            if stream_observation_expired():
+                live.arm.hold_current_pose(live.bounds)
+                holding_stationary = True
+            else:
+                try:
+                    live.arm.send_stream_goal(action.q_deg, gripper, live.bounds, actual_pose=pose,
+                                              max_step_deg=action.max_step_deg,
+                                              before_write_cancel=stream_observation_expired)
+                except MotionCanceled:
+                    holding_stationary = True
+                else:
+                    holding_stationary = False
+            if holding_stationary:
+                tracker.reset()
+                history.clear()
+                obs = None
+                machine.controller.reset()
+        elif action.kind == PickAction.SMOOTH_MOVE:
+            target_derived = action.target_source is not None
+            hover_deadline: float | None = None
+
+            def hover_observation_expired() -> bool:
+                return hover_deadline is None or time.monotonic() > hover_deadline
+
+            def cancel_hover() -> bool:
+                nonlocal hover_deadline
+                hover_deadline = None
+                if live.poll():
+                    return True
+                _, _, _, wrist_check, external = observe(.006, show=False)
+                t = time.monotonic()
+                if action.target_source == "external":
+                    source = machine._external(t, external)
+                    if source is None or source.timestamp_s is None:
+                        return True
+                    xy, max_age = source.center_xyz_base_mm[:2], settings["external_max_age_s"]
+                elif action.target_source == "wrist":
+                    source = machine._wrist(t, wrist_check)
+                    if source is None:
+                        return True
+                    xy, max_age = source.center_base_mm[:2], settings["wrist_max_age_s"]
+                else:
+                    return True
+                if (action.target_xy_mm is None
+                        or np.linalg.norm(xy - action.target_xy_mm) > settings["push_shift_mm"]):
+                    return True
+                hover_deadline = source.timestamp_s + max_age
+                return hover_observation_expired()
+
+            live.poll()
+            try:
+                live.arm.move_smooth_to(action.q_deg, gripper, live.bounds, fine=action.fine,
+                                        check_cancel=cancel_hover if target_derived else live.poll,
+                                        before_write_cancel=hover_observation_expired if target_derived else None)
+            except MotionCanceled as error:
+                if not target_derived:
+                    raise
+                machine.complete_action(time.monotonic(), action, False, str(error), interrupted=True)
+                holding_stationary = True
+            else:
+                machine.complete_action(time.monotonic(), action, True)
+                holding_stationary = False
+            tracker.reset()
+            history.clear()
+            obs = None
+        elif action.kind == PickAction.EXECUTE_GRASP:
+            observation_deadline: float | None = None
+
+            def cancel_plunge() -> bool:
+                nonlocal observation_deadline
+                live.poll()
+                t, actual, _, wrist_check, external = observe(.006, show=False)
+                observation_deadline = None
+                if not machine.final_grasp_observation_ok(t, actual[:5], wrist_check, external):
+                    return True
+                source, max_age = ((external, settings["external_max_age_s"]) if machine.require_external
+                                   else (wrist_check, settings["wrist_max_age_s"]))
+                stamp = None if source is None else source.timestamp_s
+                if stamp is None or not 0. <= t-stamp <= max_age:
+                    return True
+                observation_deadline = stamp + max_age
+                return False
+
+            def observation_expired() -> bool:
+                return observation_deadline is None or time.monotonic() > observation_deadline
+
+            try:
+                live.poll()
+                live.arm.move_smooth_to(action.q_deg, gripper, live.bounds, fine=True,
+                                        check_cancel=cancel_plunge, before_write_cancel=observation_expired,
+                                        via_deg=action.via_deg)
+                if cancel_plunge():
+                    raise MotionCanceled("Fresh blue target or alignment lost before grasp")
+                actual, _ = live.arm.motor_snapshot()
+                live.poll()
+                grasped, tick, load = live.arm.close_gripper_and_verify(
+                    actual[:5], live.bounds, check_cancel=live.poll, before_write_cancel=observation_expired)
+            except MotionCanceled as error:
+                machine.complete_action(time.monotonic(), action, False, str(error), interrupted=True)
+            else:
+                print(f"M2.1 grip tick={tick} load={load} holding={grasped}", flush=True)
+                if grasped:
+                    # Retain the achieved grasp orientation for the tool-frame cube geometry.
+                    machine.last_grasp_q_deg = actual[:5].copy()
+                    control = _stack_controller(cfg, kin, live.bounds, machine)
+                    carried = control.blue_pose(actual[:5])
+                    floor = min(cfg["geometry"]["table_z_mm"] - .4,
+                                control.lowest_bottom_z(actual[:5], carried) - .25)
+
+                    def lift_guard(a: np.ndarray, b: np.ndarray) -> None:
+                        kin.check_carried_cube_clearance(
+                            a, b, carried.offset_tool_mm, floor, bounds=live.bounds,
+                            max_step_deg=float(max(abs(b-a))), cube_rotation_tool=carried.rotation_tool_cube)
+
+                    live.poll()
+                    live.arm.move_smooth_to(action.lift_deg, None, live.bounds,
+                                            check_cancel=lambda: live.poll() or not live.holding_ok(),
+                                            z_dir="up", via_deg=action.lift_via_deg, step_guard=lift_guard,
+                                            preserve_gripper_goal=True)
+                machine.complete_action(time.monotonic(), action, grasped)
+            tracker.reset()
+            history.clear()
+            obs = None
+            holding_stationary = False
+        elif action.kind == PickAction.HOLD:
+            if not holding_stationary:
+                live.arm.hold_current_pose(live.bounds)
+                holding_stationary = True
+        elif action.kind == PickAction.DONE:
+            return machine
+        elif action.kind == PickAction.ABORT:
+            raise RuntimeError(action.reason)
+        time.sleep(max(0., period-(time.monotonic()-cycle)))
+
+
+@dataclass(frozen=True)
+class _StackFrame:
+    rgb: np.ndarray
+    stamp: float
+    green: CubePoseEstimate | None
+    blue: CubePoseEstimate | None
+    hand: HandStatus | bool | None
+    q_image: np.ndarray
+    robot_mask: np.ndarray
+    blue_q_image: np.ndarray | None = None
+
+
+class _StackVision:
+    """每个同步帧只做一次 3D 拟合，按帧时间对齐关节反馈。"""
+
+    def __init__(self, cfg: dict, kin: SO101Kinematics, gemini: Gemini305Stream, machine: M22StateMachine,
+                 *, clock: Callable[[], float] | None = None):
+        self.gem, self.kin, self.machine = gemini, kin, machine
+        self._now = time.monotonic if clock is None else clock
+        self.settings = cfg["gemini305"]
+        self.workspace = np.asarray(cfg["geometry"]["workspace_xy_mm"])
+        self.table = cfg["geometry"]["table_z_mm"]
+        self.edge = cfg["m22_stack"]["cube_edge_mm"]
+        self.grasp = cfg["state_machine"]["grasp_depth_mm"]
+        self.static_top = self.table + cfg["m22_stack"]["green_expected_height_mm"]
+        self.K, self.dist, self.T, self.roi = gemini.K, gemini.dist, gemini.T_base_ext, gemini.roi
+        held_top = self.static_top + cfg["m22_stack"]["transit_clearance_mm"] + self.edge + 20.
+        self.held_roi = build_workspace_roi_mask(
+            self.roi.shape, self.K, self.dist, self.T, self.workspace, (self.table, held_top))
+        self.hand_roi = None
+        if machine.hand_guard:
+            self.hand_roi = build_workspace_roi_mask(
+                self.roi.shape, self.K, self.dist, self.T, self.workspace,
+                (self.table, machine.cfg["hand_max_height_base_mm"]))
+        self.history = deque(maxlen=16)
+        self.latest: _StackFrame | None = None
+        self.green_hint: CubePoseEstimate | None = None
+        self.blue_hint: CubePoseEstimate | None = None
+        self.blue_hint_q: np.ndarray | None = None
+        self.released = False
+
+    def observe(self, stamp_q: float, q_deg: np.ndarray) -> _StackFrame | None:
+        self.history.append((stamp_q, q_deg.copy()))
+        data = self.gem.get_latest_frame(max_age_s=self.machine.cfg["external_max_age_s"])
+        if data is None:
+            return None
+        rgb, depth, stamp = data
+        if not self.machine.frame_is_fresh(self._now(), stamp):
+            return None
+        previous = self.latest
+        if previous is not None and previous.stamp == stamp:
+            return previous if self.machine.frame_is_fresh(self._now(), previous.stamp) else None
+        q_image, _ = _sample_q(self.history, stamp)
+        robot = project_fk_exclusion_mask(rgb.shape, self.K, self.dist, self.T, self.kin, q_image, dilate_px=3)
+        common = dict(workspace_xy_mm=self.workspace, erode_px=self.settings["erode_px"], timestamp_s=stamp)
+        green_hint = self.green_hint
+        blue_hint = self.blue_hint
+        controller = self.machine.controller
+        nom = controller.nominal_bottom_offset_tool_mm
+        if blue_hint is not None:
+            old_tool = self.kin.forward_tool(self.blue_hint_q)
+            current_tool = self.kin.forward_tool(q_image)
+            local = old_tool[:3, :3].T @ (blue_hint.center_xyz_base_mm - old_tool[:3, 3])
+            rotation = (None if blue_hint.rotation_base_cube is None else
+                        current_tool[:3, :3] @ old_tool[:3, :3].T @ blue_hint.rotation_base_cube)
+            blue_hint = replace(
+                blue_hint, center_xyz_base_mm=current_tool[:3, 3] + current_tool[:3, :3] @ local,
+                yaw_deg=blue_hint.yaw_deg + self.kin.tool_yaw_deg(q_image) - self.kin.tool_yaw_deg(self.blue_hint_q),
+                rotation_base_cube=rotation)
+        blue = None if self.released else detect_held_blue_cube_rgbd(
+            rgb, depth, self.K, self.dist, self.T, self.held_roi, self.kin, q_image, self.settings["blue_hsv"],
+            cube_edge_mm=self.edge, grasp_depth_mm=self.grasp, expected_tilt_R=controller.model_tilt_rotation(q_image),
+            bottom_offset_tool_mm=nom, max_visual_offset_mm=controller.cfg["max_visual_offset_mm"],
+            ignore_mask=robot, tracking_hint=blue_hint, min_z_mm=self.table+3.,
+            estimate_tilt=self.machine.state == State.RELEASE_AND_RETREAT, **common)
+        green_ignore = robot | color_mask(rgb, self.settings["blue_hsv"], min_saturation=165)
+        locked = self.machine.locked_green
+        green = fit_cube_pose_rgbd(
+            rgb, depth, self.K, self.dist, self.T, self.roi, self.settings["green_hsv"],
+            min_saturation=self.settings["green_min_saturation"], min_z_mm=self.table+8.,
+            cube_edge_mm=self.edge, ignore_mask=green_ignore,
+            fixed_top_z_mm=locked.top_z_mm if locked is not None else None,
+            top_z_tol_mm=self.machine.stack["green_height_tol_mm"], tracking_hint=green_hint,
+            allow_occluded_top=locked is not None, **common)
+        if green is not None:
+            self.green_hint = green
+        if blue is not None:
+            self.blue_hint, self.blue_hint_q = blue, q_image.copy()
+        hand = None
+        if self.hand_roi is not None:
+            guard = robot
+            prediction = blue
+            if prediction is None and not self.released:
+                guard = project_fk_exclusion_mask(rgb.shape, self.K, self.dist, self.T, self.kin, q_image,
+                                                  include_cube_region=True, cube_edge_mm=self.edge)
+            if self.released and locked is not None:
+                prediction = replace(locked, center_xyz_base_mm=locked.center_xyz_base_mm+[0., 0., self.edge])
+            if prediction is not None:
+                up = controller.model_tilt_rotation(q_image) if not self.released else None
+                silhouette, _ = project_cube_silhouette(prediction.center_xyz_base_mm, prediction.yaw_deg,
+                                                         self.K, self.dist, self.T,
+                                                         cube_edge_mm=self.edge, tilt_R=up)
+                dynamic_mask = np.zeros_like(robot)
+                cv2.fillConvexPoly(dynamic_mask, np.rint(silhouette).astype(np.int32), 255)
+                guard = guard | cv2.dilate(dynamic_mask, np.ones((7, 7), np.uint8))
+            top = green.top_z_mm if green is not None else (
+                locked.top_z_mm if locked is not None else self.static_top)
+            guard_cfg = self.machine.cfg
+            hand = detect_hand_intrusion_rgbd(
+                depth, self.K, self.dist, self.T, self.hand_roi, self.workspace, top, guard,
+                min_height_above_green_mm=guard_cfg["hand_min_height_above_green_mm"],
+                max_height_base_mm=guard_cfg["hand_max_height_base_mm"],
+                min_area_px=guard_cfg["hand_min_area_px"]).status
+        blue_q_image = q_image
+        if blue is None and not self.released and self.blue_hint is not None:
+            if stamp-self.blue_hint.timestamp_s <= min(.10, self.machine.cfg["external_max_age_s"]):
+                blue, blue_q_image = self.blue_hint, self.blue_hint_q
+        self.latest = _StackFrame(rgb, stamp, green, blue, hand, q_image, robot, blue_q_image)
+        return self.latest if self.machine.frame_is_fresh(self._now(), stamp) else None
+
+    def overlay(self, frame: _StackFrame) -> np.ndarray:
+        canvas = frame.rgb.copy()
+        for cube, color in ((frame.green, (45, 240, 30)), (frame.blue, (255, 255, 0))):
+            if cube is not None:
+                draw_cube_wireframe(canvas, cube, self.K, self.dist, self.T, color, self.edge)
+        contours, _ = cv2.findContours(frame.robot_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(canvas, contours, -1, (150, 150, 150), 1)
+        command = self.machine.last_command
+        text = self.machine.state.name
+        status = normalize_hand_status(frame.hand)
+        if self.machine.hand_guard and status != "clear":
+            text += "  HAND" if status == "intrusion" else "  DEPTH UNKNOWN"
+        if command is not None:
+            text += (f"  dXY {command.xy_error_mm:.1f} mm  dYaw {command.yaw_error_deg:.1f} deg"
+                     f"  dZ {command.z_error_mm:+.1f} mm")
+        cv2.putText(canvas, text, (16, 26), cv2.FONT_HERSHEY_SIMPLEX, .55, (20, 250, 255), 2)
+        return canvas
+
+
+def _carried_guard(kin: SO101Kinematics, bounds: Bounds, action: StateAction,
+                   floor: float | None = None):
+    carried = action.carried
+    if floor is None:
+        floor = action.floor_z_mm
+
+    def check(a: np.ndarray, b: np.ndarray) -> None:
+        if action.retreat_xy_mm is not None:
+            offset = kin.tcp_offset_mm + carried.offset_tool_mm
+            kin.check_retreat_channel(a, b, offset, action.retreat_xy_mm)
+        kin.check_carried_cube_clearance(a, b, carried.offset_tool_mm, floor, bounds=bounds,
+                                         max_step_deg=float(max(abs(b-a))),
+                                         cube_rotation_tool=carried.rotation_tool_cube)
+    return check
+
+
+def _touchdown_guard(machine: M22StateMachine, frame: _StackFrame | None, now: float, *,
+                     holding_ok: bool, final: bool = False) -> bool:
+    blue = frame.blue if frame is not None else None
+    fresh_blue = (blue is not None and blue.timestamp_s == frame.stamp
+                  and machine.frame_is_fresh(now, blue.timestamp_s))
+    blue_q = (frame.q_image if frame.blue_q_image is None else frame.blue_q_image) if fresh_blue else None
+    control = machine.controller
+    if fresh_blue:
+        control.observe_blue(blue_q, blue, machine.nominal_dt)
+    else:
+        control.observe_blue(np.zeros(5), None, machine.nominal_dt)
+    if (frame is None or not fresh_blue or not control.visual_available
+            or frame.green is None or frame.green.timestamp_s != frame.stamp
+            or not machine.release_guard_ok(now, frame.green, holding_ok=holding_ok,
+                                            hand_intrusion=frame.hand, frame_timestamp_s=frame.stamp)):
+        return False
+    return machine.release_pose_ok(frame.green, blue, final=final)
+
+
+def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _StackVision,
+                        action: StateAction) -> None:
+    arm, bounds, kin = live.arm, live.bounds, machine.kin
+    release_started = False
+    opening_written = False
+    holding_lost = False
+    last_valid_stamp: float | None = None
+    touchdown = action.kind == ActionType.EXECUTE_RELEASE
+
+    def sample(*, opening_guard: bool = False) -> tuple[_StackFrame | None, float, np.ndarray]:
+        nonlocal holding_lost, release_started, last_valid_stamp
+        live.poll()
+        before = time.monotonic()
+        actual, ticks = arm.motor_snapshot()
+        if (opening_guard and opening_written
+                and ticks["gripper"] > arm.cfg["gripper_ticks"]["holding_tick_range"][1]):
+            # 反馈已越过持物窗口，开爪已经发生，此后只执行释放后的守卫。
+            release_started = vision.released = True
+        frame = vision.observe((before + time.monotonic())*.5, actual[:5])
+        if not release_started:
+            holding_lost = not live.holding_ok(ticks["gripper"])
+        now = time.monotonic()
+        if frame is not None and not machine.frame_is_fresh(now, frame.stamp):
+            frame = None
+        last_valid_stamp = None if frame is None else frame.stamp
+        machine.update_hand(now, None if frame is None else frame.hand, None if frame is None else frame.stamp)
+        return frame, now, actual
+
+    def observation_expired() -> bool:
+        return last_valid_stamp is None or not machine.frame_is_fresh(time.monotonic(), last_valid_stamp)
+
+    def guard() -> bool:
+        frame, now, _ = sample()
+        if not release_started and touchdown:
+            return not _touchdown_guard(machine, frame, now, holding_ok=not holding_lost)
+        if action.retreat_xy_mm is not None:
+            return (holding_lost or frame is None
+                    or (machine.hand_guard and (normalize_hand_status(frame.hand) != "clear"
+                                                or machine._hand_active)))
+        if frame is None or not machine._clear(now):
+            return True
+        if release_started:
+            return machine.hand_guard and normalize_hand_status(frame.hand) != "clear"
+        return holding_lost or machine._shifted(machine.fresh_green(now, frame.green), machine.locked_green)
+
+    def guard_opening() -> bool:
+        frame, now, _ = sample(opening_guard=True)
+        if release_started:
+            return frame is None or not machine._clear(now)
+        return not _touchdown_guard(machine, frame, now, holding_ok=not holding_lost, final=True)
+
+    def wait_for_post_release_clear() -> None:
+        """暂停空爪，持续核验清场后从实测姿态重新规划余下分段。"""
+        arm.hold_current_pose(bounds)
+        blocked_since = time.monotonic()
+        while True:
+            frame, now, _ = sample()
+            status = normalize_hand_status(None if frame is None else frame.hand)
+            if frame is not None and (not machine.hand_guard or status == "clear"):
+                if machine._clear(now):
+                    return
+                blocked_since = now
+            elif now-blocked_since > 2.5:
+                raise MotionCanceled("Workspace intrusion or unavailable depth persisted after release")
+            time.sleep(.02)
+
+    def post_release_move(q: np.ndarray, gripper: float | None, step_guard, *,
+                          fine: bool = False, z_dir: str | None = None) -> None:
+        while True:
+            live.poll()
+            try:
+                arm.move_smooth_to(q, gripper, bounds, fine=fine, z_dir=z_dir,
+                                   check_cancel=guard, before_write_cancel=observation_expired, step_guard=step_guard)
+                return
+            except MotionCanceled:
+                wait_for_post_release_clear()
+
+    try:
+        if not touchdown:
+            for q, floor in zip((*action.via_deg, action.q_deg), action.path_floors_mm, strict=True):
+                live.poll()
+                arm.move_smooth_to(q, None, bounds, check_cancel=guard,
+                                   before_write_cancel=observation_expired,
+                                   step_guard=_carried_guard(kin, bounds, action, floor),
+                                   preserve_gripper_goal=True)
+        else:
+            step_guard = _carried_guard(kin, bounds, action)
+            live.poll()
+            arm.move_smooth_to(action.q_deg, None, bounds, fine=True, check_cancel=guard,
+                               before_write_cancel=observation_expired,
+                               via_deg=action.via_deg, step_guard=step_guard, preserve_gripper_goal=True)
+            frame, now, actual = sample()
+            if not _touchdown_guard(machine, frame, now, holding_ok=not holding_lost, final=True):
+                raise MotionCanceled("Live paired touchdown pose, holding load or clear-depth guard failed")
+            opening = arm.open_gripper_percent()
+            initial_tick = arm.motor_snapshot()[1]["gripper"]
+
+            def remember_opening(tick: int) -> None:
+                nonlocal opening_written
+                opening_written |= tick > initial_tick
+
+            live.poll()
+            try:
+                arm.move_smooth_to(actual[:5], opening, bounds, fine=True,
+                                   check_cancel=guard_opening, before_write_cancel=observation_expired,
+                                   step_guard=step_guard,
+                                   preserve_gripper_goal=True, on_gripper_write=remember_opening)
+            except MotionCanceled:
+                if opening_written and not release_started:
+                    sample(opening_guard=True)
+                if not release_started:
+                    raise
+                wait_for_post_release_clear()
+                post_release_move(actual[:5], opening, step_guard, fine=True)
+            _, ticks = arm.motor_snapshot()
+            if not opening_written:
+                raise MotionCanceled("Gripper opening write was never issued")
+            if ticks["gripper"] <= arm.cfg["gripper_ticks"]["holding_tick_range"][1]:
+                raise RuntimeError("Gripper release unconfirmed; feedback remained within holding_tick_range")
+            release_started = vision.released = True
+            until = time.monotonic() + machine.cfg["release_settle_s"]
+            while time.monotonic() < until:
+                if guard():
+                    wait_for_post_release_clear()
+                    until = time.monotonic() + machine.cfg["release_settle_s"]
+                time.sleep(.02)
+
+            def empty_guard(floor: float):
+                def check(a: np.ndarray, b: np.ndarray) -> None:
+                    kin.check_empty_retreat_step(
+                        a, b, action.stack_xy_mm, action.stack_yaw_deg, floor,
+                        bounds=bounds, max_step_deg=float(max(abs(b-a))))
+                return check
+
+            extraction_guard = empty_guard(action.extraction_floor_z_mm)
+            for q in action.retreat_deg:
+                post_release_move(q, None, extraction_guard, fine=True, z_dir=None)
+            post_release_move(action.home_deg, None, empty_guard(action.stack_top_z_mm))
+    except MotionCanceled as error:
+        machine.complete_action(time.monotonic(), action, False, str(error),
+                                interrupted=not holding_lost, released=release_started)
+    else:
+        machine.complete_action(time.monotonic(), action, True)
+
+
+def _validate_live_hand_guard(cfg: dict, args: argparse.Namespace) -> None:
+    if not (getattr(args, "pick_only", False) or getattr(args, "dry_run", False)) and (
+            args.disable_hand_guard or not cfg["m22_stack"]["state_machine"]["hand_intrusion_enabled"]):
+        raise ValueError("M2.2 live motion requires the depth hand guard")
+
+
+def _run_stack(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305Stream,
+               pick: M21StateMachine | None) -> int:
+    _validate_live_hand_guard(cfg, live.args)
+    controller = _stack_controller(cfg, kin, live.bounds, pick)
+    machine = M22StateMachine(cfg, kin, controller, track_only=live.args.track_only,
+                              disable_hand_guard=live.args.disable_hand_guard, poll_fn=live.poll)
+    vision = _StackVision(cfg, kin, gemini, machine)
+    prev_pose = None
+    prev_time = None
+    prev_state = None
+    hold = False
+    shown_warning = False
+    while True:
+        cycle = time.monotonic()
+        live.poll()
+        before = time.monotonic()
+        actual, ticks = live.arm.motor_snapshot()
+        stamp = (before + time.monotonic())*.5
+        q = actual[:5]
+        qdot = np.zeros(5) if prev_pose is None else np.deg2rad(q-prev_pose)/max(.001, stamp-prev_time)
+        prev_pose, prev_time = q.copy(), stamp
+        frame = vision.observe(stamp, q)
+        holding = live.holding_ok(ticks["gripper"]) if machine.state != State.DONE else True
+        action = machine.step(
+            time.monotonic(), q, qdot, None if frame is None else frame.green,
+            None if frame is None else frame.blue, holding, None if frame is None else frame.hand,
+            frame_timestamp_s=None if frame is None else frame.stamp,
+            blue_q_deg=None if frame is None else (
+                frame.q_image if frame.blue_q_image is None else frame.blue_q_image))
+        if machine.state != prev_state:
+            print(f"M2.2 {machine.state.name}  {machine.last_transition_reason}", flush=True)
+            prev_state = machine.state
+        if machine.place_tilt_warning and not shown_warning:
+            print(f"放置法向 / Cube normal tilt {machine.actual_place_cube_tilt_deg:g}° exceeds configured warning.")
+            shown_warning = True
+        if frame is not None and (live.args.show or live.args.save_overlay):
+            live.overlay(vision.overlay(frame), "M2.2 Gemini 305")
+        if action.kind == ActionType.STREAM_JOINTS:
+            live.poll()
+            oldest_stamp = None
+            if frame is not None:
+                oldest_stamp = frame.stamp
+                for estimate in (frame.blue, frame.green):
+                    if estimate is not None and estimate.timestamp_s is not None:
+                        oldest_stamp = min(oldest_stamp, estimate.timestamp_s)
+            dispatched = time.monotonic()
+            if not machine.frame_is_fresh(dispatched, oldest_stamp):
+                machine.update_hand(dispatched, None, None)
+                controller.reset()
+                live.arm.hold_current_pose(live.bounds, preserve_gripper_goal=True)
+                hold = True
+            else:
+                try:
+                    live.arm.send_stream_goal(
+                        action.q_deg, None, live.bounds, actual_pose=actual,
+                        step_guard=_carried_guard(kin, live.bounds, action),
+                        max_step_deg=action.command.max_step_deg,
+                        before_write_cancel=lambda: not machine.frame_is_fresh(time.monotonic(), oldest_stamp),
+                        preserve_gripper_goal=True)
+                except MotionCanceled:
+                    machine.update_hand(time.monotonic(), None, None)
+                    machine.controller.reset()
+                    hold = True
+                else:
+                    hold = False
+        elif action.kind in (ActionType.SMOOTH_MOVE, ActionType.EXECUTE_RELEASE):
+            _execute_stack_move(live, machine, vision, action)
+            hold = False
+            prev_pose = None
+        elif action.kind == ActionType.HOLD:
+            if not hold:
+                live.arm.hold_current_pose(live.bounds, preserve_gripper_goal=True)
+                hold = True
+        elif action.kind == ActionType.ABORT:
+            raise RuntimeError(action.reason)
+        elif action.kind == ActionType.DONE:
+            live.completed = True
+            break
+        time.sleep(max(0., machine.nominal_dt-(time.monotonic()-cycle)))
+    frames = []
+    deadline = time.monotonic() + max(3., 2.*machine.cfg["verify_frames"]/gemini.fps)
+    last = time.monotonic()
+    while len(frames) < machine.cfg["verify_frames"] and time.monotonic() < deadline:
+        live.poll()
+        frame = gemini.get_latest_frame()
+        if frame is not None and frame[2] > last:
+            frames.append(frame)
+            last = frame[2]
+        time.sleep(.01)
+    report = verify_stacked_cubes_rgbd(frames, gemini.K, gemini.dist, gemini.T_base_ext, gemini.roi,
+                                      cfg, locked_green=machine.locked_green)
+    result = asdict(report)
+    result["captured_frames"] = len(frames)
+    result["passed"] &= len(frames) == machine.cfg["verify_frames"]
+    print("叠放验收 / Stack verification  " + json.dumps(result, allow_nan=False))
+    if live.args.report_json is not None:
+        live.args.report_json.parent.mkdir(parents=True, exist_ok=True)
+        live.args.report_json.write_text(json.dumps(result, indent=2, allow_nan=False)+"\n", encoding="utf-8")
+    return 0 if result["passed"] else 1
+
+
+def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
+    _validate_live_hand_guard(cfg, args)
+    if args.save_overlay is not None:
+        args.save_overlay.parent.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as cleanup:
+        if args.show:
+            cleanup.callback(cv2.destroyAllWindows)
+        gemini = Gemini305Stream(cfg, args.sdk_path)
+        cleanup.callback(gemini.close)
+        gemini.start()
+        print(f"Gemini 裸桌自检 / Bare-table check  {gemini.plane_report}")
+        wrist = None
+        if not args.m22_only:
+            wrist = WristCameraStream(cfg["camera"], tuple(cfg["image_size"]), cfg["camera_fourcc"])
+            cleanup.callback(wrist.close)
+            wrist.start()
+            for _ in range(cfg["camera_warmup_frames"]):
+                wrist.read_latest()
+        arm = SO101ServoBus(cfg, kin)
+        arm.connect()
+        cleanup.callback(arm.disconnect)
+        bounds = arm.read_joint_bounds()
+        live = _LiveArm(arm, bounds, args)
+        actual, ticks = arm.motor_snapshot()
+        kin.check_step_safety(actual[:5], actual[:5], bounds=bounds)
+        live.poll()
+        if args.m22_only and not live.holding_ok(ticks["gripper"]):
+            raise RuntimeError("M2.2 only requires a verified, already-held blue cube")
+        arm.configure_servo_mode(cfg["motion"]["acceleration"], preserve_gripper_goal=args.m22_only)
+        cleanup.callback(live.cleanup)
+        pick = None if wrist is None else _run_pick(cfg, kin, live, gemini, wrist)
+        if args.pick_only:
+            live.completed = True
+            return 0
+        return _run_stack(cfg, kin, live, gemini, pick)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _arguments(argv)
+    try:
+        cv2.setNumThreads(1)
+        cfg = load_config(args.config)
+        if not args.dry_run:
+            _validate_live_hand_guard(cfg, args)
+        kin = SO101Kinematics(cfg)
+        if args.dry_run:
+            _dry_run(cfg, kin, pick_only=args.pick_only)
+            return 0
+        if args.show:
+            _preflight_highgui()
+
+        def terminate(_signal, _frame) -> None:
+            raise KeyboardInterrupt
+
+        previous = signal.signal(signal.SIGTERM, terminate)
+        try:
+            return _run_live(cfg, kin, args)
+        finally:
+            signal.signal(signal.SIGTERM, previous)
+    except KeyboardInterrupt:
+        return 130
+    except Exception as error:
+        message = str(error)
+        notes = [note for note in getattr(error, "__notes__", ()) if note not in message]
+        detail = f"{message} | {'; '.join(notes)}" if notes else message
+        print(f"Task 2 停止 / stopped. {detail}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

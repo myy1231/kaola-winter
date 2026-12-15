@@ -1,0 +1,655 @@
+"""SO-101 舵机位置控制，负责 LeRobot 角度与 tick 换算、写入护栏和抓取负载核验。"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from itertools import product
+import time
+
+import numpy as np
+
+from .kinematics import Bounds, JOINTS, MOTORS, SO101Kinematics
+
+
+class MotionCanceled(RuntimeError):
+    """观测或操作员守卫请求取消当前运动或闭爪。"""
+
+
+SMOOTH_FEEDBACK_LIMIT_DEG = 4.5
+
+
+def minimum_jerk_samples(start: np.ndarray, target: np.ndarray, limits: np.ndarray, *,
+                         via: tuple[np.ndarray, ...] = ()) -> Iterator[np.ndarray]:
+    """为分段直线路径按 Minimum-Jerk 时间律生成设定点，遵守各轴单步上限。
+
+    起点、终点、可选途经点和步长统一使用前五轴 deg、夹爪开度百分比。
+    """
+    path = np.vstack((start, *via, target))
+    spans = np.diff(path, axis=0)
+    # 五次时间多项式的最大归一化斜率为 1.875，据此按最长分段选步数。
+    steps = max(1, int(np.ceil(1.875 * len(spans) * np.max(abs(spans) / limits))))
+    for index in range(1, steps + 1):
+        u = index / steps
+        progress = u ** 3 * (10 + u * (-15 + 6 * u)) * len(spans)
+        segment = min(int(progress), len(spans) - 1)
+        yield path[segment] + (progress - segment) * spans[segment]
+
+
+def load_magnitude(raw_load: int) -> int:
+    """把 LeRobot 有符号读数或 STS3215 原始符号位编码转为负载幅值。"""
+    if raw_load < 0:
+        return -raw_load
+    return raw_load & 0x3FF
+
+
+class SO101ServoBus:
+    """执行状态机的关节指令，核对校准、实际反馈、量化路径及舵机健康状态。"""
+
+    def __init__(self, cfg: dict, kin: SO101Kinematics):
+        self.cfg = cfg
+        self.kin = kin
+        self.robot = None
+        self._last_sent_q: np.ndarray | None = None
+        self._last_sent_gripper: float | None = None
+
+    @property
+    def bus(self):
+        if self.robot is None:
+            raise RuntimeError("Servo bus is disconnected")
+        return self.robot.bus
+
+    def connect(self) -> None:
+        """连接配置指定的从臂串口并校验 EEPROM，失败时断开并保留力矩。"""
+        if self.robot is not None:
+            raise RuntimeError("Servo bus is already connected")
+        self._last_sent_q = None
+        self._last_sent_gripper = None
+        from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
+
+        self.robot = SO101Follower(SO101FollowerConfig(
+            port=self.cfg["port"], id=self.cfg["robot_id"], use_degrees=True,
+            disable_torque_on_disconnect=False,
+        ))
+        try:
+            if not self.robot.calibration:
+                raise RuntimeError(f"LeRobot calibration missing at {self.robot.calibration_fpath}")
+            # 直接连接底层总线，避免高层连接入口触发交互校准或改写配置。
+            self.bus.connect()
+            self.read_joint_bounds()
+        except BaseException:
+            self.disconnect()
+            raise
+
+    def disconnect(self, disable_torque: bool = False) -> None:
+        """释放串口连接，保持当前舵机力矩设置。"""
+        if disable_torque:
+            raise ValueError("M2.1 disconnect requires retained torque")
+        try:
+            if self.robot is not None and self.bus.is_connected:
+                self.bus.disconnect(disable_torque=False)
+        finally:
+            self.robot = None
+            self._last_sent_q = None
+            self._last_sent_gripper = None
+
+    def read_joint_bounds(self) -> Bounds:
+        """核对六舵机的 EEPROM 与本地校准，返回前五轴有效角度下、上限（deg）。
+
+        ID、零位偏置和 tick 行程须一致。角度行程与 URDF、项目限位及 F5 线缆范围取交集。
+        """
+        saved = self.bus.calibration
+        live = self.bus.read_calibration()
+        if set(saved) != set(MOTORS) or set(live) != set(MOTORS):
+            raise ValueError("Complete EEPROM and local calibration required for six motors")
+        limits = []
+        for motor in MOTORS:
+            actual, local = live[motor], saved[motor]
+            spec = self.bus.motors[motor]
+            max_tick = self.bus.model_resolution_table[spec.model] - 1
+            if (actual.id != spec.id or actual.id != local.id
+                    or actual.homing_offset != local.homing_offset
+                    or (actual.range_min, actual.range_max) != (local.range_min, local.range_max)
+                    or not 0 <= actual.range_min < actual.range_max <= max_tick):
+                raise ValueError(f"{motor} EEPROM calibration does not match the local robot")
+            if motor in JOINTS:
+                if spec.norm_mode.value != "degrees":
+                    raise ValueError(f"{motor} is not in LeRobot degrees mode")
+                # LeRobot 的 degrees 模式以行程中点为零，故硬件界限为半行程对应的角度。
+                half_range = (actual.range_max - actual.range_min) * 0.5 * 360.0 / max_tick
+                limits.append((-half_range, half_range))
+        return self.kin.joint_bounds(tuple(np.asarray(limits).T))
+
+    def _check_ticks(self, ticks: dict[str, int]) -> None:
+        """核对原始位置 tick 是否落在对应舵机的校准行程。"""
+        for name, value in ticks.items():
+            spec = self.bus.calibration[name]
+            if not spec.range_min <= value <= spec.range_max:
+                raise ValueError(f"{name} raw position is outside the calibrated tick range")
+
+    def _decode(self, ticks: dict[str, int]) -> np.ndarray:
+        """按电机顺序解码 tick，手臂输出 deg，夹爪输出开度百分比。"""
+        ids = {name: self.bus.motors[name].id for name in MOTORS}
+        result = self.bus._normalize({ids[name]: value for name, value in ticks.items()})
+        return np.asarray([result[ids[name]] for name in MOTORS if name in ticks], dtype=float)
+
+    def open_gripper_percent(self) -> float:
+        """把标定张爪位置 open_tick 转为总线接口使用的开度百分比。"""
+        ticks = {"gripper": int(self.cfg["gripper_ticks"]["open_tick"])}
+        self._check_ticks(ticks)
+        return float(self._decode(ticks)[0])
+
+    def motor_snapshot(self) -> tuple[np.ndarray, dict[str, int]]:
+        """同步读取并验证六轴位置，返回解码反馈和原始 tick 字典。"""
+        ticks = self.bus.sync_read("Present_Position", normalize=False)
+        self._check_ticks(ticks)
+        if set(ticks) != set(MOTORS):
+            raise RuntimeError("Incomplete six-motor position readback")
+        return self._decode(ticks), ticks
+
+    def check_servo_health(self) -> None:
+        """检查状态码、温度（°C）和臂轴负载幅值，超限即报错。
+
+        主循环每隔 0.75 s 触发巡检。前五轴的过载阈值独立于夹爪持物阈值。
+        """
+        for motor in MOTORS:
+            status = self.bus.read("Status", motor, normalize=False)
+            temp = self.bus.read("Present_Temperature", motor, normalize=False)
+            if status != 0 or temp >= 55:
+                raise RuntimeError(f"{motor} reports status {status}, temperature {temp}°C")
+            load = load_magnitude(self.bus.read("Present_Load", motor, normalize=False))
+            if motor in JOINTS and load >= 550:
+                raise RuntimeError(f"{motor} load {load} exceeds the arm limit")
+
+    def _gripper_preload_valid(self, ticks: dict[str, int], *, raise_on_comm_error: bool = False) -> bool:
+        """同时确认力矩、持物窗口、负载和闭合方向的目标。"""
+        try:
+            powered = self.bus.read("Torque_Enable", "gripper", normalize=False)
+            present = ticks["gripper"]
+            goal = int(self.bus.read("Goal_Position", "gripper", normalize=False))
+            load = load_magnitude(int(self.bus.read("Present_Load", "gripper", normalize=False)))
+            self._check_ticks({"gripper": goal})
+        except OSError:
+            if raise_on_comm_error:
+                raise
+            return False
+        except (ValueError, RuntimeError, KeyError, TypeError):
+            return False
+        cfg = self.cfg["gripper_ticks"]
+        low, high = cfg["holding_tick_range"]
+        return (powered == 1 and low <= present <= high and load >= cfg["min_holding_load"]
+                and cfg["close_goal_tick"]-12 <= goal <= present)
+
+    @staticmethod
+    def _check_goal_readback(expected: dict[str, int], readback: dict[str, int], context: str) -> None:
+        for motor, target in expected.items():
+            value = readback.get(motor)
+            if value is None or int(value) != target:
+                raise RuntimeError(
+                    f"{context} Goal_Position readback mismatch on {motor}: expected {target}, got {value}")
+
+    def configure_servo_mode(self, acceleration: int = 45, *, preserve_gripper_goal: bool = False) -> None:
+        """在当前位置安全、健康和力矩状态核验通过后设置位置模式。
+
+        acceleration 为舵机寄存器值。先写当前位置 tick 作目标，再启用未上力矩的轴。
+        """
+        if not 10 <= acceleration <= 100:
+            raise ValueError("Servo acceleration must be in [10, 100]")
+        current, ticks = self.motor_snapshot()
+        self.kin.check_step_safety(current[:5], current[:5])
+        self.check_servo_health()
+        powered = {m: bool(self.bus.read("Torque_Enable", m, normalize=False)) for m in MOTORS}
+        if any(powered[m] for m in JOINTS) and not all(powered[m] for m in JOINTS):
+            raise RuntimeError("Mixed arm torque state. Support the arm and check the motors.")
+        mode = {m: self.bus.read("Operating_Mode", m, normalize=False) for m in MOTORS}
+        if any(powered[m] and mode[m] != 0 for m in MOTORS):
+            raise RuntimeError("Cannot set position mode while a motor is powered in another mode")
+        if preserve_gripper_goal and not self._gripper_preload_valid(ticks):
+            raise RuntimeError("Gripper goal and feedback do not confirm a closing preload")
+        motors = JOINTS if preserve_gripper_goal else MOTORS
+        for motor in motors:
+            if mode[motor] != 0:
+                self.bus.write("Operating_Mode", motor, 0)
+            self.bus.write("Acceleration", motor, acceleration)
+        self.bus.write("Torque_Limit", "gripper", self.cfg["gripper_ticks"]["close_torque_limit"])
+        latest, latest_ticks = self.motor_snapshot()
+        self.kin.check_step_safety(latest[:5], latest[:5])
+        max_drift = self.cfg["motion"]["fast_step_deg"]
+        max_gripper_drift = self.cfg["motion"]["gripper_step"]
+        if (float(np.max(abs(latest[:5] - current[:5]))) > max_drift
+                or (not preserve_gripper_goal and abs(latest[-1] - current[-1]) > max_gripper_drift)
+                or (preserve_gripper_goal and not self._gripper_preload_valid(latest_ticks))):
+            raise RuntimeError("Arm or gripper position drifted excessively during servo initialization")
+        # 以读回位置作为第一条指令，避免刚上力矩便追向遗留目标。
+        expected = {m: latest_ticks[m] for m in motors}
+        self.bus.sync_write("Goal_Position", expected, normalize=False)
+        goal_readback = self.bus.sync_read("Goal_Position", normalize=False)
+        self._check_goal_readback(expected, goal_readback, "Startup")
+        drift_error = "Arm or gripper drifted after startup Goal_Position write before torque enable"
+        try:
+            confirm_pose, confirm_ticks = self.motor_snapshot()
+            self.kin.check_step_safety(confirm_pose[:5], confirm_pose[:5])
+        except ValueError as err:
+            raise RuntimeError(drift_error) from err
+        if (float(np.max(abs(confirm_pose[:5] - latest[:5]))) > max_drift
+                or float(np.max(abs(confirm_pose[:5] - current[:5]))) > max_drift
+                or (not preserve_gripper_goal and (
+                    abs(confirm_pose[-1] - latest[-1]) > max_gripper_drift
+                    or abs(confirm_pose[-1] - current[-1]) > max_gripper_drift))
+                or (preserve_gripper_goal and not self._gripper_preload_valid(confirm_ticks))):
+            raise RuntimeError(drift_error)
+
+        enabled_axes = [m for m in MOTORS if powered[m]]
+        failed_motor: str | None = None
+        try:
+            for motor in motors:
+                if not powered[motor]:
+                    # 上力矩前逐轴复核当前位置，避免前序轴使能期间待使能轴发生漂移。
+                    live_tick = int(self.bus.read("Present_Position", motor, normalize=False))
+                    self._check_ticks({motor: live_tick})
+                    live_val = float(self._decode({motor: live_tick})[0])
+                    ref_val = float(self._decode({motor: expected[motor]})[0])
+                    limit = max_drift if motor in JOINTS else max_gripper_drift
+                    if abs(live_val - ref_val) > limit:
+                        raise RuntimeError(f"{motor} drifted by {abs(live_val - ref_val):.2f} before torque enable")
+                    failed_motor = motor
+                    self.bus.write("Torque_Enable", motor, 1)
+                    failed_motor = None
+                    enabled_axes.append(motor)
+        except BaseException as err:
+            uncertain: list[str] = []
+            if failed_motor is not None:
+                try:
+                    if bool(self.bus.read("Torque_Enable", failed_motor, normalize=False)):
+                        enabled_axes.append(failed_motor)
+                except BaseException:
+                    uncertain.append(failed_motor)
+            if not enabled_axes and not uncertain:
+                raise
+            hold_note = ""
+            try:
+                # 仅访问确认有力矩的轴，保留持物夹爪的闭合预载。
+                hold_ticks = {m: int(self.bus.read("Present_Position", m, normalize=False))
+                              for m in dict.fromkeys(enabled_axes)
+                              if not (preserve_gripper_goal and m == "gripper")}
+                if hold_ticks:
+                    self._check_ticks(hold_ticks)
+                    self.bus.sync_write("Goal_Position", hold_ticks, normalize=False)
+                    hold_readback = {m: self.bus.read("Goal_Position", m, normalize=False) for m in hold_ticks}
+                    self._check_goal_readback(hold_ticks, hold_readback, "Partial torque-enable hold")
+                if preserve_gripper_goal:
+                    gripper_tick = int(self.bus.read("Present_Position", "gripper", normalize=False))
+                    if not self._gripper_preload_valid({"gripper": gripper_tick}, raise_on_comm_error=True):
+                        raise RuntimeError("Gripper preload could not be verified")
+            except BaseException as hold_error:
+                hold_note = f" Hold verification failed: {hold_error!r}."
+            uncertain_note = f" Potentially energized axis (status unknown): {uncertain}." if uncertain else ""
+            failure = RuntimeError(
+                f"Partial servo torque-enable failure on {motor}; "
+                f"retained powered axes: {sorted(set(enabled_axes))}.{uncertain_note}{hold_note} "
+                f"Support the arm manually before power-off.")
+            if hold_note:
+                failure.add_note(hold_note.strip())
+            raise failure from err
+
+    def _quantized_goal(self, q_deg: np.ndarray, gripper: float | None, actual_q: np.ndarray,
+                        bounds: Bounds, reference_q: np.ndarray, max_step: float,
+                        max_feedback_step: float, *,
+                        step_guard: Callable[[np.ndarray, np.ndarray], None] | None = None,
+                        gripper_limits: tuple[float, float] | None = None,
+                        ) -> tuple[np.ndarray, dict]:
+        """在相邻 tick 候选中选出最接近期望的安全组合，返回解码角度和写入 tick。"""
+        goal = np.asarray(q_deg, dtype=float)
+        self.kin.check_step_safety(reference_q, goal, bounds=bounds, max_step_deg=max_step)
+        if np.max(abs(goal - actual_q)) > max_feedback_step + 1e-8:
+            raise ValueError(f"Goal differs from feedback by more than {max_feedback_step:g}°")
+        ids = {name: self.bus.motors[name].id for name in MOTORS}
+        values = dict(zip(JOINTS, goal, strict=True))
+        if gripper is not None:
+            if not 0 <= gripper <= 100:
+                raise ValueError("Gripper opening must be in [0, 100]")
+            values["gripper"] = gripper
+        encoded = self.bus._unnormalize({ids[name]: float(value) for name, value in values.items()})
+        ticks = {name: encoded[ids[name]] for name in values}
+        if gripper is not None:
+            spec = self.bus.calibration["gripper"]
+            base = ticks["gripper"]
+            adjacent = [tick for tick in (base, base + 1) if spec.range_min <= tick <= spec.range_max]
+            if gripper_limits is not None:
+                low, high = gripper_limits
+                adjacent = [tick for tick in adjacent if low-1e-8 <= self._decode({"gripper": tick})[0] <= high+1e-8]
+            if not adjacent:
+                raise ValueError("No calibrated gripper tick inside the opening step")
+            ticks["gripper"] = min(adjacent, key=lambda tick: abs(self._decode({"gripper": tick})[0] - gripper))
+        encoded_actual = self.bus._unnormalize(
+            {ids[name]: float(angle) for name, angle in zip(JOINTS, actual_q, strict=True)})
+        # LeRobot 会截断浮点结果。加入最接近实测角度的 tick，以便亚 tick 步长可以原位保持。
+        choices = []
+        for index, name in enumerate(JOINTS):
+            tick = ticks[name]
+            spec = self.bus.calibration[name]
+            base = encoded_actual[ids[name]]
+            measured_ticks = (max(spec.range_min, min(spec.range_max, t)) for t in (base, base + 1))
+            actual_tick = min(measured_ticks, key=lambda t: abs(self._decode({name: t})[0] - actual_q[index]))
+            options = []
+            for candidate in dict.fromkeys((tick, tick + 1, actual_tick)):
+                if spec.range_min <= candidate <= spec.range_max:
+                    angle = self._decode({name: candidate})[0]
+                    if (bounds[0][index] <= angle <= bounds[1][index]
+                            and abs(angle - reference_q[index]) <= max_step + 1e-8
+                            and abs(angle - actual_q[index]) <= max_feedback_step + 1e-8):
+                        options.append((candidate, angle, (angle - goal[index]) ** 2))
+            choices.append(options)
+        for combination in sorted(product(*choices), key=lambda row: sum(v[2] for v in row)):
+            decoded = np.array([v[1] for v in combination])
+            try:
+                self.kin.check_step_safety(actual_q, decoded, bounds=bounds, max_step_deg=max_feedback_step)
+                if step_guard is not None:
+                    step_guard(actual_q, decoded)
+            except ValueError:
+                continue
+            ticks.update({name: v[0] for name, v in zip(JOINTS, combination, strict=True)})
+            self._check_ticks(ticks)
+            return decoded, ticks
+        raise ValueError("No adjacent tick goal satisfies pose and step limits")
+
+    def _gravity_goal(self, target: np.ndarray, z_dir: str | None, limit_deg: float) -> np.ndarray:
+        """把方向相关的重力静差前馈（tick）换成受限的目标角补偿（deg）。"""
+        ff = self.cfg["gravity_feedforward_ticks"].get(z_dir)
+        if ff is None:
+            return target
+        # 上行和下行时摩擦方向不同，分别使用 up/down 实测静差，按约定从目标角扣除。
+        return target - np.clip(np.asarray(ff) * 360 / 4095, -limit_deg, limit_deg)
+
+    def send_stream_goal(self, q_deg: np.ndarray, gripper_opening: float | None, bounds: Bounds,
+                         actual_pose: np.ndarray | None = None, z_dir: str | None = None, *,
+                         step_guard: Callable[[np.ndarray, np.ndarray], None] | None = None,
+                         max_step_deg: float | None = None,
+                         before_write_cancel: Callable[[], bool] | None = None,
+                         preserve_gripper_goal: bool = False) -> np.ndarray:
+        """将一帧伺服目标量化后同步写入，返回实际发出的五轴角度（deg）。
+
+        可复用本周期反馈，前五轴为 deg，夹爪开度为百分比，None 时保持其目标。
+        步长同时约束实测反馈和上一条已写指令。写入前取消时按实测位置冻结。
+        """
+        requested_limit = self.kin.max_step_deg if max_step_deg is None else float(max_step_deg)
+        limit = min(self.kin.max_step_deg, requested_limit)
+        if not np.isfinite(requested_limit) or not np.isfinite(limit) or limit <= 0.:
+            raise ValueError("Streaming step limit must be finite and positive")
+        actual = self.motor_snapshot()[0] if actual_pose is None else np.asarray(actual_pose)
+        grip_limits = None
+        if gripper_opening is not None:
+            if not np.isfinite(gripper_opening) or not 0 <= gripper_opening <= 100:
+                raise ValueError("Gripper opening must be in [0, 100]")
+            step = self.cfg["motion"]["gripper_step"]
+            low, high = max(0., actual[-1]-step), min(100., actual[-1]+step)
+            if self._last_sent_gripper is not None:
+                low, high = max(low, self._last_sent_gripper-step), min(high, self._last_sent_gripper+step)
+                if low > high:
+                    raise ValueError("Measured and last-sent gripper streaming step limits do not overlap")
+            grip_limits = (low, high)
+            gripper_opening = float(np.clip(gripper_opening, low, high))
+        measured = actual[:5]
+        target = np.asarray(q_deg, dtype=float)
+        self.kin.check_step_safety(measured, target, bounds=bounds, max_step_deg=limit)
+        previous = measured if self._last_sent_q is None else self._last_sent_q
+        # 双参考交集同时约束指令跳变和舵机跟随偏差，尤其适用于目标突然反向时。
+        low = np.maximum.reduce((bounds[0], measured - limit, previous - limit))
+        high = np.minimum.reduce((bounds[1], measured + limit, previous + limit))
+        if np.any(low > high):
+            raise ValueError("Measured and last-sent streaming step limits do not overlap")
+        safe_target = np.clip(target, low, high)
+        # 前馈只能在安全交集内生效，补偿后找不到合法 tick 时回退到原目标。
+        corrected = np.clip(self._gravity_goal(target, z_dir, 0.2), low, high)
+        hold_target = np.clip(measured, low, high)
+        candidates = (corrected, safe_target) if step_guard is None else (
+            corrected, safe_target, (safe_target + hold_target)*.5, hold_target)
+        # 窄净空通道内可能没有贴近期望的 tick，依次尝试半步和实测保持位。
+        error = None
+        previous_candidate = None
+        for candidate in candidates:
+            if previous_candidate is not None and np.array_equal(candidate, previous_candidate):
+                continue
+            previous_candidate = candidate
+            try:
+                result, ticks = self._quantized_goal(candidate, gripper_opening, measured, bounds,
+                                                     previous, limit, limit, step_guard=step_guard,
+                                                     gripper_limits=grip_limits)
+                break
+            except ValueError as failure:
+                error = failure
+        else:
+            raise error
+        if before_write_cancel is not None and before_write_cancel():
+            error = MotionCanceled("Observation expired before stream Goal_Position write")
+            self._freeze_after_error(bounds, error, preserve_gripper_goal=preserve_gripper_goal)
+            raise error
+        self.bus.sync_write("Goal_Position", ticks, normalize=False)
+        self._last_sent_q = result.copy()
+        if "gripper" in ticks:
+            self._last_sent_gripper = float(self._decode({"gripper": ticks["gripper"]})[0])
+        return result
+
+    def move_smooth_to(self, q_target_deg: np.ndarray, gripper_opening: float | None, bounds: Bounds,
+                       *, fine: bool = False, check_cancel: Callable[[], bool] | None = None,
+                       before_write_cancel: Callable[[], bool] | None = None,
+                       z_dir: str | None = None, via_deg: tuple[np.ndarray, ...] = (),
+                       step_guard: Callable[[np.ndarray, np.ndarray], None] | None = None,
+                       preserve_gripper_goal: bool = False,
+                       on_gripper_write: Callable[[int], None] | None = None) -> None:
+        """按 Minimum-Jerk 时间律执行悬停、恢复、下探或抬升的分段轨迹。
+
+        目标、途经点及关节限位用 deg，夹爪开度用百分比。fine 选精细步长和
+        稳定门限，z_dir 可选方向相关重力静差前馈。到位后返回，取消或异常时尝试保力矩冻结。
+        """
+        self._last_sent_q = None
+        self._last_sent_gripper = None
+        start, initial_ticks = self.motor_snapshot()
+        motion = self.cfg["motion"]
+        max_step = motion["fine_step_deg"] if fine else motion["fast_step_deg"]
+        # 轨迹名义步长预留一格编码器 tick，为相邻指令的量化误差留空间。
+        quantization = max(360 / (self.bus.model_resolution_table[self.bus.motors[m].model] - 1)
+                           for m in JOINTS)
+        target = np.r_[q_target_deg, start[-1] if gripper_opening is None else gripper_opening]
+        count = len(via_deg) + 1
+        via = tuple(np.r_[q, start[-1] + i / count * (target[-1] - start[-1])]
+                    for i, q in enumerate(via_deg, 1))
+        path = (start, *via, target)
+        # 运动前筛掉穿越桌面净空或工作区边界的分段，再按发送周期细分。
+        for a, b in zip(path, path[1:]):
+            self.kin.check_step_safety(a[:5], b[:5], bounds=bounds,
+                                       max_step_deg=max(1.0, float(np.max(abs(b[:5] - a[:5])))))
+            if step_guard is not None:
+                step_guard(a[:5], b[:5])
+        limits = np.r_[np.full(5, max_step - quantization), motion["gripper_step"]]
+        sent = start[:5]
+        dt = 1.0 / motion["control_hz"]
+        tolerance = motion["fine_settle_deg" if fine else "transit_settle_deg"]
+        correction_limit = motion["gravity_feedforward_limit_deg"]
+        gripper_has_moved = False
+
+        try:
+            for reference in minimum_jerk_samples(start, target, limits, via=via):
+                stamp = time.monotonic()
+                if check_cancel is not None and check_cancel():
+                    raise MotionCanceled("Guard canceled smooth motion")
+                actual, _ = self.motor_snapshot()
+                grip = None if gripper_opening is None else float(reference[-1])
+                intended = reference[:5]
+                # 反馈与轨迹的偏差过大时停止推进，避免对滞后或受阻的舵机继续叠加位移。
+                if np.max(abs(actual[:5] - intended)) > SMOOTH_FEEDBACK_LIMIT_DEG:
+                    raise RuntimeError("Smooth move goal diverged from feedback by more than 4.5°")
+                margin = max_step - quantization / 2
+                corrected = np.clip(self._gravity_goal(intended, z_dir, correction_limit),
+                                    np.maximum(bounds[0], sent - margin), np.minimum(bounds[1], sent + margin))
+                try:
+                    sent, ticks = self._quantized_goal(corrected, grip, actual[:5], bounds, sent,
+                                                       max_step, SMOOTH_FEEDBACK_LIMIT_DEG, step_guard=step_guard)
+                except ValueError:
+                    if np.array_equal(corrected, intended):
+                        raise
+                    sent, ticks = self._quantized_goal(intended, grip, actual[:5], bounds, sent,
+                                                       max_step, SMOOTH_FEEDBACK_LIMIT_DEG, step_guard=step_guard)
+                if (on_gripper_write is not None and not gripper_has_moved
+                        and ticks.get("gripper") == initial_ticks["gripper"]):
+                    # 首个量化步等于实测位置时，保持原闭爪预载直到真正开始开爪。
+                    ticks.pop("gripper")
+                if before_write_cancel is not None and before_write_cancel():
+                    raise MotionCanceled("Observation expired before Goal_Position write")
+                self.bus.sync_write("Goal_Position", ticks, normalize=False)
+                if on_gripper_write is not None and "gripper" in ticks:
+                    gripper_has_moved = True
+                    on_gripper_write(ticks["gripper"])
+                time.sleep(max(0.0, dt - (time.monotonic() - stamp)))
+
+            needed = motion["precise_settle_frames" if fine else "transit_settle_frames"]
+            # 连续多帧满足腕臂关节和夹爪的到位容差后才回报完成。
+            seen = 0
+            prev_actual = None
+            trimming = False
+            nominal_ff = self._gravity_goal(target[:5], z_dir, correction_limit) - target[:5]
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                if check_cancel is not None and check_cancel():
+                    raise MotionCanceled("Guard canceled smooth-motion settling")
+                actual, _ = self.motor_snapshot()
+                self.kin.check_step_safety(actual[:5], actual[:5], bounds=bounds)
+                if step_guard is not None:
+                    step_guard(actual[:5], actual[:5])
+                if np.max(abs(actual[:5] - sent)) > SMOOTH_FEEDBACK_LIMIT_DEG:
+                    raise RuntimeError("Smooth move feedback diverged during settling")
+                error = float(np.max(abs(actual[:5]-target[:5])))
+                stable = prev_actual is not None and np.max(abs(actual[:5]-prev_actual)) < .15
+                prev_actual = actual[:5].copy()
+                if z_dir is not None and stable and (error > tolerance or trimming and error > .25):
+                    # 静止反馈估计需要保留的补偿。补偿只可向零收窄，每周期复核量化步。
+                    required_ff = np.clip(sent-actual[:5], np.minimum(0., nominal_ff),
+                                          np.maximum(0., nominal_ff))
+                    margin = max_step-quantization/2
+                    corrected = np.clip(target[:5]+required_ff,
+                                        np.maximum(bounds[0], sent-margin),
+                                        np.minimum(bounds[1], sent+margin))
+                    if np.max(abs(corrected-sent)) >= quantization/2:
+                        sent, ticks = self._quantized_goal(
+                            corrected, None, actual[:5], bounds, sent, max_step,
+                            SMOOTH_FEEDBACK_LIMIT_DEG, step_guard=step_guard)
+                        if before_write_cancel is not None and before_write_cancel():
+                            raise MotionCanceled("Observation expired before Goal_Position write")
+                        self.bus.sync_write("Goal_Position", ticks, normalize=False)
+                        trimming = True
+                        seen = 0
+                        time.sleep(dt)
+                        continue
+                arrived = error <= tolerance
+                opened = gripper_opening is None or abs(actual[-1] - gripper_opening) <= 2.0
+                seen = seen + 1 if arrived and opened else 0
+                if seen >= needed:
+                    return
+                time.sleep(dt)
+            raise RuntimeError("Smooth move failed to settle")
+        except BaseException as error:
+            self._freeze_after_error(bounds, error, preserve_gripper_goal=preserve_gripper_goal)
+            raise
+
+    def _freeze_after_error(self, bounds: Bounds, error: BaseException, *,
+                            preserve_gripper_goal: bool = False) -> None:
+        try:
+            self.hold_current_pose(bounds, preserve_gripper_goal=preserve_gripper_goal)
+        except Exception as hold_error:
+            raise RuntimeError(f"Six-motor freeze failed after {error}: {hold_error}") from hold_error
+
+    def close_gripper_and_verify(self, q_hold_deg: np.ndarray, bounds: Bounds, *,
+                                 check_cancel: Callable[[], bool] | None = None,
+                                 before_write_cancel: Callable[[], bool] | None = None) -> tuple[bool, int, int]:
+        """保持前五轴在抓取姿态（deg），逐步闭爪并核验持物。
+
+        夹爪使用原始 tick 目标和舵机负载幅值。返回持物成功标志、末次位置
+        （tick）及负载幅值，守卫触发或通信出错时尝试冻结六轴。
+        """
+        cfg = self.cfg["gripper_ticks"]
+        goal_tick = int(cfg["close_goal_tick"])
+        low, high = cfg["holding_tick_range"]
+        confirm = int(cfg.get("holding_confirm_frames", 4))
+        try:
+            if check_cancel is not None and check_cancel():
+                raise MotionCanceled("Guard canceled gripper closure")
+            pose, ticks = self.motor_snapshot()
+            self.send_stream_goal(q_hold_deg, None, bounds, actual_pose=pose,
+                                  before_write_cancel=before_write_cancel)
+            self._check_ticks({"gripper": goal_tick})
+            calibration = self.bus.calibration["gripper"]
+            step = int((calibration.range_max - calibration.range_min) * self.cfg["motion"]["gripper_step"] / 100)
+            step = min(16, max(1, step))
+            command = ticks["gripper"]
+            # 限力并逐 tick 小步逼近闭合目标，降低单侧活动指突然推块的冲击。
+            self.bus.write("Torque_Limit", "gripper", int(cfg["close_torque_limit"]))
+            count = 0
+            deadline = time.monotonic() + 1.8
+            tick, load = command, 0
+            closing_started = False
+            while time.monotonic() < deadline:
+                stamp = time.monotonic()
+                if check_cancel is not None and check_cancel():
+                    raise MotionCanceled("Guard canceled gripper closure")
+                if command != goal_tick:
+                    command += int(np.clip(goal_tick - command, -step, step))
+                    # 开始闭爪后允许目标被遮挡，继续按负载与位置核验。
+                    if not closing_started and before_write_cancel is not None and before_write_cancel():
+                        raise MotionCanceled("Observation expired before Goal_Position write")
+                    self.bus.sync_write("Goal_Position", {"gripper": command}, normalize=False)
+                    closing_started = True
+                tick = int(self.bus.read("Present_Position", "gripper", normalize=False))
+                load = load_magnitude(self.bus.read("Present_Load", "gripper", normalize=False))
+                self._check_ticks({"gripper": tick})
+                # 持物位置窗口与连续负载门限共同排除空夹和瞬时接触尖峰。
+                loaded = low <= tick <= high and load >= cfg["min_holding_load"]
+                count = count + 1 if loaded else 0
+                if command == goal_tick and (count >= confirm or tick < low):
+                    return count >= confirm, tick, load
+                time.sleep(max(0.0, 0.025 - (time.monotonic() - stamp)))
+            return False, tick, load
+        except BaseException as error:
+            self._freeze_after_error(bounds, error)
+            raise
+
+    def hold_current_pose(self, bounds: Bounds, *, preserve_gripper_goal: bool = False) -> None:
+        """同步写回六轴的实测 tick，将当前位置设为保持目标并回读核验。"""
+        # 几何护栏触发时仍允许按原始反馈冻结，避免因当前姿态越界而无法停住。
+        self._last_sent_q = None
+        self._last_sent_gripper = None
+        pose, ticks = self.motor_snapshot()
+        if not np.isfinite(pose).all():
+            raise ValueError("Cannot hold invalid motor feedback")
+        preload_comm_error: OSError | None = None
+        if preserve_gripper_goal:
+            try:
+                preserve = self._gripper_preload_valid(ticks, raise_on_comm_error=True)
+            except OSError as comm_error:
+                # 通信异常时禁止覆写原有夹爪闭合预载，先冻结前五轴再升级为不可恢复故障。
+                preserve = True
+                preload_comm_error = comm_error
+        else:
+            preserve = False
+        motors = JOINTS if preserve else MOTORS
+        expected = {name: ticks[name] for name in motors}
+        try:
+            self.bus.sync_write("Goal_Position", expected, normalize=False)
+            goal_readback = self.bus.sync_read("Goal_Position", normalize=False)
+        except OSError as comm_error:
+            raise RuntimeError(f"Hold Goal_Position bus communication failed: {comm_error}") from comm_error
+        self._check_goal_readback(expected, goal_readback, "Hold")
+        if preload_comm_error is not None:
+            raise RuntimeError(
+                f"Gripper preload verification failed during hold (arm frozen, gripper goal preserved): "
+                f"{preload_comm_error}") from preload_comm_error
+        if preserve:
+            if "gripper" in goal_readback:
+                goal = int(goal_readback["gripper"])
+                if not (self.cfg["gripper_ticks"]["close_goal_tick"] - 12 <= goal <= ticks["gripper"]):
+                    raise RuntimeError("Hold Goal_Position readback invalidated the gripper preload")
+            try:
+                post_gripper_tick = int(self.bus.read("Present_Position", "gripper", normalize=False))
+                self._check_ticks({"gripper": post_gripper_tick})
+                if not self._gripper_preload_valid({"gripper": post_gripper_tick}, raise_on_comm_error=True):
+                    raise RuntimeError("Hold preserved gripper preload lost torque, load or grip position")
+            except (OSError, ValueError) as comm_error:
+                raise RuntimeError(f"Hold post-write gripper preload check failed: {comm_error}") from comm_error

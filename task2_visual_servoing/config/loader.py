@@ -1,0 +1,186 @@
+"""加载 Task 2 独立配置，校验运动学、腕部相机和 Gemini 封板数据的共同口径。"""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+CONFIG_DIR = Path(__file__).resolve().parent
+_SPEED_LIMITS = {"control_hz": 60., "track_speed_deg_s": 60., "descent_speed_deg_s": 40.,
+                 "max_accel_deg_s2": 400., "descent_speed_mm_s": 40.}
+
+
+def _validate_motion(motion: dict) -> None:
+    _number(motion["control_hz"], "motion.control_hz", 1e-9, 60.)
+    _number(motion["fast_step_deg"], "motion.fast_step_deg", 1e-9, 2.)
+    _number(motion["fine_step_deg"], "motion.fine_step_deg", 1e-9, motion["fast_step_deg"])
+    _number(motion["fast_step_deg"]*motion["control_hz"], "motion fast speed (deg/s)", 1e-9, 80.)
+    _number(motion["gripper_step"], "motion.gripper_step", 1e-9, 5.)
+    _number(motion["acceleration"], "motion.acceleration", 10., 100.)
+    _number(motion["gravity_feedforward_limit_deg"], "motion.gravity_feedforward_limit_deg", 1e-9, 3.)
+
+
+def _number(value: Any, name: str, low: float = 0, high: float = math.inf) -> None:
+    if type(value) not in (float, int) or not math.isfinite(value) or not low <= value <= high:
+        raise ValueError(f"Invalid {name}: {value!r}")
+
+
+def _validate_gripper(gripper: dict) -> None:
+    if not isinstance(gripper, dict):
+        raise ValueError("Invalid gripper_ticks")
+    holding = gripper.get("holding_tick_range")
+    if not isinstance(holding, list) or len(holding) != 2:
+        raise ValueError("Invalid gripper_ticks.holding_tick_range")
+    close, opened = gripper.get("close_goal_tick"), gripper.get("open_tick")
+    low, high = holding
+    for name, tick in (("close_goal_tick", close), ("open_tick", opened),
+                       ("holding_tick_range[0]", low), ("holding_tick_range[1]", high)):
+        if type(tick) is not int or not 0 <= tick <= 4095:
+            raise ValueError(f"Invalid gripper_ticks.{name}: {tick!r}")
+    if not close < low < high or opened < high + 20:
+        raise ValueError("Invalid gripper_ticks ordering or 20-tick opening clearance")
+    # Older configurations use the servo's sealed four-frame confirmation.
+    for name, value, maximum in (
+        ("close_torque_limit", gripper.get("close_torque_limit"), 1000),
+        ("min_holding_load", gripper.get("min_holding_load"), 4095),
+        ("holding_confirm_frames", gripper.get("holding_confirm_frames", 4), math.inf),
+    ):
+        if type(value) is not int or not 1 <= value <= maximum:
+            raise ValueError(f"Invalid gripper_ticks.{name}: {value!r}")
+
+
+def _validate_hsv(ranges: list, name: str) -> None:
+    if not isinstance(ranges, list) or not ranges:
+        raise ValueError(f"{name} requires HSV ranges")
+    for pair in ranges:
+        if (not isinstance(pair, list) or len(pair) != 2
+                or any(not isinstance(row, list) or len(row) != 3 for row in pair)):
+            raise ValueError(f"Invalid {name} range")
+        for low, high, maximum in zip(*pair, (179, 255, 255), strict=True):
+            if type(low) is not int or type(high) is not int or not 0 <= low <= high <= maximum:
+                raise ValueError(f"Invalid {name} channel range")
+
+
+def _validate_stack(cfg: dict, table_z_mm: float) -> None:
+    """校验双闭环数值、候选角顺序和净空门限。"""
+    fields = {
+        "stack": ("cube_edge_mm pick_grasp_tilt_deg pick_grasp_tilt_fallbacks_deg green_expected_height_mm "
+                  "green_height_tol_mm green_lock_frames hover_clearance_mm transit_clearance_mm "
+                  "pre_release_clearance_mm contact_clearance_mm retreat_clearance_mm hover_tilt_candidates_deg "
+                  "place_tilt_candidates_deg place_tilt_warn_deg"),
+        "pbvs": ("control_hz k_xy k_z k_tilt k_yaw xy_deadband_mm yaw_deadband_deg damping weights "
+                 "track_speed_deg_s descent_speed_deg_s max_accel_deg_s2 output_tau_s workspace_margin_mm "
+                 "workspace_guard_mm roll_brake_deg max_visual_offset_mm max_visual_yaw_offset_deg "
+                 "grasp_offset_tau_s"),
+        "state_machine": ("settle_xy_mm settle_yaw_deg settle_z_mm settle_s final_settle_s descent_speed_mm_s "
+                          "descent_max_xy_mm descent_max_yaw_deg target_shift_abort_mm target_yaw_abort_deg "
+                          "hand_intrusion_enabled hand_min_height_above_green_mm hand_max_height_base_mm "
+                          "hand_min_area_px hand_trigger_frames hand_clear_s external_max_age_s "
+                          "min_green_confidence min_blue_confidence release_settle_s timeout_s verify_frames "
+                          "verify_max_xy_mm verify_max_yaw_deg verify_height_tol_mm"),
+    }
+    count_limits = {"hand_min_area_px": 2000, "hand_trigger_frames": 10}
+    for name, keys in fields.items():
+        section = cfg if name == "stack" else cfg.get(name)
+        if not isinstance(section, dict):
+            raise ValueError(f"Missing or invalid M2.2 {name}")
+        for key in keys.split():
+            if key not in section:
+                raise ValueError(f"Missing m22_stack.{key}")
+            value = section[key]
+            if key == "weights" or key.endswith(("candidates_deg", "fallbacks_deg")):
+                if not isinstance(value, list) or not value or (key == "weights" and len(value) != 5):
+                    raise ValueError(f"Invalid m22_stack.{key}")
+                for item in value:
+                    _number(item, key, 1e-9 if key == "weights" else 0,
+                            math.inf if key == "weights" else 25)
+                if key != "weights" and value != sorted(set(value)):
+                    raise ValueError(f"{key} must be strictly increasing")
+            elif key.endswith("_frames") or key == "hand_min_area_px":
+                if type(value) is not int or not 1 <= value <= count_limits.get(key, math.inf):
+                    raise ValueError(f"Invalid m22_stack.{key}")
+            elif key == "hand_intrusion_enabled":
+                if type(value) is not bool:
+                    raise ValueError(f"Invalid m22_stack.{key}")
+            else:
+                is_tilt = "tilt" in key and key.endswith("_deg")
+                _number(value, key, 0 if is_tilt else 1e-9,
+                        25 if is_tilt else 1 if "confidence" in key else _SPEED_LIMITS.get(key, math.inf))
+
+    sm = cfg["state_machine"]
+    expected_green_top = table_z_mm + cfg["green_expected_height_mm"]
+    min_hand_height = sm["hand_min_height_above_green_mm"]
+    _number(min_hand_height, "hand_min_height_above_green_mm", 1e-9, 100.)
+    _number(sm["hand_max_height_base_mm"], "hand_max_height_base_mm",
+            expected_green_top + min_hand_height + 40.)
+
+    if not (0 < cfg["contact_clearance_mm"] < cfg["pre_release_clearance_mm"]
+            < cfg["hover_clearance_mm"] < cfg["transit_clearance_mm"]):
+        raise ValueError("M2.2 clearances must increase from contact to transit")
+    if (cfg["retreat_clearance_mm"] < cfg["hover_clearance_mm"]
+            or cfg["pick_grasp_tilt_fallbacks_deg"][0] <= cfg["pick_grasp_tilt_deg"]
+            or cfg["pbvs"]["workspace_guard_mm"] >= cfg["pbvs"]["workspace_margin_mm"]):
+        raise ValueError("Invalid M2.2 retreat, grasp fallback or workspace guard")
+
+
+def load_config(path: str | Path | None = None) -> dict[str, Any]:
+    """读取默认或自定义 JSON，返回含绝对资源路径和已展开标定数据的字典。
+
+    URDF、两相机标定和净空包络的相对路径均以本模块的 config 目录为基准。
+    """
+    config_path = CONFIG_DIR / "task2.json" if path is None else Path(path).expanduser()
+    cfg = json.loads(config_path.read_text(encoding="utf-8"))
+    defaults = cfg if path is None else json.loads((CONFIG_DIR / "task2.json").read_text(encoding="utf-8"))
+    geometry, gemini = cfg["geometry"], cfg["gemini305"]
+    _validate_motion(cfg["motion"])
+    _validate_gripper(cfg.get("gripper_ticks"))
+    for key in ("green_hsv", "green_min_saturation", "cube_edge_mm", "offline_camera_models"):
+        gemini.setdefault(key, defaults["gemini305"][key])
+    cfg.setdefault("m22_stack", defaults["m22_stack"])
+    tilt = cfg["state_machine"].get("grasp_tilt_deg")
+    if tilt is not None:
+        _number(tilt, "grasp_tilt_deg", 0, 25)
+    for key in ("blue_hsv", "green_hsv"):
+        _validate_hsv(gemini[key], key)
+    if any(max(blue[0][0], green[0][0]) <= min(blue[1][0], green[1][0])
+           for blue in gemini["blue_hsv"] for green in gemini["green_hsv"]):
+        raise ValueError("Gemini blue_hsv and green_hsv hue intervals overlap")
+    for group in (cfg["motion"], cfg["ibvs"], cfg["state_machine"]):
+        for name, maximum in _SPEED_LIMITS.items():
+            if name in group:
+                _number(group[name], name, 1e-9, maximum)
+    if type(gemini["green_min_saturation"]) is not int:
+        raise ValueError("green_min_saturation requires an integer")
+    _number(gemini["green_min_saturation"], "green_min_saturation", 0, 255)
+    _number(gemini["cube_edge_mm"], "cube_edge_mm", 1)
+    _validate_stack(cfg["m22_stack"], geometry["table_z_mm"])
+    if (gemini["cube_edge_mm"] != cfg["m22_stack"]["cube_edge_mm"]
+            or not 0 < cfg["state_machine"]["grasp_depth_mm"] < gemini["cube_edge_mm"]):
+        raise ValueError("Gemini and stacking cube geometry disagree")
+    for section, key in (
+        (geometry, "urdf_file"),
+        (geometry, "camera_file"),
+        (geometry, "clearance_envelope_file"),
+        (gemini, "calibration_file"),
+    ):
+        section[key] = str((CONFIG_DIR / section[key]).resolve())
+    geometry["camera"] = json.loads(Path(geometry["camera_file"]).read_text(encoding="utf-8"))
+    gemini["calibration"] = json.loads(Path(gemini["calibration_file"]).read_text(encoding="utf-8"))
+    # 像素标定只适用于对应分辨率，两路 3D 观测也须共享 base 桌高与工作区（mm）。
+    if cfg["image_size"] != geometry["camera"]["image_size"]:
+        raise ValueError("Wrist stream size must match wrist camera calibration")
+    calibration = gemini["calibration"]
+    if (calibration["workspace_xy_mm"] != geometry["workspace_xy_mm"]
+            or calibration["table_z_mm"] != geometry["table_z_mm"]):
+        raise ValueError("Gemini and robot workspace/table calibration disagree")
+    # 只允许已有封板深度校正的档位，并检查起始脏帧与曝光预热门槛。
+    if gemini["profile"] not in ([848, 530, 30], [1280, 800, 30]):
+        raise ValueError("Gemini requires a calibrated 848x530 or 1280x800 profile at 30 Hz")
+    if gemini["valid_depth_ratio"] < 0.75 or not 1.0 <= gemini["ae_warmup_s"] <= 2.0:
+        raise ValueError("Gemini startup requires >=75% valid depth and 1–2 s AE/AWB warmup")
+    roll_low, roll_high = cfg["wrist_roll_safe_deg"]
+    if not -150.0 <= roll_low < roll_high <= -25.0:
+        raise ValueError("Wrist-roll limits exceed the sealed cable-safe range")
+    return cfg
