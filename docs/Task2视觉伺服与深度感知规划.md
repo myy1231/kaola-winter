@@ -85,6 +85,12 @@ Task 2 旨在将系统从 Task 1 的 **“静态开环规划 + 悬停精修（Lo
   - 6 姿 240 角点未叠桌高前纯 RGB 3D 一致度（vs 腕部链）：逐姿均值 **`0.35–0.70 mm`**、最大 **`1.20 mm`**；平放桌高补偿 `+4.13 mm`（`T_base_ext == T_base_ext_stage1`，`tcp_anchor.applied=false`）；
   - 双档位 1 参数视差零点深度校正覆盖 `369.4–491.6 mm`，在 `250–300 mm` 悬停外推中均单调缩短读数（旧机位归档见 [session-20261208-233300/tcp_anchor_report.md](../outputs/gemini305-eval/session-20261208-233300/07_tcp_anchor/tcp_anchor_report.md)，其中已论证单侧夹爪闭爪造成 `3.21–5.46 mm` 非对称形变，不可用于污染 `T_base_ext`）。
 
+### 2026-12-18 WSL2 双设备连接复验（实机）
+
+- 从臂 CH343（`1a86:55d3`，当次 BUSID `3-1`）与 Gemini 305（`2bc5:0840`，当次 BUSID `2-2`）原为 `Shared`。分别执行 `usbipd attach --wsl --hardware-id <VID:PID>` 后，Windows 显示两台设备均为 `Attached`，WSL2 出现 `/dev/ttyACM0`，相机 USB 链路速率为 `5000 Mbit/s`。
+- 使用 `config/local.json` 配合 `kaola_arm.follower.session`，以 `1,000,000 baud` 连续三次同步读取 `Present_Position`（`normalize=False`）。ID 1–6 每轮均返回 `[2024, 829, 3082, 2788, 1019, 1537]` tick。未下发运动指令，力矩状态未改变。
+- 在 WSL2 中用 `pyorbbecsdk2==2.1.3` 以 `Default` 预设开启 `848×530 @ 30 fps` 的 MJPG 彩色与 Y16 深度双流，预热 `2 s` 后锁定 AE/AWB，按 `SW_TD1` 对齐并丢弃原始有效深度低于 `75%` 的帧。预热后收到 `60` 对连续帧，实测 `30.18 fps` 且无帧被拒绝，原始、对齐后有效深度比例的中值分别为 `95.57%`、`92.52%`。退出时已恢复 AE/AWB。此轮验证了该档位的短时取流，长时间稳定性仍待压测。
+
 ### Task 2 感知与伺服实现避坑要点
 
 1. **深度预处理与档位纪律**：所有绝对 3D 反投影必须先按分辨率套用 $z_{\text{true}} = \frac{1}{1/z_{\text{meas}} + c}$，从对应档位的 `disparity_shift_c_inv_mm` 读取 $c$（两档参数不可混用）。当前封板 `1280×800` 的 $c$ 为 `4.893967540972266e-05 mm⁻¹`（等效 `0.549 px`，6 姿 LOOCV **`0.733 mm`**），`848×530` 的 $c$ 为 `5.3088636869254325e-05 mm⁻¹`（等效 `0.394 px`，6 姿 LOOCV **`0.944 mm`**）。统一使用 `Default` 预设 + `SW_TD1` 对齐，禁用 `Close Range Default`；开流后必须丢弃整图有效深度占比 `< 75%` 的起始脏帧；正式取流建议串联 SDK v2 `Threshold` + `Noise Removal` + 轻度 `Spatial` 滤波（动态伺服避免强 `Temporal`，谨慎用 `Hole Filling`）。**深度校正参数 $c$ 仅允许使用高纹理、深度测量正常的刚性参照面（黑白棋盘格内区）拟合，严禁将纯色无纹理物块纳入拟合；蓝块数据仅作独立验收测试。**
