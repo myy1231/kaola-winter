@@ -5,7 +5,7 @@ import inspect
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 
 import numpy as np
 
@@ -72,6 +72,69 @@ class EncoderTestCase(unittest.TestCase):
 
 
 class ServoGravityTrimTest(EncoderTestCase):
+    def test_auto_scales_each_axis_by_torque_and_motion_direction(self):
+        bus, arm, start = self.encoder()
+        table = self.cfg["gravity_feedforward_ticks"]
+        for delta, torque, ticks in (
+            ((-3., 2.), (.6, .352), (table["up"][1], table["down"][2])),
+            ((2., -3.), (.2225, .088), (.5*table["down"][1], .25*table["up"][2])),
+            ((-3., -3.), (-.2, 0.), (0., 0.)),
+            ((-.25, .25), (.6, .6), (0., 0.)),
+        ):
+            target = start + np.r_[0., delta, 0., 0.]
+            with self.subTest(delta=delta), patch.object(
+                    self.kin, "gravity_torques_nm", return_value=np.r_[0., torque, 0., 0.]) as gravity:
+                goal = arm._gravity_goal(target, "auto", 4., start=start)
+                np.testing.assert_allclose(gravity.call_args.args[0], target*self.kin.sign + self.kin.offset)
+                np.testing.assert_allclose(goal, target - np.r_[0., ticks, 0., 0.]*bus.degrees_per_tick)
+        self.assertIs(arm._gravity_goal(target, "auto", 4.), target)
+        with patch.dict(table, {"down": table["down"]}, clear=True):
+            self.assertIs(arm._gravity_goal(target, "auto", 4., start=start), target)
+
+    def test_preload_goal_bound_is_independent_of_tracking_limit(self):
+        _, arm, start = self.encoder()
+        self.assertEqual(servo_bus.PRELOAD_GOAL_TOL_DEG, 3.5)
+        sent = start + [0., -3.5, 0., 0., 0.]
+        np.testing.assert_array_equal(arm._preload_origin((sent, start), start, self.bounds), sent)
+        stale = start + [0., -4., 0., 0., 0.]
+        arm._last_settled_goal = (stale, start)
+        self.assertIsNone(arm._preload_origin(arm._last_settled_goal, start, self.bounds))
+        self.assertFalse(arm._hold_settled_preload(start, start, self.bounds, None))
+
+    def test_motion_events_timing_and_labeled_settling_errors(self):
+        bus, _, start = self.encoder(frozen=True)
+        records = []
+        arm = servo_bus.SO101ServoBus(self.cfg, self.kin, motion_logger=records.append)
+        arm.robot = SimpleNamespace(bus=bus)
+        times = []
+
+        def guard():
+            times.append(self.now)
+            self.advance(.005)
+            return False
+
+        arm.move_smooth_to(start, None, self.bounds, label="hover", check_cancel=guard)
+        np.testing.assert_allclose(np.diff(times), 1 / self.cfg["motion"]["control_hz"])
+        self.assertEqual(list(dict.fromkeys(row["event"] for row in records)),
+                         ["smooth_start", "smooth_moving", "smooth_settling", "smooth_done"])
+        self.assertTrue(all(row["label"] == "hover" for row in records))
+        self.assertEqual(records[-1]["sent"], start.round(2).tolist())
+        arm.send_stream_goal(start, None, self.bounds)
+        self.assertEqual(records[-1]["event"], "stream")
+        with self.assertRaisesRegex(RuntimeError, "hover.*failed to settle.*shoulder_pan.*target=.*"
+                                                  "sent=.*trim_steps=.*gripper_error="):
+            arm.move_smooth_to(start + [3., 0., 0., 0., 0.], None, self.bounds, label="hover")
+        self.assertEqual(records[-1]["event"], "freeze")
+
+        def drift_on_settle():
+            if records[-1]["event"] == "smooth_moving":
+                bus.position["shoulder_pan"] += 100
+            return False
+
+        with self.assertRaisesRegex(RuntimeError, "lift.*feedback diverged during settling.*shoulder_pan.*"
+                                                  "actual=.*sent=.*trim_steps=.*elapsed="):
+            arm.move_smooth_to(start, None, self.bounds, label="lift", check_cancel=drift_on_settle)
+
     def test_feedforward_keeps_legacy_and_selects_per_axis_with_via(self):
         for z_dir, delta, loaded_directions in (
             ("down", [0, -3, -1, 0, 0], ("up", "up")),
@@ -207,6 +270,180 @@ class ServoGravityTrimTest(EncoderTestCase):
 
 class ServoSafetyHardeningTest(EncoderTestCase):
     """Task 1 已验证的五项安全与平滑升级在 Task 2 伺服总线上的离线回归。"""
+
+    def test_frozen_descent_to_touchdown_keeps_every_command_within_fine_step(self):
+        bus, arm, measured = self.encoder(frozen=True)
+        limit = self.cfg["motion"]["fine_step_deg"]
+        for _ in range(8):
+            previous = arm.send_stream_goal(measured + [0., 4., 0., 0., 0.], None, self.bounds,
+                                            max_step_deg=.45)
+        self.assertGreater(previous[1] - measured[1], 3.)
+        arm.move_smooth_to(measured, None, self.bounds, fine=True, label="M2.2 touchdown")
+        np.testing.assert_array_equal(self.origins[-1][:5], previous)
+        commands = np.vstack([measured, self.commands(bus, arm)])
+        self.assertLessEqual(np.max(abs(np.diff(commands, axis=0))), limit)
+        np.testing.assert_allclose(commands[-1], measured, atol=bus.degrees_per_tick)
+        self.assertIsNone(arm._last_sent_q)
+
+    def test_stream_to_smooth_freezes_when_continuous_start_is_unsafe(self):
+        for failure, message in (("stall", "shoulder_lift.*actual=.*stream_prev=.*limit=4.5"),
+                                 ("guard", "no safe continuous bridge.*shoulder_lift.*max_step=0.55"),
+                                 ("bounds", "shoulder_lift.*actual=.*stream_prev=")):
+            with self.subTest(failure=failure):
+                bus, arm, measured = self.encoder(frozen=True)
+                for _ in range(3):
+                    previous = arm.send_stream_goal(measured + [0., 2., 0., 0., 0.], None, self.bounds,
+                                                    max_step_deg=.55)
+                bounds = tuple(v.copy() for v in self.bounds)
+                if failure == "stall":
+                    bus.position["shoulder_lift"] -= 40
+                if failure == "bounds":
+                    bounds[1][1] = previous[1] - .1
+
+                def guard(a, b):
+                    if failure == "guard" and np.array_equal(a, previous):
+                        raise ValueError("blocked")
+
+                expected_hold = {key: bus.position[key] for key in JOINTS}
+                bus.writes.clear()
+                with (patch.object(arm, "hold_current_pose", wraps=arm.hold_current_pose) as hold,
+                      self.assertRaisesRegex(RuntimeError, message)):
+                    arm.move_smooth_to(measured, None, bounds, fine=True, step_guard=guard,
+                                       preserve_gripper_goal=True)
+                hold.assert_called_once_with(bounds, preserve_gripper_goal=True)
+                self.assertEqual(bus.writes[:5], [("Acceleration", {name: 12}) for name in JOINTS])
+                self.assertEqual(self.goal_writes(bus), [expected_hold])
+                self.assertIsNone(arm._last_sent_q)
+                self.assertIsNone(arm._last_settled_goal)
+
+    def test_short_stream_fallback_still_caps_first_quantized_write(self):
+        bus, arm, measured = self.encoder(frozen=True)
+        previous = arm.send_stream_goal(measured + [.55, 0., 0., 0., 0.], None, self.bounds, max_step_deg=.55)
+
+        def guard(a, b):
+            if np.array_equal(a, previous):
+                raise ValueError("only measured origin is safe")
+
+        arm.move_smooth_to(measured - [.16, 0., 0., 0., 0.], None, self.bounds, fine=True, step_guard=guard)
+        np.testing.assert_array_equal(self.origins[-1][:5], measured)
+        self.assertLessEqual(np.max(abs(np.diff(self.commands(bus, arm), axis=0))), .55)
+
+    def test_unbridgeable_short_stream_freezes_and_chains_original_error(self):
+        for mode, message, attempts in (("fallback", "no safe measured fallback", 0),
+                                        ("tick", "no quantized bridge", 1),
+                                        ("feedforward", "no quantized bridge", 2)):
+            with self.subTest(mode=mode):
+                bus, arm, measured = self.encoder(frozen=True)
+                previous = arm.send_stream_goal(measured + [0., .55, 0., 0., 0.], None,
+                                                self.bounds, max_step_deg=.55)
+                self.assertLessEqual(max(abs(previous - measured)), .55)
+                fallback_error = ValueError("measured path blocked")
+
+                def guard(a, b):
+                    if np.array_equal(a, measured):
+                        raise fallback_error
+                    if mode == "fallback":
+                        raise ValueError("previous path blocked")
+
+                bus.writes.clear()
+                expected_hold = {key: bus.position[key] for key in JOINTS}
+                with (patch.object(arm, "_quantized_goal", wraps=arm._quantized_goal) as quantize,
+                      patch.object(arm, "hold_current_pose", wraps=arm.hold_current_pose) as hold,
+                      self.assertRaisesRegex(RuntimeError, f"touchdown.*{message}.*shoulder_lift") as raised):
+                    arm.move_smooth_to(measured, None, self.bounds, fine=True, label="touchdown",
+                                       z_dir="up" if mode == "feedforward" else None,
+                                       step_guard=guard, preserve_gripper_goal=True)
+                self.assertEqual(quantize.call_count, attempts)
+                if mode == "fallback":
+                    self.assertIs(raised.exception.__cause__, fallback_error)
+                else:
+                    self.assertIsInstance(raised.exception.__cause__, ValueError)
+                    self.assertIn("No adjacent tick goal", str(raised.exception.__cause__))
+                hold.assert_called_once_with(self.bounds, preserve_gripper_goal=True)
+                self.assertEqual(bus.writes, [("Acceleration", {name: 12}) for name in JOINTS]
+                                 + [("Goal_Position", expected_hold)])
+                self.assertIsNone(arm._last_sent_q)
+                self.assertIsNone(arm._last_settled_goal)
+
+    def test_smooth_to_stream_preserves_gravity_preload_under_shoulder_sag(self):
+        bus, arm, start = self.encoder(sag=[0, 22, 0, 0, 0])
+        arm.move_smooth_to(start + [0., -5., 0., 0., 0.], None, self.bounds, fine=True, z_dir="auto")
+        previous = self.commands(bus, arm)[-1]
+        measured = arm.motor_snapshot()[0][:5]
+        self.assertAlmostEqual(measured[1] - previous[1], 22 * bus.degrees_per_tick)
+        arm.send_stream_goal(measured, None, self.bounds, max_step_deg=.60)
+        self.assertLessEqual(max(abs(self.commands(bus, arm)[-1] - previous)), .60)
+        self.assertIsNone(arm._last_settled_goal)
+
+    def test_first_stream_write_failure_preserves_preload_for_direct_retry(self):
+        bus, arm, start = self.encoder(sag=[0, 22, 0, 0, 0])
+        arm.move_smooth_to(start + [0., -5., 0., 0., 0.], None, self.bounds, fine=True, z_dir="auto")
+        settled = arm._last_settled_goal
+        previous = self.commands(bus, arm)[-1]
+        measured = arm.motor_snapshot()[0][:5]
+        self.assertGreater(max(abs(measured - previous)), .60)
+        bus.writes.clear()
+        with (patch.object(bus, "sync_write", side_effect=OSError("transport unavailable")),
+              self.assertRaisesRegex(OSError, "transport unavailable")):
+            arm.send_stream_goal(measured, None, self.bounds, max_step_deg=.60)
+        self.assertEqual(bus.writes, [])
+        self.assertIs(arm._last_settled_goal, settled)
+        self.assertIsNone(arm._last_sent_q)
+        sent = arm.send_stream_goal(measured, None, self.bounds, max_step_deg=.60)
+        np.testing.assert_array_equal(self.commands(bus, arm), [sent])
+        self.assertLessEqual(max(abs(sent - previous)), .60)
+        self.assertIsNone(arm._last_settled_goal)
+
+    def test_initial_pose_failure_after_stream_brakes_before_verified_hold(self):
+        for failure in (ValueError("invalid tick"), OSError("transient read failure")):
+            with self.subTest(failure=failure):
+                bus, arm, measured = self.encoder(frozen=True)
+                arm.send_stream_goal(measured + [0., .55, 0., 0., 0.], None, self.bounds, max_step_deg=.55)
+                expected_hold = {name: bus.position[name] for name in JOINTS}
+                bus.writes.clear()
+                with (patch.object(arm, "motor_snapshot", wraps=arm.motor_snapshot,
+                                   side_effect=[failure, DEFAULT]) as snapshot,
+                      patch.object(arm, "hold_current_pose", wraps=arm.hold_current_pose) as hold,
+                      self.assertRaisesRegex(RuntimeError, "touchdown.*failed to read initial pose after streaming")
+                      as raised):
+                    arm.move_smooth_to(measured, None, self.bounds, fine=True, label="M2.2 touchdown",
+                                       preserve_gripper_goal=True)
+                self.assertIs(raised.exception.__cause__, failure)
+                self.assertEqual(snapshot.call_count, 2)
+                hold.assert_called_once_with(self.bounds, preserve_gripper_goal=True)
+                self.assertEqual(bus.writes, [("Acceleration", {name: 12}) for name in JOINTS]
+                                 + [("Goal_Position", expected_hold)])
+                self.assertIsNone(arm._last_sent_q)
+                self.assertIsNone(arm._last_settled_goal)
+
+    def test_first_stream_distinguishes_idle_motion_from_excessive_preload(self):
+        for joint in ("shoulder_lift", "shoulder_pan"):
+            for drift_ticks in (17, 18, 37 if joint == "shoulder_lift" else 59):
+                with self.subTest(joint=joint, drift_ticks=drift_ticks):
+                    bus, arm, start = self.encoder(sag=[0, 22, 0, 0, 0])
+                    arm.move_smooth_to(start + [0., -5., 0., 0., 0.], None, self.bounds,
+                                       fine=True, z_dir="auto")
+                    settled = arm._last_settled_goal
+                    previous = self.commands(bus, arm)[-1]
+                    bus.position[joint] += drift_ticks
+                    moved = arm.motor_snapshot()[0][:5]
+                    bus.writes.clear()
+                    if drift_ticks in (17, 18):
+                        self.assertEqual(max(abs(moved - settled[1])) > servo_bus.PRELOAD_ACTUAL_TOL_DEG,
+                                         drift_ticks == 18)
+                        sent = arm.send_stream_goal(moved, None, self.bounds, max_step_deg=.60)
+                        self.assertLessEqual(max(abs(sent - previous)), .60)
+                        self.assertLessEqual(max(abs(sent - moved)), servo_bus.STREAM_FEEDBACK_LIMIT_DEG)
+                        np.testing.assert_array_equal(self.commands(bus, arm), [sent])
+                        self.assertIsNone(arm._last_settled_goal)
+                    else:
+                        self.assertGreater(max(abs(moved - previous)), servo_bus.STREAM_FEEDBACK_LIMIT_DEG + .60)
+                        for _ in range(2):
+                            with self.assertRaisesRegex(ValueError, f"step limits do not overlap on {joint}"):
+                                arm.send_stream_goal(moved, None, self.bounds, max_step_deg=.60)
+                            self.assertIs(arm._last_settled_goal, settled)
+                            self.assertIsNone(arm._last_sent_q)
+                        self.assertEqual(bus.writes, [])
 
     def lagged_encoder(self, sag, lag):
         """位置反馈滞后 lag 秒生效，模拟静摩擦与舵机响应延迟。"""

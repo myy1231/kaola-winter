@@ -9,6 +9,7 @@ import io
 import json
 from pathlib import Path
 import tempfile
+from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -17,23 +18,23 @@ import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from ..config.loader import load_config
-from ..control.m21_state_machine import (
+from task2_visual_servoing.config.loader import load_config
+from task2_visual_servoing.control.m21_state_machine import (
     ActionType as PickAction, M21StateMachine, State as PickState, StateAction as PickStateAction,
 )
-from ..control.m22_state_machine import ActionType, M22StateMachine, State, StateAction
-from ..control.pbvs_controller import PBVSCommand, StackedPBVSController
-from ..core.kinematics import JOINTS, SO101Kinematics, wrap_angle_90
-from ..core.servo_bus import MotionCanceled, minimum_jerk_samples
-from ..core import servo_bus as servo_module
-from ..perception.cube_model_rgbd import (
+from task2_visual_servoing.control.m22_state_machine import ActionType, M22StateMachine, State, StateAction
+from task2_visual_servoing.control.pbvs_controller import PBVSCommand, StackedPBVSController
+from task2_visual_servoing.core.kinematics import JOINTS, SO101Kinematics, wrap_angle_90
+from task2_visual_servoing.core.servo_bus import MotionCanceled, minimum_jerk_samples
+from task2_visual_servoing.core import servo_bus as servo_module
+from task2_visual_servoing.perception.cube_model_rgbd import (
     detect_hand_intrusion_rgbd, detect_held_blue_cube_rgbd, fit_cube_pose_rgbd, fuse_static_cube_poses,
     project_cube_silhouette, project_fk_exclusion_mask, verify_stacked_cubes_rgbd,
 )
-from ..perception.gemini305_rgbd import ExternalCubeEstimate, Gemini305Stream, build_workspace_roi_mask, color_mask
-from ..scripts import check_green_cube_rgbd as diagnostic
-from ..scripts import run_task2_pick_stack as runner
-from ..scripts.test_task2_pbvs_sim_offline import (
+from task2_visual_servoing.perception.gemini305_rgbd import ExternalCubeEstimate, Gemini305Stream, build_workspace_roi_mask, color_mask
+from task2_visual_servoing.scripts import check_green_cube_rgbd as diagnostic
+from task2_visual_servoing.scripts import run_task2_pick_stack as runner
+from task2_visual_servoing.scripts.test_task2_pbvs_sim_offline import (
     BLUE, GREEN, JAW, EncoderBus, GeminiRenderer, held_cube, observation, run_production_scenario,
 )
 
@@ -305,7 +306,7 @@ class TestM22(unittest.TestCase):
             action = machine.step(now, q, np.zeros(5), green, blue, True, "clear", frame_timestamp_s=now)
             self.assertEqual(machine.state, State.GUARDED_DESCENT)
             self.assertEqual(action.kind, ActionType.STREAM_JOINTS)
-            self.assertLessEqual(max(abs(action.q_deg-q)), speed*dt+1e-6)
+            self.assertLessEqual(max(abs(action.q_deg-q)), servo_module.STREAM_FEEDBACK_LIMIT_DEG+1e-6)
             self.assertLessEqual(max(abs(action.q_deg-origin)), speed*dt+1e-6)
             self.assertLessEqual(max(abs(np.rad2deg(action.command.q_dot_rad_s))), speed+1e-6)
             origin = action.q_deg
@@ -325,12 +326,16 @@ class TestM22(unittest.TestCase):
                 self.assertGreater(previous[0]-q[0], limit)
                 if speed == 12.:
                     self.assertGreater(previous[0]-q[0], 2.*limit)
+                    stalled = previous - [5.6, 0., 0., 0., 0.]
                     with self.assertRaisesRegex(ValueError, error):
-                        ctrl.solve(q, self.green, 80., 20., dt, descent=True)
+                        ctrl.solve(stalled, self.green, 80., 20., dt, descent=True)
                     np.testing.assert_array_equal(ctrl._cmd_ref_q, previous)
-                    action = machine._stream(q, self.green, dt, 80., 20., 38.1, descent=True)
+                    action = machine._stream(stalled, self.green, dt, 80., 20., 38.1, descent=True)
                     self.assertEqual(action.kind, ActionType.HOLD)
-                    self.assertEqual(action.reason, error)
+                    self.assertEqual(action.reason,
+                                     f"{error} on shoulder_pan (actual={stalled[0]:.2f}°, "
+                                     f"ref={previous[0]:.2f}°, diff=5.60°, step_limit={limit:.2f}°, "
+                                     "feedback_limit=4.50°)")
                     self.assertIsNone(action.q_deg)
                     self.assertIsNone(ctrl._cmd_ref_q)
                     continue
@@ -349,7 +354,7 @@ class TestM22(unittest.TestCase):
                 self.assertEqual(len(candidates), 5)
                 self.assertAlmostEqual(command.max_step_deg, limit)
                 for candidate in candidates:
-                    self.assertLessEqual(max(abs(candidate-q)), limit+1e-8)
+                    self.assertLessEqual(max(abs(candidate-q)), servo_module.STREAM_FEEDBACK_LIMIT_DEG+1e-8)
                     self.assertLessEqual(max(abs(candidate-previous)), limit+1e-8)
                 self.assertAlmostEqual(command.q_next_deg[0], previous[0]-limit)
 
@@ -445,6 +450,100 @@ class TestM22(unittest.TestCase):
         self.assertIn("Grasp 0°", output.getvalue())
         self.assertIn("return home", output.getvalue())
 
+    def test_slow_overlay_close_keeps_writer_until_latest_frame_is_saved(self):
+        started, release = Event(), Event()
+        save = runner._save_overlay
+
+        def slow_save(path, frame):
+            started.set()
+            release.wait(5.)
+            save(path, frame)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(runner, "_save_overlay", side_effect=slow_save):
+            args = runner._arguments(["--save-overlay", str(Path(tmp)/"overlay.png")])
+            live = runner._LiveArm(Mock(), self.kin.bounds, args)
+            writer = live._writer
+            latest = np.full((16, 16, 3), 47, np.uint8)
+            try:
+                live.overlay(np.zeros_like(latest), "test")
+                self.assertTrue(started.wait(1.))
+                live.overlay(latest, "test")
+                with redirect_stderr(io.StringIO()) as warning:
+                    self.assertFalse(live.close(timeout=.05))
+                self.assertIn("Overlay writer did not finish", warning.getvalue())
+                self.assertIs(live._writer, writer)
+                self.assertTrue(writer.is_alive())
+            finally:
+                release.set()
+                self.assertTrue(live.close(timeout=2.))
+            self.assertIsNone(live._writer)
+            self.assertTrue(live.close())
+            np.testing.assert_array_equal(cv2.imread(str(args.save_overlay)), latest)
+
+    def test_overlay_replaces_pending_frame_and_flushes_with_motion_log_on_error(self):
+        started, release = Event(), Event()
+        written = []
+
+        def save(_path, frame):
+            started.set()
+            release.wait(2.)
+            written.append(int(frame[0, 0, 0]))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(runner, "_save_overlay", side_effect=save):
+            args = runner._arguments(["--save-overlay", str(Path(tmp)/"frame.png"),
+                                      "--motion-log", str(Path(tmp)/"motion.jsonl")])
+            with self.assertRaisesRegex(RuntimeError, "stop"), runner._MotionLog(args.motion_log) as log:
+                live = runner._LiveArm(Mock(), self.kin.bounds, args, log)
+                try:
+                    log({"event": "state", "phase": "M2.1"})
+                    self.assertEqual(json.loads(args.motion_log.read_text())["phase"], "M2.1")
+                    canvas = np.zeros((8, 8, 3), np.uint8)
+                    live.overlay(canvas, "test")
+                    self.assertTrue(started.wait(1.))
+                    for value in (1, 2, 3):
+                        canvas.fill(value)
+                        live.overlay(canvas, "test")
+                    canvas.fill(4)
+                    self.assertEqual(written, [])
+                    raise RuntimeError("stop")
+                finally:
+                    release.set()
+                    live.cleanup()
+            self.assertEqual(written, [0, 3])
+            records = [json.loads(line) for line in args.motion_log.read_text().splitlines()]
+            self.assertEqual([r["event"] for r in records], ["state", "error"])
+            self.assertEqual(records[-1]["message"], "stop")
+            self.assertGreaterEqual(records[-1]["t"], records[0]["t"])
+
+    def test_live_warms_up_wrist_and_closes_it_between_pick_and_stack(self):
+        cfg = {**self.cfg, "camera_warmup_frames": 3}
+        devices = Mock()
+        devices.arm.read_joint_bounds.return_value = self.kin.bounds
+        devices.arm.motor_snapshot.return_value = np.r_[self.q, 50.], {"gripper": 2150}
+
+        def pick(*_args):
+            timeouts = [call.args[0] for call in devices.wrist.read_latest.call_args_list]
+            self.assertEqual(len(timeouts), cfg["camera_warmup_frames"])
+            self.assertGreaterEqual(timeouts[0], 5.)
+            self.assertTrue(all(timeout >= 2. for timeout in timeouts[1:]))
+            devices.wrist.close.assert_not_called()
+            return devices.pick
+
+        def stack(_cfg, _kin, live, _gemini, completed_pick):
+            self.assertIs(completed_pick, devices.pick)
+            devices.wrist.close.assert_called_once_with()
+            live.completed = True
+            return 0
+
+        with (patch.object(runner, "Gemini305Stream", return_value=devices.gemini),
+              patch.object(runner, "WristCameraStream", return_value=devices.wrist),
+              patch.object(runner, "SO101ServoBus", return_value=devices.arm),
+              patch.object(runner, "_run_pick", side_effect=pick),
+              patch.object(runner, "_run_stack", side_effect=stack) as run_stack,
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(runner._run_live(cfg, self.kin, runner._arguments([])), 0)
+        run_stack.assert_called_once()
+
     def test_pick_only_validates_servo_mode_and_skips_stack(self):
         args = runner._arguments(["--pick-only"])
         self.assertTrue(args.pick_only)
@@ -529,7 +628,7 @@ class TestM22(unittest.TestCase):
                 return renderer.render(green, flags["stack"], stamp=clock.now, noise=False)
 
         class FakeArm:
-            def __init__(self, *_args):
+            def __init__(self, *_args, motion_logger=None):
                 self.cfg = cfg
                 self.q = self_outer.q.copy()
                 self.bus = self
@@ -1565,6 +1664,46 @@ class TestM22(unittest.TestCase):
                 self.assertTrue(machine.complete_action.call_args.kwargs["interrupted"])
                 self.assertIn("Observation expired before", machine.complete_action.call_args.args[3])
 
+    def test_stack_logs_pbvs_hold_once_until_non_hold_without_state_change(self):
+        machine, ctrl, q = self._release_machine()
+        machine.state = State.GUARDED_DESCENT
+        ctrl._cmd_ref_q = q - [0., 5.6, 0., 0., 0.]
+        hold = machine._stream(q, self.green, 1/30, 80., 20., 38.1, descent=True)
+        self.assertEqual(hold.kind, ActionType.HOLD)
+        self.assertIn("do not intersect on shoulder_lift", hold.reason)
+        machine.step = Mock(side_effect=(hold, hold, StateAction(ActionType.SMOOTH_MOVE),
+                                         hold, hold, StateAction(ActionType.ABORT, reason="stop test")))
+        arm, records = Mock(), []
+        arm.motor_snapshot.return_value = np.r_[q, 45.], {"gripper": 1818}
+        live = SimpleNamespace(arm=arm, bounds=self.kin.bounds, args=runner._arguments([]),
+                               poll=lambda: False, holding_ok=lambda _: True, motion_log=records.append)
+        with (patch.object(runner, "time", self._clock()), patch.object(runner, "_StackVision"),
+              patch.object(runner, "_execute_stack_move"),
+              patch.object(runner, "M22StateMachine", return_value=machine), redirect_stdout(io.StringIO()) as out,
+              self.assertRaisesRegex(RuntimeError, "stop test")):
+            runner._run_stack(self.cfg, self.kin, live, None, None)
+        event = {"event": "hold", "phase": "M2.2", "state": "GUARDED_DESCENT", "reason": hold.reason}
+        self.assertEqual([row for row in records if row["event"] == "hold"], [event, event])
+        self.assertEqual(out.getvalue().count(f"M2.2 HOLD  {hold.reason}"), 2)
+        self.assertEqual(arm.hold_current_pose.call_count, 2)
+
+    def test_pick_logs_changed_hold_reason_without_repeating_hold_write(self):
+        arm, wrist, gemini, records = Mock(), Mock(), Mock(), []
+        arm.motor_snapshot.return_value = np.r_[self.q, 45.], {}
+        wrist.read_latest.side_effect = TimeoutError()
+        machine = Mock(state=PickState.IBVS_DESCENT, z_top_mm=self.green.top_z_mm)
+        machine.step.side_effect = [PickStateAction(PickAction.HOLD, reason=reason)
+                                    for reason in ("stale", "stale", "lost", "lost")] + [
+                                        PickStateAction(PickAction.DONE)]
+        live = SimpleNamespace(arm=arm, bounds=self.kin.bounds, args=runner._arguments(["--pick-only"]),
+                               poll=lambda: False, motion_log=records.append)
+        with (patch.object(runner, "time", self._clock()), patch.object(runner, "_pick_machine", return_value=machine),
+              redirect_stdout(io.StringIO()) as out):
+            runner._run_pick(self.cfg, self.kin, live, gemini, wrist)
+        self.assertEqual([row["reason"] for row in records if row["event"] == "hold"], ["stale", "lost"])
+        self.assertEqual(out.getvalue().count("M2.1 HOLD  "), 2)
+        arm.hold_current_pose.assert_called_once_with(self.kin.bounds)
+
     def test_stream_dispatch_rechecks_frame_age_after_overlay(self):
         for stale in ("frame", "blue", "green"):
             with self.subTest(stale=stale):
@@ -1667,6 +1806,55 @@ class TestM22(unittest.TestCase):
                 quantized.assert_called_once()
                 self.assertEqual(self._goal_writes(bus), [("Goal_Position", expected_hold)] if freeze_error is None else [])
                 self._assert_soft_brake_first(bus)
+
+    def test_external_hover_and_plunge_guards_skip_wrist_and_tracking(self):
+        clock = self._clock()
+        arm, gemini, wrist, tracker = Mock(), Mock(), Mock(), Mock()
+        arm.motor_snapshot.return_value = np.r_[self.q, 45.], {"gripper": 2150}
+        arm.close_gripper_and_verify.return_value = False, 1792, 0
+        wrist.read_latest.side_effect = lambda _: SimpleNamespace(bgr=None, timestamp_s=clock.now)
+        target = self.green.center_xyz_base_mm
+        external = SimpleNamespace(center_xyz_base_mm=target, timestamp_s=clock.now)
+        gemini.get_latest_cube.return_value = external
+        machine = Mock(state=PickState.ACQUIRE_HOVER, z_top_mm=target[2], require_external=True)
+        machine._external.return_value = external
+        machine.final_grasp_observation_ok.return_value = True
+        machine.step.side_effect = (
+            PickStateAction(PickAction.SMOOTH_MOVE, self.q, reason="Initial hover",
+                            target_source="external", target_xy_mm=target[:2]),
+            PickStateAction(PickAction.EXECUTE_GRASP, self.q),
+            PickStateAction(PickAction.DONE),
+        )
+        live = SimpleNamespace(arm=arm, bounds=self.kin.bounds, poll=Mock(return_value=False),
+                               args=runner._arguments(["--pick-only"]))
+
+        def move(*_args, check_cancel, before_write_cancel, label, z_dir, **_kwargs):
+            plunge = label == "M2.1 plunge"
+            self.assertEqual(z_dir, None if plunge else "auto")
+            reads = wrist.read_latest.call_count
+            observations = tracker.observe.call_count
+            snapshots = arm.motor_snapshot.call_count
+            external_reads = gemini.get_latest_cube.call_count
+            for _ in range(2):
+                self.assertFalse(check_cancel())
+                self.assertFalse(before_write_cancel())
+            self.assertEqual(wrist.read_latest.call_count, reads)
+            self.assertEqual(tracker.observe.call_count, observations)
+            self.assertEqual(arm.motor_snapshot.call_count - snapshots, 2 if plunge else 0)
+            self.assertEqual(gemini.get_latest_cube.call_count - external_reads, 2)
+
+        arm.move_smooth_to.side_effect = move
+        with (patch.object(runner, "time", clock), patch.object(runner, "_pick_machine", return_value=machine),
+              patch.object(runner, "WristBlueTracker", return_value=tracker), redirect_stdout(io.StringIO())):
+            self.assertIs(runner._run_pick(self.cfg, self.kin, live, gemini, wrist), machine)
+        self.assertEqual([call.kwargs["label"] for call in arm.move_smooth_to.call_args_list],
+                         ["M2.1 Initial hover", "M2.1 plunge"])
+        self.assertEqual(wrist.read_latest.call_count, 3)
+        self.assertEqual(tracker.observe.call_count, 3)
+        self.assertEqual(machine.final_grasp_observation_ok.call_count, 3)
+        for call in machine.final_grasp_observation_ok.call_args_list:
+            self.assertIsNone(call.args[2])
+            self.assertIs(call.args[3], external)
 
     def test_hover_cancels_and_replans_when_its_source_expires_or_shifts(self):
         for state, source, shifted in (
@@ -1773,13 +1961,37 @@ class TestM22(unittest.TestCase):
         joint = next(iter(first_ticks))
         self.assertEqual(bus.position[joint] - first_ticks[joint], 6)
         self.assertLessEqual(max(abs(result-pose[:5])), .60)
-        bus.position[joint] -= 1
+        bus.position[joint] -= 17
         pose, _ = arm.motor_snapshot()
-        for limit, message in ((.05, "No adjacent tick goal"), (.04, "step limits do not overlap"),
+        held = arm.send_stream_goal(pose[:5], None, self.kin.bounds, actual_pose=pose, max_step_deg=.05)
+        np.testing.assert_array_equal(held, result)
+        advanced = arm.send_stream_goal(held + [.30, 0., 0., 0., 0.], None, self.kin.bounds,
+                                        actual_pose=pose, max_step_deg=.30)
+        self.assertGreater(advanced[0], held[0])
+        self.assertLessEqual(max(abs(advanced - held)), .30)
+        self.assertLessEqual(max(abs(advanced - pose[:5])), servo_module.STREAM_FEEDBACK_LIMIT_DEG)
+        pose[0] = advanced[0] - 5.3
+        for limit, message in ((.30, f"step limits do not overlap on {joint}.*feedback_limit=4.50"),
                                (float("nan"), "finite and positive"), (0., "finite and positive")):
             with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, message):
                 arm.send_stream_goal(pose[:5], None, self.kin.bounds, actual_pose=pose, max_step_deg=limit)
-        self.assertEqual(len(bus.writes), 1)
+        self.assertEqual(len(bus.writes), 3)
+
+    def test_pbvs_descent_tracks_lag_without_exceeding_reference_speed(self):
+        _, ctrl, _ = self._release_machine()
+        self.assertEqual(ctrl.cfg["descent_speed_deg_s"], 18.)
+        for clearance in (None, 38.1):
+            previous = self.q - [0., 1.5, 0., 0., 0.]
+            ctrl._cmd_ref_q = previous.copy()
+            cmd = ctrl.solve(self.q, self.green, 80., 20., 1/30, descent=True,
+                             min_blue_bottom_z_mm=clearance)
+            self.assertAlmostEqual(cmd.max_step_deg, .6)
+            self.assertLessEqual(max(abs(cmd.q_next_deg - previous)), .6 + 1e-8)
+            self.assertLessEqual(max(abs(np.rad2deg(cmd.q_dot_rad_s))), 18. + 1e-8)
+        ctrl._cmd_ref_q = self.q - [0., 5.6, 0., 0., 0.]
+        with self.assertRaisesRegex(ValueError, "do not intersect on shoulder_lift.*actual=.*ref=.*"
+                                                "diff=5.60°.*step_limit=0.60°.*feedback_limit=4.50°"):
+            ctrl.solve(self.q, self.green, 80., 20., 1/30, descent=True)
 
     def test_m21_descent_stream_enforces_encoder_speed_at_30_hz(self):
         top = np.array([221., -40., 37.6])

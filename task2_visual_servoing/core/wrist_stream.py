@@ -14,6 +14,20 @@ import cv2
 import numpy as np
 
 
+def _read_exact(stream, size: int) -> bytes:
+    """拼接管道短读，只有 EOF 才返回不足一帧的数据。"""
+    buf = stream.read(size)
+    if not buf or len(buf) == size:
+        return buf
+    buf = bytearray(buf)
+    while len(buf) < size:
+        chunk = stream.read(size - len(buf))
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return bytes(buf)
+
+
 @dataclass(frozen=True)
 class WristFrame:
     """BGR 帧、接收时刻（单调时钟 s）、帧序号及近期帧率（帧/s）。"""
@@ -33,6 +47,8 @@ class WristCameraStream:
         self.fourcc = fourcc
         self._condition = Condition()
         self._proc = self._cap = self._worker = None
+        self._stderr_worker = None
+        self._stderr_tail: deque[str] = deque(maxlen=20)
         self._closed = True
         self._latest = self._error = None
         self._last_read_seq = 0
@@ -62,7 +78,11 @@ class WristCameraStream:
         try:
             if isinstance(self.device, str) and self.device.startswith("dshow:"):
                 command = self._directshow_command(self.device[6:])
-                self._proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                self._stderr_tail.clear()
+                self._proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                self._stderr_worker = Thread(target=self._drain_stderr, args=(self._proc.stderr,),
+                                             name="wrist-ffmpeg-stderr", daemon=True)
+                self._stderr_worker.start()
             else:
                 device = int(self.device) if str(self.device).isdigit() else self.device
                 self._cap = cv2.VideoCapture(device, cv2.CAP_V4L2)
@@ -85,6 +105,23 @@ class WristCameraStream:
             self.close()
             raise
 
+    def _drain_stderr(self, stream) -> None:
+        try:
+            while chunk := stream.readline(1024):
+                line = chunk.decode("utf-8", errors="replace").strip()
+                if line:
+                    with self._condition:
+                        self._stderr_tail.append(line)
+        except (OSError, ValueError):
+            # 进程退出或关闭管道时结束诊断线程。
+            return
+
+    def _diagnostics(self, timeout_s: float) -> str:
+        if self._proc is None:
+            return f" (timeout={timeout_s:.2f}s)"
+        tail = " | ".join(list(self._stderr_tail)[-3:])[-300:]
+        return f" (timeout={timeout_s:.2f}s, ffmpeg_exit={self._proc.poll()}, stderr={tail})"
+
     def _drain(self) -> None:
         """持续更新单槽帧缓存，让控制线程用接收时刻估计曝光时刻。"""
         times = deque(maxlen=30)
@@ -93,7 +130,7 @@ class WristCameraStream:
             while not self._closed:
                 if self._proc is not None:
                     size = self.width * self.height * 3
-                    raw = self._proc.stdout.read(size)
+                    raw = _read_exact(self._proc.stdout, size)
                     if len(raw) != size:
                         raise RuntimeError("DirectShow pipe stopped mid-frame")
                     frame = np.frombuffer(raw, np.uint8).reshape(self.height, self.width, 3)
@@ -127,11 +164,11 @@ class WristCameraStream:
                 timeout_s,
             )
             if self._error is not None:
-                raise RuntimeError("Wrist camera capture failed") from self._error
+                raise RuntimeError("Wrist camera capture failed" + self._diagnostics(timeout_s)) from self._error
             if self._closed:
                 raise RuntimeError("Wrist stream is closed")
             if not ready:
-                raise TimeoutError("No new wrist frame before deadline")
+                raise TimeoutError("No new wrist frame before deadline" + self._diagnostics(timeout_s))
             frame = self._latest
             self._last_read_seq = frame.seq
             return frame
@@ -148,12 +185,15 @@ class WristCameraStream:
             except subprocess.TimeoutExpired:
                 self._proc.kill()
                 self._proc.wait(timeout=1.0)
-        if self._worker is not None:
-            self._worker.join(1.0)
+        for worker in (self._worker, self._stderr_worker):
+            if worker is not None and worker.ident is not None:
+                worker.join(1.0)
         if self._cap is not None:
             self._cap.release()
         if self._worker is not None and self._worker.is_alive():
             self._worker.join(1.0)
         if self._proc is not None:
-            self._proc.stdout.close()
-        self._proc = self._cap = self._worker = None
+            for pipe in (self._proc.stdout, self._proc.stderr):
+                if pipe is not None and not pipe.closed:
+                    pipe.close()
+        self._proc = self._cap = self._worker = self._stderr_worker = None

@@ -6,7 +6,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ..core.kinematics import Bounds, SO101Kinematics, wrap_angle_90
+from ..core.kinematics import Bounds, JOINTS, SO101Kinematics, wrap_angle_90
+from ..core.servo_bus import ARM_STEP_CEILING_DEG, STREAM_FEEDBACK_LIMIT_DEG
 from ..perception.cube_model_rgbd import CubePoseEstimate, rotation_z
 
 
@@ -195,14 +196,21 @@ class LookAtBothPBVSController:
         cfg = self.cfg
         speed_deg_s = cfg["descent_speed_deg_s"] if descent else cfg["track_speed_deg_s"]
         max_step = self.kin.max_step_deg
-        reference_limit = min(.85, max_step, speed_deg_s * dt)
-        step_low = np.maximum(self.bounds[0], q_deg - reference_limit)
-        step_high = np.minimum(self.bounds[1], q_deg + reference_limit)
+        reference_limit = min(ARM_STEP_CEILING_DEG, max_step, speed_deg_s * dt)
+        feedback_limit = max(reference_limit, STREAM_FEEDBACK_LIMIT_DEG)
+        step_low = np.maximum(self.bounds[0], q_deg - feedback_limit)
+        step_high = np.minimum(self.bounds[1], q_deg + feedback_limit)
         if self._cmd_ref_q is not None:
             step_low = np.maximum(step_low, self._cmd_ref_q - reference_limit)
             step_high = np.minimum(step_high, self._cmd_ref_q + reference_limit)
         if np.any(step_low > step_high):
-            raise ValueError("PBVS feedback and previous reference speed intervals do not intersect")
+            idx = int(np.argmax(step_low - step_high))
+            ref = q_deg if self._cmd_ref_q is None else self._cmd_ref_q
+            diff = abs(float(q_deg[idx] - ref[idx]))
+            raise ValueError(
+                f"PBVS feedback and previous reference speed intervals do not intersect on {JOINTS[idx]} "
+                f"(actual={q_deg[idx]:.2f}°, ref={ref[idx]:.2f}°, diff={diff:.2f}°, "
+                f"step_limit={reference_limit:.2f}°, feedback_limit={feedback_limit:.2f}°)")
         if update_visual:
             self.observe_blue(q_deg if blue_q_deg is None else blue_q_deg, blue_obs, dt)
         blue = self.blue_pose(q_deg) if blue_override is None else blue_override
@@ -261,11 +269,11 @@ class LookAtBothPBVSController:
             candidate = np.clip(origin + np.rad2deg(velocity * dt * scale), step_low, step_high)
             try:
                 if min_blue_bottom_z_mm is None:
-                    self.kin.check_step_safety(q_deg, candidate, bounds=self.bounds)
+                    self.kin.check_step_safety(q_deg, candidate, bounds=self.bounds, max_step_deg=feedback_limit)
                 else:
                     self.kin.check_carried_cube_clearance(
                         q_deg, candidate, blue.offset_tool_mm, min_blue_bottom_z_mm,
-                        bounds=self.bounds, cube_rotation_tool=blue.rotation_tool_cube)
+                        bounds=self.bounds, max_step_deg=feedback_limit, cube_rotation_tool=blue.rotation_tool_cube)
                 distance = self.kin.workspace_signed_margin_mm(blue.xyz_mm[:2])
                 next_bottom = self.kin.forward_tcp(
                     candidate, self.kin.tcp_offset_mm + blue.offset_tool_mm)[:3, 3]
@@ -279,9 +287,10 @@ class LookAtBothPBVSController:
                      or np.linalg.norm(next_bottom[:2]-retreat_xy_mm) > 1.)):
                 braked = True
                 continue
+            previous_ref = q_deg if self._cmd_ref_q is None else self._cmd_ref_q
+            commanded_speed = np.deg2rad(candidate-previous_ref)/dt
             self._cmd_ref_q = candidate.copy()
             self.previous = np.deg2rad(candidate-origin) / dt
-            commanded_speed = np.deg2rad(candidate-q_deg)/dt
             return PBVSCommand(candidate, commanded_speed, blue, float(np.linalg.norm(xy_error)),
                                float(z_error), yaw, braked, reference_limit)
         raise ValueError("No safe PBVS step from current pose")

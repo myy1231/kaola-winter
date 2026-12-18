@@ -15,7 +15,13 @@ class MotionCanceled(RuntimeError):
     """观测或操作员守卫请求取消当前运动或闭爪。"""
 
 
-SMOOTH_FEEDBACK_LIMIT_DEG = 4.5
+SMOOTH_TRACKING_LIMIT_DEG = 8.0
+SMOOTH_FEEDBACK_LIMIT_DEG = SMOOTH_TRACKING_LIMIT_DEG
+SMOOTH_RELATIVE_LIMIT_DEG = 9.0
+PRELOAD_GOAL_TOL_DEG = 3.5
+STREAM_FEEDBACK_LIMIT_DEG = 4.5
+ARM_STEP_CEILING_DEG = 0.85
+_GRAVITY_FF_REF_NM = (0.445, 0.352)
 # 致命错误或取消后的软急停：先降低五轴舵机加速度再冻结，避免载重臂被硬刹车而抖动。
 EMERGENCY_BRAKE_ACCELERATION = 12
 # 跨步预紧续接：上一次稳定指令与实测相差不得超过该值才复用，否则按实测重新起步。
@@ -33,13 +39,22 @@ def minimum_jerk_samples(start: np.ndarray, target: np.ndarray, limits: np.ndarr
     """
     path = np.vstack((start, *via, target))
     spans = np.diff(path, axis=0)
-    # 五次时间多项式的最大归一化斜率为 1.875，据此按最长分段选步数。
-    steps = max(1, int(np.ceil(1.875 * len(spans) * np.max(abs(spans) / limits))))
+    # 独立调用插值器也须遵守五轴步长上限，夹爪开度仍按百分比单独限步。
+    limits = np.asarray(limits, dtype=float).copy()
+    limits[:5] = np.minimum(limits[:5], ARM_STEP_CEILING_DEG)
+    # 按每段在各轴限速下所需的时间分配进度，短段无需等待最长段的时长。
+    lengths = np.max(abs(spans) / limits, axis=1)
+    ends = np.cumsum(lengths)
+    steps = max(1, int(np.ceil(1.875 * ends[-1])))
     for index in range(1, steps + 1):
+        if index == steps:
+            yield path[-1].copy()
+            return
         u = index / steps
-        progress = u ** 3 * (10 + u * (-15 + 6 * u)) * len(spans)
-        segment = min(int(progress), len(spans) - 1)
-        yield path[segment] + (progress - segment) * spans[segment]
+        progress = u ** 3 * (10 + u * (-15 + 6 * u)) * ends[-1]
+        segment = int(np.searchsorted(ends, progress, side="right"))
+        remaining = (ends[segment] - progress) / lengths[segment]
+        yield path[segment + 1] - remaining * spans[segment]
 
 
 def load_magnitude(raw_load: int) -> int:
@@ -52,9 +67,11 @@ def load_magnitude(raw_load: int) -> int:
 class SO101ServoBus:
     """执行状态机的关节指令，核对校准、实际反馈、量化路径及舵机健康状态。"""
 
-    def __init__(self, cfg: dict, kin: SO101Kinematics):
+    def __init__(self, cfg: dict, kin: SO101Kinematics, *,
+                 motion_logger: Callable[[dict], None] | None = None):
         self.cfg = cfg
         self.kin = kin
+        self._motion_logger = motion_logger
         self.robot = None
         self._last_sent_q: np.ndarray | None = None
         self._last_sent_gripper: float | None = None
@@ -62,6 +79,17 @@ class SO101ServoBus:
         self._last_settled_goal: tuple[np.ndarray, np.ndarray] | None = None
         self._configured_acceleration: int | None = None
         self._brake_applied = False
+
+    def _log_motion(self, event: str, **fields) -> None:
+        if self._motion_logger is None:
+            return
+        try:
+            record = {key: value.round(2).tolist() if isinstance(value, np.ndarray) else value
+                      for key, value in fields.items()}
+            self._motion_logger({"event": event, **record})
+        except Exception:
+            # 日志故障不得打断运动或冻结。
+            self._motion_logger = None
 
     @property
     def bus(self):
@@ -325,8 +353,10 @@ class SO101ServoBus:
         """在相邻 tick 候选中选出最接近期望的安全组合，返回解码角度和写入 tick。"""
         goal = np.asarray(q_deg, dtype=float)
         self.kin.check_step_safety(reference_q, goal, bounds=bounds, max_step_deg=max_step)
-        if np.max(abs(goal - actual_q)) > max_feedback_step + 1e-8:
-            raise ValueError(f"Goal differs from feedback by more than {max_feedback_step:g}°")
+        idx = int(np.argmax(abs(goal - actual_q)))
+        if abs(goal[idx] - actual_q[idx]) > max_feedback_step + 1e-8:
+            raise ValueError(f"Goal differs from feedback by more than {max_feedback_step:g}° on "
+                             f"{JOINTS[idx]} (actual={actual_q[idx]:.2f}°, goal={goal[idx]:.2f}°)")
         ids = {name: self.bus.motors[name].id for name in MOTORS}
         values = dict(zip(JOINTS, goal, strict=True))
         if gripper is not None:
@@ -347,17 +377,23 @@ class SO101ServoBus:
             ticks["gripper"] = min(adjacent, key=lambda tick: abs(self._decode({"gripper": tick})[0] - gripper))
         encoded_actual = self.bus._unnormalize(
             {ids[name]: float(angle) for name, angle in zip(JOINTS, actual_q, strict=True)})
-        # LeRobot 会截断浮点结果。加入最接近实测角度的 tick，以便亚 tick 步长可以原位保持。
+        encoded_previous = self.bus._unnormalize(
+            {ids[name]: float(angle) for name, angle in zip(JOINTS, reference_q, strict=True)})
+        # LeRobot 会截断浮点结果。亚 tick 步长下，即使反馈滞后也要能保持上一指令。
         goal_low, goal_high = bounds if goal_bounds is None else goal_bounds
         choices = []
         for index, name in enumerate(JOINTS):
             tick = ticks[name]
             spec = self.bus.calibration[name]
-            base = encoded_actual[ids[name]]
-            measured_ticks = (max(spec.range_min, min(spec.range_max, t)) for t in (base, base + 1))
-            actual_tick = min(measured_ticks, key=lambda t: abs(self._decode({name: t})[0] - actual_q[index]))
+
+            def nearest_tick(base: int, angle: float) -> int:
+                adjacent = (max(spec.range_min, min(spec.range_max, t)) for t in (base, base + 1))
+                return min(adjacent, key=lambda t: abs(self._decode({name: t})[0] - angle))
+
+            actual_tick = nearest_tick(encoded_actual[ids[name]], actual_q[index])
+            prev_tick = nearest_tick(encoded_previous[ids[name]], reference_q[index])
             options = []
-            for candidate in dict.fromkeys((tick, tick + 1, actual_tick)):
+            for candidate in dict.fromkeys((tick, tick + 1, prev_tick, actual_tick)):
                 if spec.range_min <= candidate <= spec.range_max:
                     angle = self._decode({name: candidate})[0]
                     if (goal_low[index] <= angle <= goal_high[index]
@@ -381,18 +417,32 @@ class SO101ServoBus:
     def _gravity_goal(self, target: np.ndarray, z_dir: str | None, limit_deg: float, *,
                       start: np.ndarray | None = None) -> np.ndarray:
         """根据 F2/F3 各自的方向选取重力补偿（deg），其余轴沿用 z_dir。"""
-        ff_table = self.cfg["gravity_feedforward_ticks"]
-        ff = ff_table.get(z_dir)
-        if ff is None:
+        if z_dir is None:
             return target
-        ticks = np.asarray(ff, dtype=float).copy()
-        if start is not None and z_dir is not None and "up" in ff_table and "down" in ff_table:
-            for idx in (1, 2):
+        ff_table = self.cfg["gravity_feedforward_ticks"]
+        directional = start is not None and "up" in ff_table and "down" in ff_table
+        if z_dir == "auto":
+            if not directional:
+                return target
+            q_model = np.asarray(target, dtype=float) * self.kin.sign + self.kin.offset
+            tau = self.kin.gravity_torques_nm(q_model)
+            scales = np.clip(np.asarray(tau[1:3]) / _GRAVITY_FF_REF_NM, 0., 1.)
+            ticks = np.zeros(len(target), dtype=float)
+        else:
+            ff = ff_table.get(z_dir)
+            if ff is None:
+                return target
+            ticks = np.asarray(ff, dtype=float).copy()
+            scales = (1., 1.)
+        if directional:
+            for idx, scale in enumerate(scales, 1):
                 delta = float(target[idx] - start[idx])
                 if delta < -0.25:
-                    ticks[idx] = float(ff_table["up"][idx])
+                    ticks[idx] = float(ff_table["up"][idx]) * scale
                 elif delta > 0.25:
-                    ticks[idx] = float(ff_table["down"][idx])
+                    ticks[idx] = float(ff_table["down"][idx]) * scale
+        if not np.any(ticks):
+            return target
         return target - np.clip(ticks * 360 / 4095, -limit_deg, limit_deg)
 
     def send_stream_goal(self, q_deg: np.ndarray, gripper_opening: float | None, bounds: Bounds,
@@ -404,9 +454,9 @@ class SO101ServoBus:
         """将一帧伺服目标量化后同步写入，返回实际发出的五轴角度（deg）。
 
         可复用本周期反馈，前五轴为 deg，夹爪开度为百分比，None 时保持其目标。
-        步长同时约束实测反馈和上一条已写指令。写入前取消时按实测位置冻结。
+        相邻指令按速度限步，实测反馈单独限制跟随偏差。写入前取消时按实测位置冻结。
         """
-        self._last_settled_goal = None
+        settled = self._last_settled_goal
         self._restore_acceleration()
         requested_limit = self.kin.max_step_deg if max_step_deg is None else float(max_step_deg)
         limit = min(self.kin.max_step_deg, requested_limit)
@@ -427,13 +477,21 @@ class SO101ServoBus:
             gripper_opening = float(np.clip(gripper_opening, low, high))
         measured = actual[:5]
         target = np.asarray(q_deg, dtype=float)
-        self.kin.check_step_safety(measured, target, bounds=bounds, max_step_deg=limit)
-        previous = measured if self._last_sent_q is None else self._last_sent_q
+        feedback_limit = max(limit, STREAM_FEEDBACK_LIMIT_DEG)
+        previous = self._last_sent_q
+        if previous is None:
+            # 流式首帧始终相对上次实际下发的目标限步，反馈漂移只影响安全区间。
+            previous = measured if settled is None else settled[0]
         # 双参考交集同时约束指令跳变和舵机跟随偏差，尤其适用于目标突然反向时。
-        low = np.maximum.reduce((bounds[0], measured - limit, previous - limit))
-        high = np.minimum.reduce((bounds[1], measured + limit, previous + limit))
+        low = np.maximum.reduce((bounds[0], measured - feedback_limit, previous - limit))
+        high = np.minimum.reduce((bounds[1], measured + feedback_limit, previous + limit))
         if np.any(low > high):
-            raise ValueError("Measured and last-sent streaming step limits do not overlap")
+            idx = int(np.argmax(low - high))
+            diff = abs(measured[idx] - previous[idx])
+            raise ValueError(f"Measured and last-sent streaming step limits do not overlap on {JOINTS[idx]} "
+                             f"(|actual-prev|={diff:.2f}°, step_limit={limit:.2f}°, "
+                             f"feedback_limit={feedback_limit:.2f}°)")
+        self.kin.check_step_safety(measured, target, bounds=bounds, max_step_deg=feedback_limit)
         safe_target = np.clip(target, low, high)
         # 前馈只能在安全交集内生效，补偿后找不到合法 tick 时回退到原目标。
         corrected = np.clip(self._gravity_goal(target, z_dir, 0.2), low, high)
@@ -449,7 +507,7 @@ class SO101ServoBus:
             previous_candidate = candidate
             try:
                 result, ticks = self._quantized_goal(candidate, gripper_opening, measured, bounds,
-                                                     previous, limit, limit, step_guard=step_guard,
+                                                     previous, limit, feedback_limit, step_guard=step_guard,
                                                      gripper_limits=grip_limits)
                 break
             except ValueError as failure:
@@ -460,8 +518,11 @@ class SO101ServoBus:
             error = MotionCanceled("Observation expired before stream Goal_Position write")
             self._freeze_after_error(bounds, error, preserve_gripper_goal=preserve_gripper_goal)
             raise error
+        # 写入成功后才切换指令参考，发送失败的重试仍受上一条平滑指令约束。
         self.bus.sync_write("Goal_Position", ticks, normalize=False)
+        self._last_settled_goal = None
         self._last_sent_q = result.copy()
+        self._log_motion("stream", actual=measured, target=target, sent=result)
         if "gripper" in ticks:
             self._last_sent_gripper = float(self._decode({"gripper": ticks["gripper"]})[0])
         return result
@@ -472,17 +533,24 @@ class SO101ServoBus:
                        z_dir: str | None = None, via_deg: tuple[np.ndarray, ...] = (),
                        step_guard: Callable[[np.ndarray, np.ndarray], None] | None = None,
                        preserve_gripper_goal: bool = False,
-                       on_gripper_write: Callable[[int], None] | None = None) -> None:
+                       on_gripper_write: Callable[[int], None] | None = None, label: str = "") -> None:
         """按 Minimum-Jerk 时间律执行悬停、恢复、下探或抬升的分段轨迹。
 
         目标、途经点及关节限位用 deg，夹爪开度用百分比。fine 选精细步长和
         稳定门限，z_dir 可选方向相关重力静差前馈。到位后返回，取消或异常时尝试保力矩冻结。
         """
-        self._last_sent_q = None
-        self._last_sent_gripper = None
-        settled, self._last_settled_goal = self._last_settled_goal, None
-        self._restore_acceleration()
-        start, initial_ticks = self.motor_snapshot()
+        context = f"Smooth move [{label}]" if label else "Smooth move"
+        stream_prev, settled = self._last_sent_q, self._last_settled_goal
+        self._last_sent_q = self._last_sent_gripper = self._last_settled_goal = None
+        try:
+            self._restore_acceleration()
+            start, initial_ticks = self.motor_snapshot()
+        except BaseException as error:
+            if stream_prev is not None:
+                self._freeze_after_error(bounds, error, preserve_gripper_goal=preserve_gripper_goal)
+                if isinstance(error, (ValueError, OSError)):
+                    raise RuntimeError(f"{context} failed to read initial pose after streaming: {error}") from error
+            raise
         motion = self.cfg["motion"]
         max_step = motion["fine_step_deg"] if fine else motion["fast_step_deg"]
         # 轨迹名义步长预留一格编码器 tick，为相邻指令的量化误差留空间。
@@ -513,40 +581,107 @@ class SO101ServoBus:
                 pass
             else:
                 origin = candidate
-        if origin is start:
+        stream_bridge = stream_prev is not None and preload is None
+        if stream_bridge:
+            # 流式跟随可能有数度滞后，不能把实测位置直接当作上一条 Goal_Position。
+            try:
+                lag = abs(start[:5] - stream_prev)
+                in_bounds = (stream_prev >= bounds[0]) & (stream_prev <= bounds[1])
+                idx = int(np.argmax(lag)) if in_bounds.all() else int(np.argmax(~in_bounds))
+                detail = (f"{JOINTS[idx]} (actual={start[idx]:.2f}°, stream_prev={stream_prev[idx]:.2f}°, "
+                          f"lag={lag[idx]:.2f}°, limit={STREAM_FEEDBACK_LIMIT_DEG:g}°)")
+                if not in_bounds.all() or lag[idx] > STREAM_FEEDBACK_LIMIT_DEG:
+                    raise RuntimeError(f"{context} unsafe previous streaming command on {detail}")
+                candidate = np.r_[stream_prev, start[-1]]
+                try:
+                    check_path(candidate)
+                except ValueError as error:
+                    if lag[idx] > max_step:
+                        raise RuntimeError(f"{context} no safe continuous bridge from previous streaming "
+                                           f"command on {detail} within max_step={max_step:g}°") from error
+                    try:
+                        check_path(start)
+                    except ValueError as fallback_error:
+                        raise RuntimeError(f"{context} no safe measured fallback from previous streaming "
+                                           f"command on {detail}") from fallback_error
+                else:
+                    origin = candidate
+            except BaseException as error:
+                self._freeze_after_error(bounds, error, preserve_gripper_goal=preserve_gripper_goal)
+                raise
+        elif origin is start:
             check_path(start)
         limits = np.r_[np.full(5, max_step - quantization), motion["gripper_step"]]
-        sent = origin[:5].copy()
+        # 即使短距离回退到实测起点，首条量化指令也必须相对上条流式指令限步。
+        sent = stream_prev.copy() if stream_bridge else origin[:5].copy()
         dt = 1.0 / motion["control_hz"]
         tolerance = motion["fine_settle_deg" if fine else "transit_settle_deg"]
         correction_limit = motion["gravity_feedforward_limit_deg"]
         target_q = target[:5]
         # 按整段起止姿态选前馈，途经点和短插值步沿用同一个补偿向量。
         nominal_ff = self._gravity_goal(target_q, z_dir, correction_limit, start=start[:5]) - target_q
+        if z_dir == "auto" and step_guard is not None and np.any(nominal_ff):
+            # 单向回抬通道可能禁止对过补的终点反向微调，须在起步前排除这种前馈。
+            try:
+                step_guard(target_q + nominal_ff, target_q)
+            except ValueError:
+                nominal_ff = np.zeros_like(target_q)
         margin = max_step - quantization / 2
         gripper_has_moved = False
 
+        def pace() -> None:
+            nonlocal next_tick
+            next_tick += dt
+            now = time.monotonic()
+            sleep_s = next_tick - now
+            if sleep_s > 0:
+                time.sleep(sleep_s)
+            else:
+                next_tick = now
+
         try:
-            for reference in minimum_jerk_samples(origin, target, limits, via=via):
-                stamp = time.monotonic()
+            samples = list(minimum_jerk_samples(origin, target, limits, via=via))
+            total_steps = len(samples)
+            self._log_motion("smooth_start", label=label, actual=start, origin=origin, target=target,
+                             ff=nominal_ff, steps=total_steps)
+            next_tick = last_sample = time.monotonic()
+            for step_idx, reference in enumerate(samples, 1):
                 if check_cancel is not None and check_cancel():
                     raise MotionCanceled("Guard canceled smooth motion")
                 actual, _ = self.motor_snapshot()
+                now = time.monotonic()
+                tick_ms = (now - last_sample) * 1000
+                last_sample = now
                 grip = None if gripper_opening is None else float(reference[-1])
                 intended = reference[:5]
-                # 反馈与轨迹的偏差过大时停止推进，避免对滞后或受阻的舵机继续叠加位移。
-                if np.max(abs(actual[:5] - intended)) > SMOOTH_FEEDBACK_LIMIT_DEG:
-                    raise RuntimeError("Smooth move goal diverged from feedback by more than 4.5°")
-                corrected = np.clip(intended + nominal_ff,
+                # 反馈只能与上一条已发送指令比较，不能计入下一步的预期位移。
+                diff = actual[:5] - sent
+                idx = int(np.argmax(abs(diff)))
+                if abs(diff[idx]) > SMOOTH_TRACKING_LIMIT_DEG:
+                    raise RuntimeError(
+                        f"{context} goal diverged from feedback by more than {SMOOTH_TRACKING_LIMIT_DEG:g}° "
+                        f"on {JOINTS[idx]} (error={diff[idx]:+.2f}°, actual={actual[idx]:.2f}°, "
+                        f"sent={sent[idx]:.2f}°, intended={intended[idx]:.2f}°, "
+                        f"step {step_idx}/{total_steps}, tick_ms={tick_ms:.2f})")
+                u = step_idx / total_steps
+                ff_scale = u ** 3 * (10.0 + u * (-15.0 + 6.0 * u))
+                corrected = np.clip(intended + ff_scale * nominal_ff,
                                     np.maximum(bounds[0], sent - margin), np.minimum(bounds[1], sent + margin))
-                try:
-                    sent, ticks = self._quantized_goal(corrected, grip, actual[:5], bounds, sent,
-                                                       max_step, SMOOTH_FEEDBACK_LIMIT_DEG, step_guard=step_guard)
-                except ValueError:
-                    if np.array_equal(corrected, intended):
+                for candidate in (corrected, intended):
+                    try:
+                        sent, ticks = self._quantized_goal(
+                            candidate, grip, actual[:5], bounds, sent, max_step,
+                            SMOOTH_RELATIVE_LIMIT_DEG, step_guard=step_guard)
+                        break
+                    except ValueError as err:
+                        if candidate is corrected and not np.array_equal(corrected, intended):
+                            continue
+                        if stream_bridge and step_idx == 1:
+                            raise RuntimeError(
+                                f"{context} no quantized bridge from previous streaming command on {JOINTS[idx]} "
+                                f"(actual={actual[idx]:.2f}°, stream_prev={sent[idx]:.2f}°, "
+                                f"max_step={max_step:g}°): {err}") from err
                         raise
-                    sent, ticks = self._quantized_goal(intended, grip, actual[:5], bounds, sent,
-                                                       max_step, SMOOTH_FEEDBACK_LIMIT_DEG, step_guard=step_guard)
                 if (on_gripper_write is not None and not gripper_has_moved
                         and ticks.get("gripper") == initial_ticks["gripper"]):
                     # 首个量化步等于实测位置时，保持原闭爪预载直到真正开始开爪。
@@ -557,7 +692,9 @@ class SO101ServoBus:
                 if on_gripper_write is not None and "gripper" in ticks:
                     gripper_has_moved = True
                     on_gripper_write(ticks["gripper"])
-                time.sleep(max(0.0, dt - (time.monotonic() - stamp)))
+                self._log_motion("smooth_moving", label=label, step=step_idx, tick_ms=round(tick_ms, 2),
+                                 actual=actual, intended=intended, sent=sent)
+                pace()
 
             needed = motion["precise_settle_frames" if fine else "transit_settle_frames"]
             # 连续多帧满足腕臂关节和夹爪的到位容差后才回报完成。
@@ -578,7 +715,8 @@ class SO101ServoBus:
             trim_bounds = (np.maximum(bounds[0], target_q - correction_limit),
                            np.minimum(bounds[1], target_q + correction_limit))
             # 最坏情况 12 次微补 × 冷却间隔不会误报超时。
-            deadline = time.monotonic() + 2.5
+            settle_start = time.monotonic()
+            deadline = settle_start + 2.5
             while time.monotonic() < deadline:
                 if check_cancel is not None and check_cancel():
                     raise MotionCanceled("Guard canceled smooth-motion settling")
@@ -586,8 +724,15 @@ class SO101ServoBus:
                 self.kin.check_step_safety(actual[:5], actual[:5], bounds=bounds)
                 if step_guard is not None:
                     step_guard(actual[:5], actual[:5])
-                if np.max(abs(actual[:5] - sent)) > SMOOTH_FEEDBACK_LIMIT_DEG:
-                    raise RuntimeError("Smooth move feedback diverged during settling")
+                diff = actual[:5] - sent
+                idx = int(np.argmax(abs(diff)))
+                if abs(diff[idx]) > SMOOTH_TRACKING_LIMIT_DEG:
+                    raise RuntimeError(
+                        f"{context} feedback diverged during settling on {JOINTS[idx]} "
+                        f"(error={diff[idx]:+.2f}°, limit={SMOOTH_TRACKING_LIMIT_DEG:g}°, "
+                        f"actual={actual[idx]:.2f}°, sent={sent[idx]:.2f}°, trim_steps={trim_steps}, "
+                        f"elapsed={time.monotonic()-settle_start:.3f}s)")
+                self._log_motion("smooth_settling", label=label, actual=actual, sent=sent, trim_steps=trim_steps)
                 err = target_q - actual[:5]
                 error = np.max(abs(err))
                 stable = prev_actual is not None and np.max(abs(actual[:5]-prev_actual)) < .15
@@ -608,7 +753,7 @@ class SO101ServoBus:
                         try:
                             next_sent, ticks = self._quantized_goal(
                                 corrected, None, actual[:5], bounds, sent, max_step,
-                                SMOOTH_FEEDBACK_LIMIT_DEG, step_guard=step_guard, goal_bounds=trim_bounds)
+                                SMOOTH_RELATIVE_LIMIT_DEG, step_guard=step_guard, goal_bounds=trim_bounds)
                         except ValueError:
                             # 微调没有安全的量化目标时，保留上一条指令。
                             pass
@@ -623,7 +768,7 @@ class SO101ServoBus:
                                 stable_frames = 0
                                 seen = 0
                                 trim_cooldown_until = time.monotonic() + trim_cooldown_s
-                                time.sleep(dt)
+                                pace()
                                 continue
                     trim_done = True
                 arrived = error <= tolerance
@@ -637,9 +782,15 @@ class SO101ServoBus:
                 seen = seen + 1 if arrived and opened and not trim_pending else 0
                 if seen >= needed:
                     self._last_settled_goal = (sent.copy(), actual[:5].copy())
+                    self._log_motion("smooth_done", label=label, actual=actual, sent=sent, trim_steps=trim_steps)
                     return
-                time.sleep(dt)
-            raise RuntimeError("Smooth move failed to settle")
+                pace()
+            idx = int(np.argmax(abs(target_q - actual[:5])))
+            grip_error = 0. if gripper_opening is None else gripper_opening - actual[-1]
+            raise RuntimeError(
+                f"{context} failed to settle on {JOINTS[idx]} (error={target_q[idx]-actual[idx]:+.2f}°, "
+                f"actual={actual[idx]:.2f}°, target={target_q[idx]:.2f}°, sent={sent[idx]:.2f}°, "
+                f"trim_steps={trim_steps}, gripper_error={grip_error:+.2f}%)")
         except BaseException as error:
             self._last_settled_goal = None
             self._freeze_after_error(bounds, error, preserve_gripper_goal=preserve_gripper_goal)
@@ -653,7 +804,7 @@ class SO101ServoBus:
         last_sent, last_actual = settled
         if (np.all(last_sent >= bounds[0]) and np.all(last_sent <= bounds[1])
                 and np.max(abs(start - last_actual)) <= PRELOAD_ACTUAL_TOL_DEG
-                and np.max(abs(start - last_sent)) <= SMOOTH_FEEDBACK_LIMIT_DEG - 1.0):
+                and np.max(abs(start - last_sent)) <= PRELOAD_GOAL_TOL_DEG):
             return last_sent.copy()
         return None
 
@@ -670,12 +821,12 @@ class SO101ServoBus:
             return False
         last_sent, last_actual = settled
         if (np.max(abs(hold - last_actual)) > PRELOAD_ACTUAL_TOL_DEG
-                or np.max(abs(last_sent - hold)) > SMOOTH_FEEDBACK_LIMIT_DEG - 1.0
+                or np.max(abs(last_sent - hold)) > PRELOAD_GOAL_TOL_DEG
                 or self._preload_origin(settled, measured, bounds) is None):
             return False
         try:
             self.kin.check_step_safety(measured, last_sent, bounds=bounds,
-                                       max_step_deg=SMOOTH_FEEDBACK_LIMIT_DEG)
+                                       max_step_deg=PRELOAD_GOAL_TOL_DEG + 1.0)
             goal = self.bus.sync_read("Goal_Position", normalize=False)
             goal_deg = np.array([self._decode({m: int(goal[m])})[0] for m in JOINTS])
         except (ValueError, KeyError, TypeError):
@@ -712,6 +863,8 @@ class SO101ServoBus:
             self.hold_current_pose(bounds, preserve_gripper_goal=preserve_gripper_goal)
         except Exception as hold_error:
             raise RuntimeError(f"Six-motor freeze failed after {error}: {hold_error}") from hold_error
+        finally:
+            self._log_motion("freeze", reason=str(error), preserve_gripper_goal=preserve_gripper_goal)
 
     def close_gripper_and_verify(self, q_hold_deg: np.ndarray, bounds: Bounds, *,
                                  check_cancel: Callable[[], bool] | None = None,

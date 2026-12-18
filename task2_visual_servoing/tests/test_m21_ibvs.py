@@ -20,8 +20,11 @@ from task2_visual_servoing.config.loader import CONFIG_DIR, load_config
 from task2_visual_servoing.control.ibvs_controller import StackedIBVSController
 from task2_visual_servoing.control.m21_state_machine import ActionType, M21StateMachine, State, StateAction
 from task2_visual_servoing.core.kinematics import JOINTS, MOTORS, SO101Kinematics, interaction_xy
-from task2_visual_servoing.core.servo_bus import MotionCanceled, SO101ServoBus, load_magnitude, minimum_jerk_samples
-from task2_visual_servoing.core.wrist_stream import WristCameraStream
+from task2_visual_servoing.core.servo_bus import (
+    MotionCanceled, SMOOTH_RELATIVE_LIMIT_DEG, SMOOTH_TRACKING_LIMIT_DEG, SO101ServoBus,
+    load_magnitude, minimum_jerk_samples,
+)
+from task2_visual_servoing.core.wrist_stream import WristCameraStream, _read_exact
 from task2_visual_servoing.perception.gemini305_rgbd import (
     ExternalCubeEstimate,
     Gemini305Stream,
@@ -438,6 +441,14 @@ class M21Test(unittest.TestCase):
         self.assertEqual(load_magnitude(-42), 42)
         self.assertEqual(load_magnitude(1024 + 42), 42)
 
+    def test_minimum_jerk_caps_arm_steps_independently_of_gripper(self):
+        limits = np.r_[np.full(5, .95), 3.]
+        path = np.vstack([np.zeros(6), *minimum_jerk_samples(np.zeros(6), np.arange(1., 7.) * 3, limits)])
+        steps = abs(np.diff(path, axis=0))
+        self.assertLessEqual(steps[:, :5].max(), self.kin.max_step_deg)
+        self.assertGreater(steps[:, 5].max(), self.kin.max_step_deg)
+        self.assertEqual(limits[0], .95)
+
     def fake_servo(self):
         bus = MagicMock()
         bus.motors = {name: SimpleNamespace(id=i, model="sts3215") for i, name in enumerate(MOTORS)}
@@ -539,19 +550,51 @@ class M21Test(unittest.TestCase):
                 self.assertNotEqual(ticks["gripper"], commanded[-1])
                 self.assertIsNone(arm._last_sent_q)
 
-    def test_smooth_motion_stops_at_four_point_five_degrees_of_lag(self):
+    def test_smooth_motion_stops_when_previous_command_exceeds_tracking_limit(self):
         arm, bus, ticks = self.fake_servo()
         pose, _ = arm.motor_snapshot()
         arm._last_sent_q = pose[:5].copy()
-        target = pose[:5] + [8, 0, 0, 0, 0]
+        target = pose[:5] + [12, 0, 0, 0, 0]
+        self.assertEqual(SMOOTH_TRACKING_LIMIT_DEG, 8.)
         with (patch("task2_visual_servoing.core.servo_bus.time.sleep"),
-              self.assertRaisesRegex(RuntimeError, "4.5°")):
-            arm.move_smooth_to(target, None, self.kin.bounds)
+              self.assertRaisesRegex(RuntimeError, r"Smooth move.*hover.*diverged from feedback.*8°.*"
+                                                   r"shoulder_pan.*sent=.*intended=.*step \d+/\d+.*tick_ms")):
+            arm.move_smooth_to(target, None, self.kin.bounds, label="hover")
         self.assertEqual(bus.sync_write.call_args.args[1], ticks)
         for command in bus.sync_write.call_args_list[:-1]:
             decoded = arm._decode(command.args[1])
-            self.assertLessEqual(np.max(abs(decoded - pose[:5])), 4.5)
+            self.assertLessEqual(np.max(abs(decoded - pose[:5])), SMOOTH_RELATIVE_LIMIT_DEG)
+        self.assertGreater(decoded[0] - pose[0], SMOOTH_TRACKING_LIMIT_DEG)
         self.assertIsNone(arm._last_sent_q)
+
+    def test_smooth_ramps_full_feedforward_under_lag(self):
+        arm, bus, ticks = self.fake_servo()
+        start = arm.motor_snapshot()[0][:5]
+        target = start + [0., -12., 0., 0., 0.]
+        motion = self.cfg["motion"]
+        tick = 360 / 4095
+        commands = []
+        ff = arm._gravity_goal(target, "up", motion["gravity_feedforward_limit_deg"], start=start) - target
+
+        def write(_register, values, **_options):
+            ticks.update(values)
+            sent = arm._decode(values)[:5]
+            commands.append(sent)
+            if abs(sent[1] - target[1] - ff[1]) > tick / 2:
+                ticks["shoulder_lift"] += 45  # 3.96° 跟随滞后
+            else:
+                for name, offset in zip(JOINTS, ff, strict=True):
+                    ticks[name] -= round(offset / tick)
+
+        bus.sync_write.side_effect = write
+        with patch("task2_visual_servoing.core.servo_bus.time.sleep"):
+            arm.move_smooth_to(target, None, self.kin.bounds, fine=True, z_dir="up")
+        self.assertLessEqual(max(abs(commands[0] - start)), tick)
+        self.assertLessEqual(np.max(abs(np.diff(commands, axis=0))), motion["fine_step_deg"])
+        np.testing.assert_allclose(commands[-1], target + ff, atol=tick/2)
+        u = np.arange(1, len(commands)+1) / len(commands)
+        s = u**3 * (10 - 15*u + 6*u**2)
+        np.testing.assert_allclose(commands, start + s[:, None] * (target + ff - start), atol=tick)
 
     def test_smooth_up_feedforward_compensates_mocked_static_sag(self):
         arm, bus, ticks = self.fake_servo()
@@ -726,6 +769,32 @@ class M21Test(unittest.TestCase):
                 _save_overlay(path, np.zeros_like(image))
             np.testing.assert_array_equal(cv2.imread(str(path)), np.zeros_like(image))
             self.assertEqual(list(Path(directory).iterdir()), [path])
+
+    def test_directshow_exact_read_handles_chunks_and_eof(self):
+        stream = MagicMock()
+        stream.read.side_effect = [b"ab", b"c", b"def", b"xy", b""]
+        self.assertEqual(_read_exact(stream, 6), b"abcdef")
+        self.assertEqual(_read_exact(stream, 6), b"xy")
+        self.assertEqual([call.args[0] for call in stream.read.call_args_list], [6, 4, 3, 6, 4])
+
+    def test_wrist_timeout_includes_bounded_ffmpeg_diagnostics_and_close_is_idempotent(self):
+        stream = WristCameraStream("dshow:mock", (2, 2))
+        proc = MagicMock(stdout=io.BytesIO(), stderr=io.BytesIO(b"old\n"*30 + b"busy\n\nexit\nfailed\n"))
+        proc.poll.return_value = 17
+        with (patch.object(stream, "_directshow_command", return_value=["ffmpeg.exe"]),
+              patch("task2_visual_servoing.core.wrist_stream.subprocess.Popen", return_value=proc),
+              patch.object(stream, "_drain")):
+            stream.start()
+            self.addCleanup(stream.close)
+            stream._stderr_worker.join(1.)
+            self.assertFalse(stream._stderr_worker.is_alive())
+            self.assertEqual(len(stream._stderr_tail), 20)
+            with self.assertRaisesRegex(TimeoutError, r"^No new wrist frame before deadline.*timeout=0.00s.*"
+                                                      r"ffmpeg_exit=17.*busy \| exit \| failed"):
+                stream.read_latest(0.)
+            stream.close()
+            stream.close()
+            self.assertTrue(proc.stdout.closed and proc.stderr.closed)
 
     def test_directshow_request_and_offline_cli(self):
         stream = WristCameraStream("dshow:USB HD Camera", (1280, 720))

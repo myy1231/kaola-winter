@@ -11,6 +11,7 @@ task2-so101-save [子命令] [选项] — 运行 Task 2 并自动保存本轮日
 
 每次运行自动创建独立目录：outputs/task2-so101-runs/run-YYYYMMDD-HHMMSS-XXXXXX/
   - run.log         完整终端输出
+  - motion.jsonl    运动指令、反馈、状态切换与错误（仅实机运行）
   - overlay.png     实时视觉叠加图（check 子命令保存为 green_check.png）
   - report.json     结构化叠放/抓放报告（若脚本生成）
 
@@ -49,6 +50,9 @@ if [[ ${1:-} == check ]]; then
     extra_args+=(--save "$run_dir/green_check.png")
   fi
 else
+  if [[ ${1:-} != dry-run ]] && ! has_flag --dry-run "$@" && ! has_flag --motion-log "$@"; then
+    extra_args+=(--motion-log "$run_dir/motion.jsonl")
+  fi
   if ! has_flag --save-overlay "$@"; then
     extra_args+=(--save-overlay "$run_dir/overlay.png")
   fi

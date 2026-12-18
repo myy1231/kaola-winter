@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import signal
 import sys
+from threading import Condition, Thread
 import time
 
 import cv2
@@ -47,6 +48,7 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
     ):
         parser.add_argument("--" + key, action="store_true", help=help_text)
     parser.add_argument("--save-overlay", type=Path, metavar="PNG")
+    parser.add_argument("--motion-log", type=Path, metavar="JSONL")
     parser.add_argument("--report-json", type=Path, metavar="JSON")
     parser.add_argument("--sdk-path")
     parser.add_argument("--config", type=Path)
@@ -117,14 +119,59 @@ def _dry_run(cfg: dict, kin: SO101Kinematics, *, pick_only: bool = False) -> Non
           f"place {machine.place_tilt_deg:g}°, return home ({len(release.retreat_deg)} retreat points).")
 
 
+class _MotionLog:
+    """记录相对启动时间。运动逐帧缓冲，状态切换及停止时刷盘。"""
+
+    def __init__(self, path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.file = path.open("w", encoding="utf-8")
+        self.start = time.monotonic()
+
+    def __enter__(self):
+        return self
+
+    def __call__(self, record: dict) -> None:
+        if self.file.closed:
+            return
+        data = {"t": round(time.monotonic() - self.start, 6), **record}
+        try:
+            self.file.write(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n")
+            if record["event"] in ("state", "hold", "smooth_done", "freeze", "error"):
+                self.file.flush()
+        except OSError as error:
+            print(f"Motion log write failed. {error}", file=sys.stderr)
+            self.close()
+
+    def close(self) -> None:
+        try:
+            self.file.close()
+        except OSError as error:
+            print(f"Motion log close failed. {error}", file=sys.stderr)
+
+    def __exit__(self, exc_type, error, traceback):
+        try:
+            if error is not None:
+                self({"event": "error", "type": exc_type.__name__, "message": str(error)})
+        finally:
+            self.close()
+
+
 class _LiveArm:
     """共享舵机健康时钟、操作员退出和持物负载读数。"""
 
-    def __init__(self, arm: SO101ServoBus, bounds: Bounds, args: argparse.Namespace):
+    def __init__(self, arm: SO101ServoBus, bounds: Bounds, args: argparse.Namespace,
+                 motion_log: _MotionLog | None = None):
         self.arm, self.bounds, self.args = arm, bounds, args
+        self.motion_log = motion_log
         self.last_health = float("-inf")
-        self.last_overlay = float("-inf")
         self.completed = False
+        self._writer = None
+        self._pending = None
+        self._closing = False
+        self._condition = Condition()
+        if getattr(args, "save_overlay", None) is not None:
+            self._writer = Thread(target=self._write_overlays, name="task2-overlay", daemon=True)
+            self._writer.start()
 
     def poll(self) -> bool:
         if self.args.show and cv2.waitKey(1) & 0xFF in (27, ord("q")):
@@ -147,14 +194,63 @@ class _LiveArm:
     def overlay(self, canvas: np.ndarray, window: str) -> None:
         if self.args.show:
             cv2.imshow(window, canvas)
-        now = time.monotonic()
-        if self.args.save_overlay is not None and now - self.last_overlay >= .5:
-            _save_overlay(self.args.save_overlay, canvas)
-            self.last_overlay = now
+        if self._writer is not None:
+            with self._condition:
+                # 只复用尚未交给编码线程的帧，避免每个控制周期重新分配整图。
+                if (self._pending is None or self._pending.shape != canvas.shape
+                        or self._pending.dtype != canvas.dtype):
+                    self._pending = canvas.copy()
+                    self._condition.notify()
+                else:
+                    np.copyto(self._pending, canvas)
+
+    def _write_overlays(self) -> None:
+        while True:
+            with self._condition:
+                self._condition.wait_for(lambda: self._closing or self._pending is not None)
+                if self._pending is None:
+                    return
+                frame, self._pending = self._pending, None
+            try:
+                _save_overlay(self.args.save_overlay, frame)
+            except Exception as error:
+                print(f"Overlay write failed. {error}", file=sys.stderr)
+            # 正常运行最多每半秒保存一次，退出立即刷新最后一帧。
+            with self._condition:
+                self._condition.wait_for(lambda: self._closing, timeout=.5)
+
+    def close(self, timeout: float = 2.0) -> bool:
+        if self._writer is None:
+            return True
+        with self._condition:
+            self._closing = True
+            self._condition.notify()
+        self._writer.join(timeout=timeout)
+        if self._writer.is_alive():
+            print(f"Overlay writer did not finish within {timeout:g} s", file=sys.stderr)
+            return False
+        self._writer = None
+        return True
 
     def cleanup(self) -> None:
-        if not self.completed:
-            self.arm.hold_current_pose(self.bounds, preserve_gripper_goal=True)
+        try:
+            if not self.completed:
+                self.arm.hold_current_pose(self.bounds, preserve_gripper_goal=True)
+        finally:
+            self.close()
+
+
+def _report_state(live: _LiveArm, phase: str, machine: M21StateMachine | M22StateMachine) -> None:
+    state, reason = machine.state.name, machine.last_transition_reason
+    print(f"{phase} {state}  {reason}", flush=True)
+    if getattr(live, "motion_log", None) is not None:
+        live.motion_log({"event": "state", "phase": phase, "state": state, "reason": reason})
+
+
+def _report_hold(live: _LiveArm, phase: str, state: str, reason: str) -> None:
+    print(f"{phase} HOLD  {reason}", flush=True)
+    if getattr(live, "motion_log", None) is not None:
+        live.motion_log({"event": "hold", "phase": phase, "state": state, "reason": reason})
 
 
 def _sample_q(history: deque, stamp: float) -> tuple[np.ndarray, np.ndarray]:
@@ -179,6 +275,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
     period = 1. / cfg["ibvs"]["control_hz"]
     holding_stationary = False
     previous_state = None
+    last_hold_reason: str | None = None
 
     def observe(timeout: float = .01, *, show: bool = True) -> tuple:
         nonlocal obs
@@ -212,8 +309,10 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
         now, pose, qdot, wrist_obs, ext = observe(period * .65)
         action = machine.step(now, pose[:5], qdot, wrist_obs, ext)
         if machine.state != previous_state:
-            print(f"M2.1 {machine.state.name}  {machine.last_transition_reason}", flush=True)
+            _report_state(live, "M2.1", machine)
             previous_state = machine.state
+        if action.kind != PickAction.HOLD:
+            last_hold_reason = None
         if action.kind == PickAction.STREAM_JOINTS:
             def stream_observation_expired() -> bool:
                 t = time.monotonic()
@@ -222,7 +321,6 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                             and (ext is None or ext.timestamp_s is None
                                  or not 0 <= t-ext.timestamp_s <= settings["external_max_age_s"])))
 
-            live.poll()
             if stream_observation_expired():
                 live.arm.hold_current_pose(live.bounds)
                 holding_stationary = True
@@ -252,15 +350,15 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 hover_deadline = None
                 if live.poll():
                     return True
-                _, _, _, wrist_check, external = observe(.006, show=False)
-                t = time.monotonic()
                 if action.target_source == "external":
-                    source = machine._external(t, external)
+                    external = gemini.get_latest_cube()
+                    source = machine._external(time.monotonic(), external)
                     if source is None or source.timestamp_s is None:
                         return True
                     xy, max_age = source.center_xyz_base_mm[:2], settings["external_max_age_s"]
                 elif action.target_source == "wrist":
-                    source = machine._wrist(t, wrist_check)
+                    _, _, _, wrist_check, _ = observe(.006, show=False)
+                    source = machine._wrist(time.monotonic(), wrist_check)
                     if source is None:
                         return True
                     xy, max_age = source.center_base_mm[:2], settings["wrist_max_age_s"]
@@ -272,12 +370,14 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 hover_deadline = source.timestamp_s + max_age
                 return hover_observation_expired()
 
-            live.poll()
+            print(f"M2.1 SMOOTH_MOVE {action.reason} source={action.target_source}", flush=True)
             try:
                 live.arm.move_smooth_to(action.q_deg, gripper, live.bounds, fine=action.fine,
+                                        label=f"M2.1 {action.reason}", z_dir="auto",
                                         check_cancel=cancel_hover if target_derived else live.poll,
                                         before_write_cancel=hover_observation_expired if target_derived else None)
             except MotionCanceled as error:
+                print(f"M2.1 SMOOTH_MOVE canceled: {error}", flush=True)
                 if not target_derived:
                     raise
                 machine.complete_action(time.monotonic(), action, False, str(error), interrupted=True)
@@ -294,7 +394,12 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             def cancel_plunge() -> bool:
                 nonlocal observation_deadline
                 live.poll()
-                t, actual, _, wrist_check, external = observe(.006, show=False)
+                if machine.require_external:
+                    actual, _ = live.arm.motor_snapshot()
+                    external = gemini.get_latest_cube()
+                    t, wrist_check = time.monotonic(), None
+                else:
+                    t, actual, _, wrist_check, external = observe(.006, show=False)
                 observation_deadline = None
                 if not machine.final_grasp_observation_ok(t, actual[:5], wrist_check, external):
                     return True
@@ -312,6 +417,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             try:
                 live.poll()
                 live.arm.move_smooth_to(action.q_deg, gripper, live.bounds, fine=True,
+                                        label="M2.1 plunge", z_dir=None,
                                         check_cancel=cancel_plunge, before_write_cancel=observation_expired,
                                         via_deg=action.via_deg)
                 if cancel_plunge():
@@ -339,6 +445,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
 
                     live.poll()
                     live.arm.move_smooth_to(action.lift_deg, None, live.bounds, fine=True,
+                                            label="M2.1 lift",
                                             check_cancel=lambda: live.poll() or not live.holding_ok(),
                                             z_dir="up", via_deg=action.lift_via_deg, step_guard=lift_guard,
                                             preserve_gripper_goal=True)
@@ -351,6 +458,9 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             if not holding_stationary:
                 live.arm.hold_current_pose(live.bounds)
                 holding_stationary = True
+            if action.reason and action.reason != last_hold_reason:
+                _report_hold(live, "M2.1", machine.state.name, action.reason)
+                last_hold_reason = action.reason
         elif action.kind == PickAction.DONE:
             return machine
         elif action.kind == PickAction.ABORT:
@@ -599,21 +709,28 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
             time.sleep(.02)
 
     def post_release_move(q: np.ndarray, gripper: float | None, step_guard, *,
-                          fine: bool = False, z_dir: str | None = None) -> None:
+                          label: str, fine: bool = False, z_dir: str | None = None,
+                          extraction_via: tuple[np.ndarray, ...] = ()) -> None:
         while True:
             live.poll()
             try:
-                arm.move_smooth_to(q, gripper, bounds, fine=fine, z_dir=z_dir,
+                arm.move_smooth_to(q, gripper, bounds, fine=fine, z_dir=z_dir, label=label,
+                                   via_deg=extraction_via,
                                    check_cancel=guard, before_write_cancel=observation_expired, step_guard=step_guard)
                 return
             except MotionCanceled:
                 wait_for_post_release_clear()
+                if extraction_via:
+                    # 空爪抽离的路点按高度递增，恢复时不能再向下回到已越过的路点。
+                    height = kin.forward_tcp(arm.motor_snapshot()[0][:5])[2, 3]
+                    extraction_via = tuple(p for p in extraction_via if kin.forward_tcp(p)[2, 3] > height)
 
     try:
         if not touchdown:
             for q, floor in zip((*action.via_deg, action.q_deg), action.path_floors_mm, strict=True):
                 live.poll()
                 arm.move_smooth_to(q, None, bounds, fine=True, check_cancel=guard,
+                                   label=f"M2.2 {action.reason}", z_dir=None,
                                    before_write_cancel=observation_expired,
                                    step_guard=_carried_guard(kin, bounds, action, floor),
                                    preserve_gripper_goal=True)
@@ -621,6 +738,7 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
             step_guard = _carried_guard(kin, bounds, action)
             live.poll()
             arm.move_smooth_to(action.q_deg, None, bounds, fine=True, check_cancel=guard,
+                               label="M2.2 touchdown", z_dir=None,
                                before_write_cancel=observation_expired,
                                via_deg=action.via_deg, step_guard=step_guard, preserve_gripper_goal=True)
             frame, now, actual = sample()
@@ -636,6 +754,7 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
             live.poll()
             try:
                 arm.move_smooth_to(actual[:5], opening, bounds, fine=True,
+                                   label="M2.2 open_gripper", z_dir=None,
                                    check_cancel=guard_opening, before_write_cancel=observation_expired,
                                    step_guard=step_guard,
                                    preserve_gripper_goal=True, on_gripper_write=remember_opening)
@@ -645,7 +764,7 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
                 if not release_started:
                     raise
                 wait_for_post_release_clear()
-                post_release_move(actual[:5], opening, step_guard, fine=True)
+                post_release_move(actual[:5], opening, step_guard, label="M2.2 open_gripper", fine=True, z_dir=None)
             _, ticks = arm.motor_snapshot()
             if not opening_written:
                 raise MotionCanceled("Gripper opening write was never issued")
@@ -667,9 +786,11 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
                 return check
 
             extraction_guard = empty_guard(action.extraction_floor_z_mm)
-            for q in action.retreat_deg:
-                post_release_move(q, None, extraction_guard, fine=True, z_dir=None)
-            post_release_move(action.home_deg, None, empty_guard(action.stack_top_z_mm))
+            if action.retreat_deg:
+                post_release_move(action.retreat_deg[-1], None, extraction_guard, label="M2.2 retreat",
+                                  fine=True, z_dir=None, extraction_via=action.retreat_deg[:-1])
+            post_release_move(action.home_deg, None, empty_guard(action.stack_top_z_mm),
+                              label="M2.2 return_home", z_dir="auto")
     except MotionCanceled as error:
         machine.complete_action(time.monotonic(), action, False, str(error),
                                 interrupted=not holding_lost, released=release_started)
@@ -694,6 +815,7 @@ def _run_stack(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini30
     prev_time = None
     prev_state = None
     hold = False
+    last_hold_reason: str | None = None
     shown_warning = False
     while True:
         cycle = time.monotonic()
@@ -713,15 +835,16 @@ def _run_stack(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini30
             blue_q_deg=None if frame is None else (
                 frame.q_image if frame.blue_q_image is None else frame.blue_q_image))
         if machine.state != prev_state:
-            print(f"M2.2 {machine.state.name}  {machine.last_transition_reason}", flush=True)
+            _report_state(live, "M2.2", machine)
             prev_state = machine.state
         if machine.place_tilt_warning and not shown_warning:
             print(f"放置法向 / Cube normal tilt {machine.actual_place_cube_tilt_deg:g}° exceeds configured warning.")
             shown_warning = True
         if frame is not None and (live.args.show or live.args.save_overlay):
             live.overlay(vision.overlay(frame), "M2.2 Gemini 305")
+        if action.kind != ActionType.HOLD:
+            last_hold_reason = None
         if action.kind == ActionType.STREAM_JOINTS:
-            live.poll()
             oldest_stamp = None
             if frame is not None:
                 oldest_stamp = frame.stamp
@@ -756,6 +879,9 @@ def _run_stack(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini30
             if not hold:
                 live.arm.hold_current_pose(live.bounds, preserve_gripper_goal=True)
                 hold = True
+            if action.reason and action.reason != last_hold_reason:
+                _report_hold(live, "M2.2", machine.state.name, action.reason)
+                last_hold_reason = action.reason
         elif action.kind == ActionType.ABORT:
             raise RuntimeError(action.reason)
         elif action.kind == ActionType.DONE:
@@ -789,6 +915,7 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
     if args.save_overlay is not None:
         args.save_overlay.parent.mkdir(parents=True, exist_ok=True)
     with ExitStack() as cleanup:
+        motion_log = cleanup.enter_context(_MotionLog(args.motion_log)) if args.motion_log is not None else None
         if args.show:
             cleanup.callback(cv2.destroyAllWindows)
         gemini = Gemini305Stream(cfg, args.sdk_path)
@@ -800,13 +927,14 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
             wrist = WristCameraStream(cfg["camera"], tuple(cfg["image_size"]), cfg["camera_fourcc"])
             cleanup.callback(wrist.close)
             wrist.start()
-            for _ in range(cfg["camera_warmup_frames"]):
-                wrist.read_latest()
-        arm = SO101ServoBus(cfg, kin)
+            for i in range(cfg["camera_warmup_frames"]):
+                wrist.read_latest(5.0 if i == 0 else 2.0)
+        arm = SO101ServoBus(cfg, kin, motion_logger=motion_log)
         arm.connect()
         cleanup.callback(arm.disconnect)
         bounds = arm.read_joint_bounds()
-        live = _LiveArm(arm, bounds, args)
+        live = _LiveArm(arm, bounds, args, motion_log)
+        cleanup.callback(live.close)
         actual, ticks = arm.motor_snapshot()
         kin.check_step_safety(actual[:5], actual[:5], bounds=bounds)
         live.poll()
@@ -818,6 +946,8 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
         if args.pick_only:
             live.completed = True
             return 0
+        if wrist is not None:
+            wrist.close()
         return _run_stack(cfg, kin, live, gemini, pick)
 
 
