@@ -135,8 +135,12 @@ def hold(follower):
     follower.bus.sync_write("Goal_Position", {j: ticks[j] for j in MOTORS[:-1]}, normalize=False, num_retry=3)
 
 
-@contextmanager
 def read_only_arms(cfg):
+    return calibrated_buses(cfg)
+
+
+@contextmanager
+def calibrated_buses(cfg):
     """只连总线。包括连接中途失败在内，始终按原力矩状态断开。"""
     from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
     from lerobot.teleoperators.so_leader import SO101Leader, SO101LeaderConfig
