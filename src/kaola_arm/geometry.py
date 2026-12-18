@@ -13,6 +13,7 @@ from scipy.spatial.transform import Rotation
 from .planning import JOINTS, vector
 
 MODEL = Path(__file__).resolve().parents[2] / "models/so101/so101_new_calib.urdf"
+LINKS = ("shoulder_link", "upper_arm_link", "lower_arm_link", "wrist_link", "gripper_link")
 
 
 def numbers(value, shape, name):
@@ -67,10 +68,23 @@ def model_chain():
     return chain
 
 
-def _chain_frames(model_deg):
+@lru_cache(maxsize=1)
+def model_inertials():
+    """读取五根运动连杆的质量（kg）与局部质心（m），供重力柔度补偿使用。"""
+    robot = ET.parse(MODEL).getroot()
+    masses, coms = [], []
+    for name in LINKS:
+        inertial = robot.find(f"link[@name='{name}']/inertial")
+        masses.append(float(inertial.find("mass").get("value")))
+        coms.append(np.fromstring(inertial.find("origin").get("xyz"), sep=" "))
+    return np.asarray(masses, dtype=float), np.asarray(coms, dtype=float)
+
+
+def _chain_frames(model_deg, *, base_transform=None):
     """沿 URDF 链计算关节坐标系，支持单个关节向量及成批关节向量。"""
-    q = np.asarray(model_deg)
-    pose = np.broadcast_to(np.eye(4), (*q.shape[:-1], 4, 4))
+    q = np.asarray(model_deg, dtype=float)
+    root = np.eye(4) if base_transform is None else np.asarray(base_transform, dtype=float)
+    pose = np.broadcast_to(root, (*q.shape[:-1], 4, 4)).copy()
     for i, (origin, axis, _) in enumerate(model_chain()):
         pose = pose @ origin
         if i < len(JOINTS):
@@ -79,11 +93,63 @@ def _chain_frames(model_deg):
         yield pose
 
 
-def forward(model_deg, tcp_mm):
+def gravity_torques_nm(model_deg):
+    """按标称模型角（deg）计算各轴沿 URDF 正转轴承受的静态重力力矩（N·m）。"""
+    q = np.asarray(model_deg, dtype=float)
+    *joint_frames, _ = _chain_frames(q)
+    frames = np.stack(joint_frames, axis=-3)
+    R = frames[..., :3, :3]
+    joints = frames[..., :3, 3] * 0.001
+    local_axes = np.asarray([entry[1] for entry in model_chain()[:len(JOINTS)]], dtype=float)
+    axes = np.einsum("...ijk,ik->...ij", R, local_axes)
+    masses, coms_m = model_inertials()
+    com = joints + np.einsum("...ijk,ik->...ij", R, coms_m)
+    moments = np.cumsum((com * masses[:, None])[..., ::-1, :], axis=-2)[..., ::-1, :]
+    arms = moments - joints * np.cumsum(masses[::-1])[::-1, None]
+    return np.sum(axes * np.cross(arms, [0.0, 0.0, -9.81]), axis=-1)
+
+
+def gravity_compliance(g):
+    """返回各轴重力柔度系数（deg / (N·m)），缺省为零刚性模型。"""
+    return vector(g.get("gravity_compliance_deg_per_nm", (0.0,) * len(JOINTS)),
+                  len(JOINTS), "gravity_compliance_deg_per_nm")
+
+
+def base_mount(g):
+    """返回工作系←URDF base_link 的刚体调平外参，缺省为单位阵。"""
+    raw = g.get("base_mount_transform")
+    if raw is None:
+        return np.eye(4)
+    T = numbers(raw, (4, 4), "base_mount_transform")
+    R = T[:3, :3]
+    if (not np.allclose(R.T @ R, np.eye(3), atol=1e-6)
+            or not np.isclose(np.linalg.det(R), 1.0, atol=1e-6)
+            or not np.allclose(T[3], [0, 0, 0, 1], atol=1e-9)):
+        raise ValueError("无效的 base_mount_transform 刚体变换")
+    return T
+
+
+def effective_model_deg(motor_deg, g):
+    """由电机角（deg）计算叠加重力柔度后的有效模型角（deg），支持单组或批量。"""
+    sign, offset = model_mapping(g)
+    q_nom = np.asarray(motor_deg, dtype=float) * sign + offset
+    k_flex = gravity_compliance(g)
+    if not np.any(k_flex != 0.0):
+        return q_nom
+    return q_nom + k_flex * gravity_torques_nm(q_nom)
+
+
+def forward(model_deg, tcp_mm, *, base_transform=None):
     """按 URDF 次序先乘固定关节变换，再绕关节轴旋转，最后加实测夹持中心偏移。"""
-    *_, pose = _chain_frames(model_deg)
+    *_, pose = _chain_frames(model_deg, base_transform=base_transform)
     pose[:3, 3] += pose[:3, :3] @ tcp_mm
     return pose
+
+
+def forward_motor(motor_deg, g, tcp_mm=None):
+    """由五轴电机角（deg）直接求工作系下的夹持中心位姿（含柔度与底座调平）。"""
+    tcp = vector(g["tcp_offset_mm"] if tcp_mm is None else tcp_mm, 3, "tcp_offset_mm")
+    return forward(effective_model_deg(motor_deg, g), tcp, base_transform=base_mount(g))
 
 
 def model_mapping(g):
@@ -148,12 +214,12 @@ def validate_path(cfg, start, target, *, label="运动轨迹", bounds=None):
     bounds = joint_bounds(cfg) if bounds is None else bounds
     start = check_joint_pose(start, bounds, f"{label}起点")
     target = check_joint_pose(target, bounds, f"{label}终点")
-    sign, offset = model_mapping(g)
     tcp = vector(g["tcp_offset_mm"], 3, "tcp_offset_mm")
+    mount = base_mount(g)
     floor = _min_height(g)
     intervals = max(1, int(np.ceil(np.max(np.abs(target - start)))))
-    angles = np.linspace(start, target, intervals + 1) * sign + offset
-    *joints, tool = _chain_frames(angles)
+    angles = effective_model_deg(np.linspace(start, target, intervals + 1), g)
+    *joints, tool = _chain_frames(angles, base_transform=mount)
     heights = [frame[:, 2, 3] for frame in joints]
     heights.extend((tool[:, 2, 3], tool[:, 2, 3] + tool[:, 2, :3] @ tcp))
     names = [*JOINTS, "夹爪参考点", "夹持中心"]
@@ -195,7 +261,8 @@ def poses_at_xy(cfg, phase, xy, *, bounds=None):
     if cv2.pointPolygonTest(hull, tuple(xy), False) < 0:
         raise ValueError("目标位于实测桌面区域外")
     tcp = vector(g["tcp_offset_mm"], 3, "tcp_offset_mm")
-    sign, offset = model_mapping(g)
+    sign, _ = model_mapping(g)
+    mount = base_mount(g)
     bounds = joint_bounds(cfg) if bounds is None else bounds
     low, high = bounds
     ref = check_joint_pose(setting["reference_deg"], bounds, phase + " reference_deg")
@@ -205,18 +272,18 @@ def poses_at_xy(cfg, phase, xy, *, bounds=None):
     pos_tol, tilt_tol = vector([g["position_tol_mm"], g["tilt_tol_deg"]], 2, "IK 容差")
     if pos_tol <= 0 or not 0 < tilt_tol < 90:
         raise ValueError("IK 容差无效")
-    direction = forward(ref * sign + offset, tcp)[:3, 2]
+    direction = forward_motor(ref, g, tcp)[:3, 2]
 
-    # 底座轴在 URDF 中经固定旋转后才进入基座系，角度还需乘电机方向符号。
+    # 底座轴在 URDF 中经固定旋转及底座调平外参后进入工作系，角度还需乘电机方向符号。
     origin, local_axis, _ = model_chain()[0]
-    pan_axis = origin[:3, :3] @ local_axis
+    pan_axis = (mount @ origin)[:3, :3] @ local_axis
 
     def approach(pan):
         delta = np.deg2rad((pan - ref[0]) * sign[0])
         return Rotation.from_rotvec(pan_axis * delta).apply(direction)
 
     def pose_at(q4):
-        return forward(np.r_[q4, ref[4]] * sign + offset, tcp)
+        return forward_motor(np.r_[q4, ref[4]], g, tcp)
 
     solutions = []
     seed = ref[:4]
@@ -346,8 +413,8 @@ def topdown_pose(
     if cv2.pointPolygonTest(hull, (float(target[0]), float(target[1])), False) < 0:
         raise ValueError(f"目标 ({target[0]:.1f}, {target[1]:.1f}) mm 位于实测桌面工作区外")
 
-    sign, offset = model_mapping(g)
     tcp = vector(g["tcp_offset_mm"] if tcp_offset_mm is None else tcp_offset_mm, 3, "tcp_offset_mm")
+    mount = base_mount(g)
     low, high = joint_bounds(cfg) if bounds is None else bounds
     low, high = low.copy(), high.copy()
 
@@ -359,12 +426,13 @@ def topdown_pose(
         raise ValueError("俯视 IK 关节安全区间交集为空，请检查 wrist_roll_safe_deg 与关节限位")
 
     pos_tol, tilt_tol = vector([g["position_tol_mm"], g["tilt_tol_deg"]], 2, "IK 容差")
-    radial = np.array([target[0], target[1], 0.0], dtype=float)
+    radial = np.array([target[0] - mount[0, 3], target[1] - mount[1, 3], 0.0], dtype=float)
     radial /= max(np.linalg.norm(radial), 1e-6)
     # 期望夹爪进给方向：以竖直向下 [0, 0, -1] 为主，向外沿径向微倾 tilt_deg。
     z_des = np.sin(np.deg2rad(tilt_deg)) * radial + np.cos(np.deg2rad(tilt_deg)) * np.array([0.0, 0.0, -1.0])
 
-    default_seed = np.array([np.rad2deg(np.arctan2(target[1], target[0])), 10.0, 20.0, 45.0, -90.0])
+    default_seed = np.array([np.rad2deg(np.arctan2(target[1] - mount[1, 3], target[0] - mount[0, 3])),
+                             10.0, 20.0, 45.0, -90.0])
     seed_margin = np.minimum(1.0, (high - low) * 0.25)
     start_seed = np.clip(default_seed if seed is None else np.asarray(seed, float), low + seed_margin, high - seed_margin)
     unreachable = f"俯视 IK 无法到达 ({target[0]:.1f}, {target[1]:.1f}, {target[2]:.1f}) mm（倾角 {tilt_deg}°）"
@@ -378,7 +446,7 @@ def topdown_pose(
             fixed_roll = float(np.clip(start_seed[4] if seed is not None else neutral_roll_deg, low[4], high[4]))
 
             def residual4(q4):
-                pose = forward(np.r_[q4, fixed_roll] * sign + offset, tcp)
+                pose = forward_motor(np.r_[q4, fixed_roll], g, tcp)
                 return np.r_[
                     (pose[:3, 3] - target) / pos_tol,
                     (pose[:3, 2] - z_des) / np.deg2rad(tilt_tol),
@@ -386,7 +454,7 @@ def topdown_pose(
 
             fit4 = least_squares(residual4, start_seed[:4], bounds=(low[:4], high[:4]), max_nfev=300)
             q5 = np.r_[fit4.x, fixed_roll]
-            pose = forward(q5 * sign + offset, tcp)
+            pose = forward_motor(q5, g, tcp)
             pos_err = float(np.linalg.norm(pose[:3, 3] - target))
             z_err = float(np.rad2deg(np.arccos(np.clip(pose[:3, 2] @ z_des, -1.0, 1.0))))
             if fit4.success and pos_err <= pos_tol and z_err <= tilt_tol:
@@ -410,7 +478,7 @@ def topdown_pose(
         x_des /= np.linalg.norm(x_des)
 
         def residual(q5):
-            pose = forward(q5 * sign + offset, tcp)
+            pose = forward_motor(q5, g, tcp)
             return np.r_[
                 (pose[:3, 3] - target) / pos_tol,
                 (pose[:3, 2] - z_des) / np.deg2rad(tilt_tol),
@@ -418,7 +486,7 @@ def topdown_pose(
             ]
 
         fit = least_squares(residual, start_seed, bounds=(low, high), max_nfev=300)
-        pose = forward(fit.x * sign + offset, tcp)
+        pose = forward_motor(fit.x, g, tcp)
         pos_err = float(np.linalg.norm(pose[:3, 3] - target))
         z_err = float(np.rad2deg(np.arccos(np.clip(pose[:3, 2] @ z_des, -1.0, 1.0))))
         x_err = float(np.rad2deg(np.arccos(np.clip(pose[:3, 0] @ x_des, -1.0, 1.0))))

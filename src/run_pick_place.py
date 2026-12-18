@@ -17,7 +17,7 @@ from kaola_arm.feedback import (
 from kaola_arm.follower import (
     capture_first_view, capture_second_view, execute, read_joint_bounds, read_pose, search_observation, session,
 )
-from kaola_arm.geometry import joint_bounds, load_camera, model_mapping, validate_path
+from kaola_arm.geometry import effective_model_deg, joint_bounds, load_camera, validate_path
 from kaola_arm.perception import SceneNotFound, camera_session, capture_scene, detect, detect_stage1_scene, pink_frame_rim, scene_colors
 from kaola_arm.planning import JOINTS, make_plan, vector
 from kaola_arm.run_recording import record_run
@@ -44,13 +44,13 @@ def save_pair(directory, first, joints, second):
 
 def save_trajectory(path, cfg, steps, observed):
     """输出模型坐标系的关节路点，供 MuJoCo 按指令插值预演。"""
-    sign, zero = model_mapping(cfg["geometry"])
+    g = cfg["geometry"]
     waypoints = [("抓前观察位", observed[:5], float(observed[5]) if len(observed) == 6 else None)]
     waypoints.extend((step.name, step.joints, step.opening) for step in steps)
     trajectory = {
         "joint_names": list(JOINTS),
         "waypoints": [
-            {"name": name, "model_joints_deg": (joints * sign + zero).tolist(), "opening": opening}
+            {"name": name, "model_joints_deg": effective_model_deg(joints, g).tolist(), "opening": opening}
             for name, joints, opening in waypoints
         ],
     }

@@ -53,7 +53,8 @@ def load_model(cfg: dict) -> Model:
 def camera_geometry(cfg):
     gem = cfg["gemini305"]
     rgb = gem["offline_camera_models"]["1280x800"]
-    return (np.linalg.inv(gem["calibration"]["T_base_ext"]),
+    mount = np.asarray(cfg["geometry"].get("base_mount_transform", np.eye(4)), float)
+    return (np.linalg.inv(gem["calibration"]["T_base_ext"]) @ mount,
             np.array(rgb["K"], float), np.array(rgb["dist"], float))
 
 
@@ -113,15 +114,18 @@ def project_marker_corners(q_motor_deg, zero_deg, k_flex, T_tool_marker, marker_
 
 def pose_metrics(q, cfg, model, size=16.):
     T_ext_base, K, dist = camera_geometry(cfg)
+    mount = np.asarray(cfg["geometry"].get("base_mount_transform", np.eye(4)), float)
+    k_flex = np.asarray(cfg["geometry"].get("gravity_compliance_deg_per_nm", (0.,) * 5), float)
     tau = compute_gravity_torques_nm(q, *model)
-    tool = _frames(model.sign * q + model.zero_deg, model.chain)[..., -1, :, :] @ model.chain[5][0]
+    tool = _frames(model.sign * q + model.zero_deg + k_flex * tau, model.chain)[..., -1, :, :] @ model.chain[5][0]
+    tool_world = mount @ tool
     marker = T_ext_base @ tool @ NOMINAL_MARKER
     p = marker[..., :3, 3]
     distance = np.linalg.norm(p, axis=-1)
     cosine = -np.sum(p * marker[..., :3, 2], axis=-1) / distance
     uv, xyz = _project(marker, size, K, dist)
     margin = np.minimum(uv, [1280, 800] - uv).min(axis=(-2, -1))
-    return dict(tool_xyz_mm=tool[..., :3, 3], tau_nm=tau, uv_px=uv.mean(axis=-2),
+    return dict(tool_xyz_mm=tool_world[..., :3, 3], tau_nm=tau, uv_px=uv.mean(axis=-2),
                 margin_px=margin, depth_mm=p[..., 2], distance_mm=distance,
                 incidence_deg=np.rad2deg(np.arccos(np.clip(cosine, -1, 1))),
                 corners_z_mm=xyz[..., 2], corners_px=uv)

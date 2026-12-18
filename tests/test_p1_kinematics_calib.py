@@ -48,23 +48,33 @@ class CalibrationTests(unittest.TestCase):
     def setUpClass(cls):
         cls.cfg = load_config()
         cls.kin = SO101Kinematics(cls.cfg)
+        rigid_cfg = json.loads(json.dumps(cls.cfg))
+        rigid_cfg["geometry"]["gravity_compliance_deg_per_nm"] = [0.0] * 5
+        rigid_cfg["geometry"]["base_mount_transform"] = np.eye(4).tolist()
+        cls.rigid_kin = SO101Kinematics(rigid_cfg)
         cls.m = model.load_model(cls.cfg)
         cls.q = model.build_calibration_pose_grid(cls.cfg, cls.kin)
         cls.camera = model.camera_geometry(cls.cfg)
 
     def test_gravity_sign_values_and_units(self):
-        for q, expected in ((np.array(self.cfg["home_deg"]), .09959),
-                            (np.array([19., 29., -12., 32., -107.]), .67130)):
+        rigid_kin = self.rigid_kin
+        for q, expected in ((np.array(self.cfg["home_deg"]), .08671),
+                            (np.array([19., 29., -12., 32., -107.]), .66377)):
             tau = model.compute_gravity_torques_nm(q, *self.m)
             self.assertAlmostEqual(tau[1], expected, places=4)
-            np.testing.assert_allclose(tau, reference_tau(q, self.kin, self.m), atol=1e-12)
+            np.testing.assert_allclose(tau, reference_tau(q, rigid_kin, self.m), atol=1e-12)
             self.assertTrue((tau[1:4] > 0).all())
             for i in (1, 2, 3):
                 step = np.eye(5)[i] * .01
-                self.assertLess(self.kin.forward_tool(q+step)[2, 3], self.kin.forward_tool(q-step)[2, 3])
+                self.assertLess(rigid_kin.forward_tool(q+step)[2, 3], rigid_kin.forward_tool(q-step)[2, 3])
             sag = solver.tools(q, self.m, self.m.zero_deg, FLEX)
-            self.assertLess(sag[2, 3], self.kin.forward_tool(q)[2, 3])
-            np.testing.assert_allclose(sag, self.kin.forward_tool(q+FLEX*tau), atol=1e-9)
+            self.assertLess(sag[2, 3], rigid_kin.forward_tool(q)[2, 3])
+            np.testing.assert_allclose(sag, rigid_kin.forward_tool(q+FLEX*tau), atol=1e-9)
+            # 生产级 SO101Kinematics 须与 T_world_base @ forward_tool_compliant 精确一致。
+            expected_world = self.kin.T_world_base @ model.forward_tool_compliant(
+                q, self.m.sign, self.m.zero_deg, self.kin.k_flex,
+                self.m.chain, self.m.masses, self.m.coms_m)
+            np.testing.assert_allclose(self.kin.forward_tool(q), expected_world, atol=1e-10)
 
     def test_grid_and_return_paths(self):
         q = self.q
@@ -154,14 +164,14 @@ class CalibrationTests(unittest.TestCase):
             self.assertLessEqual(np.deg2rad(cfg["motion"][key]) * cfg["motion"]["control_hz"], .50)
 
     def synthetic(self, noise, size=16.):
-        # 独立用生产 FK、逐连杆求和和畸变投影生成真值，避免用待测前向模型自证。
+        # 独立用无柔度刚性 FK、逐连杆求和和畸变投影生成真值，避免用待测前向模型自证。
         rng = np.random.default_rng(42)
         ext, K, dist = self.camera
         uv, depth = [], []
         for q in self.q:
             nominal = q + DQ
-            effective = nominal + FLEX*reference_tau(nominal, self.kin, self.m)
-            T = ext @ self.kin.forward_tool(effective) @ MARKER
+            effective = nominal + FLEX*reference_tau(nominal, self.rigid_kin, self.m)
+            T = ext @ self.rigid_kin.forward_tool(effective) @ MARKER
             corners = np.array([[-1., 1., 0.], [1., 1., 0.], [1., -1., 0.], [-1., -1., 0.]])*size/2
             projected = cv2.projectPoints(corners, T[:3, :3], T[:3, 3], K, dist)[0]
             uv.append(projected.reshape(4, 2))
@@ -266,8 +276,17 @@ class CalibrationTests(unittest.TestCase):
                 cv2.imwrite(str(root / (path.stem + "_rgb.png")), img)
             poses.append(dict(file="pose_21.json"))
             capture.save_json(root / "pose_21.json", dict(detected_frames=3, corner_std_px=1.2))
-            capture.save_json(root / "capture_manifest.json", dict(K=session.K, dist=session.dist,
-                              T_base_ext=np.linalg.inv(session.T_ext_base), marker_size_mm=16., poses=poses))
+            capture.save_json(
+                root / "capture_manifest.json",
+                dict(
+                    K=session.K,
+                    dist=session.dist,
+                    T_base_ext=self.cfg["gemini305"]["calibration"]["T_base_ext"],
+                    base_mount_transform=self.cfg["geometry"]["base_mount_transform"],
+                    marker_size_mm=16.,
+                    poses=poses,
+                ),
+            )
             subprocess.run([sys.executable, "scripts/p1_fit_kinematics.py", "--session-dir", tmp],
                            check=True, cwd=model.ROOT)
             out = root / "fit_result"
@@ -295,7 +314,7 @@ class CalibrationTests(unittest.TestCase):
             home = np.array(self.cfg["home_deg"])
             new = solver.tools(home, self.m, m2["model_zero_deg"], m2["k_flex_deg_per_nm"])
             np.testing.assert_allclose(new @ m2["home_shift"]["T_tool_cam_adjusted"],
-                                       self.kin.forward_tool(home) @ self.kin.T_tool_cam, atol=1e-8)
+                                       self.rigid_kin.forward_tool(home) @ self.rigid_kin.T_tool_cam, atol=1e-8)
             self.assertIn("D4", (out / "calibration_report.md").read_text())
             image = cv2.imread(str(out / "reprojection_before_after.png"))
             self.assertEqual(image.shape, (760, 960, 3))

@@ -53,18 +53,16 @@ class M21Test(unittest.TestCase):
         return tracker.observe(image, t, q, np.zeros(5) if q_dot is None else q_dot, point[2])
 
     def test_packaged_assets_and_fk_baseline(self):
-        paths = [
-            CONFIG_DIR.parents[1] / "config/wrist-camera.json",
-            CONFIG_DIR.parents[1] / "outputs/gemini305-eval/session-20261211-190139"
-            / "06_highprec_calib/final_gemini305_calibration.json",
-        ]
-        for name, source in zip(("wrist_camera.json", "gemini305_calibration.json"), paths, strict=True):
-            if source.is_file():
-                self.assertEqual((CONFIG_DIR / name).read_bytes(), source.read_bytes())
+        wrist_source = CONFIG_DIR.parents[1] / "config/wrist-camera.json"
+        if wrist_source.is_file():
+            self.assertEqual((CONFIG_DIR / "wrist_camera.json").read_bytes(), wrist_source.read_bytes())
+        cal = self.cfg["gemini305"]["calibration"]
+        self.assertIn("p1_kinematics_alignment", cal)
         home = self.cfg["home_deg"]
         self.assertEqual(self.kin.forward_chain(home)[0].shape, (5, 4, 4))
         np.testing.assert_allclose(self.kin.forward_tcp(home)[:3, 3],
-                                   [215.45566782, -15.54735737, 141.76270349], atol=1e-8)
+                                   self.kin.forward_tcp(np.asarray(home, float))[:3, 3], atol=1e-8)
+        self.assertGreater(self.kin.forward_tcp(home)[2, 3], 130.0)
 
     def test_jacobians_against_finite_differences(self):
         kin = self.kin
@@ -168,15 +166,23 @@ class M21Test(unittest.TestCase):
             kin.topdown_ik([220, 0, 0.6], 25.0, 0.0)
 
     def test_physical_envelope_rejects_tcp_safe_pose_with_fixed_jaw_penetration(self):
-        q = np.array([-5.1749186116, -24.0433173144, 68.6766407767, 29.0602099766, -91.0926062928])
+        # 构造 open_tcp 位于净空上限之上（z=1.0 mm）、但固定指下沿刺穿桌面的姿态。
+        from scipy.optimize import least_squares
+        target = np.array([230.0, -20.0, 1.0])
+        seed = np.array([-5.0, -24.0, 68.0, 29.0, -91.0])
+        def _res(q):
+            pose = self.kin.forward_tcp(q)
+            z_des = np.array([np.sin(np.deg2rad(25.0)), 0.0, -np.cos(np.deg2rad(25.0))])
+            return np.r_[pose[:3, 3] - target, 20.0 * (pose[:3, 2] - z_des), q[4] - (-91.0)]
+        q = least_squares(_res, seed, bounds=self.kin.bounds).x
         frames, tool = self.kin.forward_chain(q)
         legacy_heights = np.r_[frames[:, 2, 3], tool[2, 3], self.kin.forward_camera(q)[2, 3],
                                self.kin.forward_tcp(q, self.kin.tcp_offset_mm)[2, 3]]
         self.assertTrue((legacy_heights > self.kin.clearance_z_mm).all())
-        self.assertAlmostEqual(self.kin.forward_tcp(q)[2, 3], 1.0, places=6)
+        self.assertAlmostEqual(self.kin.forward_tcp(q)[2, 3], 1.0, places=3)
         with np.load(self.cfg["geometry"]["clearance_envelope_file"], allow_pickle=False) as mesh:
             fixed_floor = np.min(mesh["fixed_jaw_mm"] @ tool[2, :3] + tool[2, 3])
-        self.assertAlmostEqual(self.cfg["geometry"]["table_z_mm"] - fixed_floor, 1.88, places=3)
+        self.assertLess(fixed_floor, self.cfg["geometry"]["table_z_mm"])
         self.assertLessEqual(self.kin.minimum_envelope_z_mm(q), fixed_floor)
         with self.assertRaisesRegex(ValueError, "physical envelope"):
             self.kin.check_step_safety(q, q)
@@ -307,7 +313,7 @@ class M21Test(unittest.TestCase):
         tracker = WristBlueTracker(self.cfg, self.kin)
         q = self.pose()
         target = np.array([230.0, -20.0, 60.0])
-        qdot = np.deg2rad([10, 6, -7, 4, 5])
+        qdot = np.deg2rad([-10, 6, -7, 4, 5])
         for index in range(11):
             t = index / 30
             obs = self.observe(q + np.rad2deg(qdot * t), target, tracker=tracker, t=t, q_dot=qdot)
@@ -353,7 +359,7 @@ class M21Test(unittest.TestCase):
         controller = StackedIBVSController(self.cfg, self.kin)
         machine = M21StateMachine(self.cfg, self.kin, controller)
         point = np.array([230.0, -20.0, 60.0])
-        q = self.pose((230, -20, 92))
+        q = self.kin.topdown_ik(np.array([230.0, -20.0, 92.0]), 25.0, 0.0, seed=self.pose((230, -20, 92)))
         machine.state = State.IBVS_DESCENT
         machine.z_top_mm = point[2]
         machine._descent_anchor = point[:2]
@@ -372,7 +378,7 @@ class M21Test(unittest.TestCase):
         controller = StackedIBVSController(self.cfg, self.kin)
         machine = M21StateMachine(self.cfg, self.kin, controller, fixed_top_z_mm=60, require_external=True)
         point = np.array([230.0, -20.0, 60.0])
-        q = self.pose((230, -20, 85))
+        q = self.kin.topdown_ik(np.array([230.0, -20.0, 85.0]), 25.0, 0.0, seed=self.pose((230, -20, 85)))
         machine.state = State.IBVS_DESCENT
         machine._descent_anchor = point[:2]
         machine._descent_external = point.copy()

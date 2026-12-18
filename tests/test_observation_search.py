@@ -196,7 +196,7 @@ class ObservationSearchTest(unittest.TestCase):
             ("shoulder_lift", -110.5, True),
             ("shoulder_lift", 95.0, False),
             ("elbow_flex", -88.0, False),
-            ("wrist_flex", -88.0, False),
+            ("wrist_flex", -90.0, False),
             ("shoulder_pan", 102.0, False),
             ("wrist_roll", -10.0, False),
         ):
@@ -309,8 +309,10 @@ class ObservationSearchTest(unittest.TestCase):
         self.robot.state = np.r_[first, 45.]
         task = self.cfg["stage1_task"]
         table_z = self.cfg["geometry"]["table_z_mm"]
-        world = rim_points({"center_xy_mm": [312., 0.], "angle_deg": 0.}, task, table_z)
-        initial = raised_scene(camera_at(self.cfg, first), table_z, 40., 17.)
+        # 避开补拍俯仰位下的蓝色夹指遮挡掩膜（exclude_polygons），聚焦验证粉框缺边后的单次补拍回归。
+        pink_center = (312., 35.)
+        world = rim_points({"center_xy_mm": list(pink_center), "angle_deg": 0.}, task, table_z)
+        initial = raised_scene(camera_at(self.cfg, first), table_z, 40., 17., pink_center=pink_center)
         blue = detect(initial, self.cfg["vision"], ("blue",))["blue"]
         rejected = choose_second_view_joints(self.cfg, first, self.bounds, target_uv=blue, rim=world)
 
@@ -318,7 +320,7 @@ class ObservationSearchTest(unittest.TestCase):
             q = self.robot.state[:5].copy()
             if not self.visited or np.max(np.abs(self.visited[-1] - q)) > 1.:
                 self.visited.append(q)
-            frame = raised_scene(camera_at(self.cfg, q), table_z, 40., 17.)
+            frame = raised_scene(camera_at(self.cfg, q), table_z, 40., 17., pink_center=pink_center)
             if np.max(np.abs(rejected - q)) < 1.:
                 frame[(frame == [160, 100, 210]).all(axis=2)] = [175, 190, 200]
             return True, frame
@@ -361,13 +363,15 @@ class ObservationSearchTest(unittest.TestCase):
         first = self.views[0]
         self.robot.state = np.r_[first, 45.]
         table = self.cfg["geometry"]["table_z_mm"]
-        rim = rim_points({"center_xy_mm": [312., 0.], "angle_deg": 0.}, self.cfg["stage1_task"], table)
-        target = detect(raised_scene(camera_at(self.cfg, first), table, 40., 17.),
+        # 避开补拍俯仰位下的蓝色夹指遮挡掩膜（exclude_polygons），聚焦验证拒拍落盘与单次重试时序。
+        pink_center = (312., 35.)
+        rim = rim_points({"center_xy_mm": list(pink_center), "angle_deg": 0.}, self.cfg["stage1_task"], table)
+        target = detect(raised_scene(camera_at(self.cfg, first), table, 40., 17., pink_center=pink_center),
                         self.cfg["vision"], ("blue",))["blue"]
         captures = []
 
         def capture(cfg, cam, *, colors, cube_camera, seg_model):
-            frame = raised_scene(cube_camera, table, 40., 17.)
+            frame = raised_scene(cube_camera, table, 40., 17., pink_center=pink_center)
             captures.append((frame, self.robot.state[:5].copy()))
             if len(captures) == 1:
                 frame[(frame == [160, 100, 210]).all(axis=2)] = [175, 190, 200]

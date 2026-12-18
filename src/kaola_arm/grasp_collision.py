@@ -5,7 +5,7 @@ import mujoco
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from .geometry import model_mapping
+from .geometry import base_mount, effective_model_deg
 from .planning import JOINTS
 
 
@@ -22,6 +22,10 @@ class GraspCollisionScene:
         if not outer > inner > 0 or height <= 0:
             raise ValueError("方框内外尺寸或高度无效")
         spec = mujoco.MjSpec.from_file(str(SCENE))
+        mount = base_mount(cfg["geometry"])
+        base_body = spec.body("base_link")
+        base_body.pos = mount[:3, 3] / 1000.0
+        base_body.quat = Rotation.from_matrix(mount[:3, :3]).as_quat(scalar_first=True)
         spec.geom("table").pos[2] = table - spec.geom("table").size[2]
         spec.geom("blue_cube_geom").size = np.full(3, task["cube_edge_mm"] / 2000.)
         for name, frame in (("source", pink), ("target", orange)):
@@ -39,19 +43,21 @@ class GraspCollisionScene:
                     wall.margin = .002  # 夹指与框壁之间保留 2 mm 的模型净空
         self.model = spec.compile()
         self.data = mujoco.MjData(self.model)
-        self.sign, self.zero = model_mapping(cfg["geometry"])
+        self.geometry = cfg["geometry"]
         self.joints = [self.model.joint(j).qposadr[0] for j in JOINTS]
         self.site = self.model.site("gripper_frame_link").id
         self.cube = self.model.geom("blue_cube_geom").id
         self.cube_q = self.model.joint("blue_cube_free").qposadr[0]
         self.center = np.array(center) / 1000.
         self.rotation = np.array(rotation)
+        self.table_geom = self.model.geom("table").id
+        self.base_body = self.model.body("base_link").id
         self.walls = {g for g in range(self.model.ngeom) if "_wall_" in self.model.geom(g).name}
-        self.supports = self.walls | {self.model.geom("table").id}
+        self.supports = self.walls | {self.table_geom}
         self.jaw_bodies = {self.model.body(n).id for n in ("gripper_link", "moving_jaw_so101_v1_link")}
 
     def _set_arm(self, joints, opening):
-        self.data.qpos[self.joints] = np.deg2rad(joints * self.sign + self.zero)
+        self.data.qpos[self.joints] = np.deg2rad(effective_model_deg(joints, self.geometry))
         jaw = self.model.joint("gripper")
         lo, hi = jaw.range
         self.data.qpos[jaw.qposadr[0]] = lo + opening / 100. * (hi - lo)
@@ -86,6 +92,10 @@ class GraspCollisionScene:
                 mujoco.mj_forward(model, data)
                 for contact in data.contact:
                     g1, g2 = int(contact.geom1), int(contact.geom2)
+                    # 底座固定在桌面边缘，调平外参下忽略其固定底座与桌面之间的静态接触。
+                    if (self.table_geom in (g1, g2)
+                            and self.base_body in (model.geom_bodyid[g1], model.geom_bodyid[g2])):
+                        continue
                     if self.cube in (g1, g2):
                         other = g2 if g1 == self.cube else g1
                         if other in self.supports:

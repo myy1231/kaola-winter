@@ -122,19 +122,27 @@ class LookAtBothPBVSController:
         return orientation @ rotation_z(-self._tool_yaw(q_deg))
 
     def signed_tilt_and_jacobian(self, q_deg: np.ndarray) -> tuple[float, np.ndarray]:
-        """绕肩轴的有符号俯角，在竖直目标处仍有连续导数。"""
+        """绕肩轴的有符号俯角，在竖直目标处仍有连续导数（含底座调平与重力柔度链式法则）。"""
         frames, tool = self.kin.forward_chain(q_deg)
         axes = self.kin._axes_base(frames)
-        radial = np.cross(axes[1], [0., 0., 1.])
+        up = np.array([0., 0., 1.])
+        v = np.cross(axes[1], up)
         reach = tool[:2, 3] - frames[0, :2, 3]
-        if radial[:2] @ reach < 0:
-            radial *= -1
-        radial /= np.linalg.norm(radial)
+        flip = -1.0 if v[:2] @ reach < 0 else 1.0
+        v = flip * v
+        v_norm = float(np.linalg.norm(v))
+        radial = v / v_norm
+        # axes[1] 随第 1 轴转动；当底座存在调平倾角时，radial 相对第 1 轴存在非零导数。
+        dv_dq0 = flip * np.cross(np.cross(axes[0], axes[1]), up)
+        dradial_dq0 = (dv_dq0 - (dv_dq0 @ radial) * radial) / v_norm
         z = tool[:3, 2]
-        horizontal, vertical = z @ radial, -z[2]
+        horizontal, vertical = float(z @ radial), float(-z[2])
         dz = np.cross(axes, z)
-        derivative = (vertical * (dz @ radial) + horizontal * dz[:, 2]) / (
-            horizontal**2 + vertical**2)
+        dhoriz = dz @ radial
+        dhoriz[0] += float(z @ dradial_dq0)
+        derivative = (vertical * dhoriz + horizontal * dz[:, 2]) / (horizontal**2 + vertical**2)
+        if self.kin._has_compliance:
+            derivative = derivative @ self.kin._compliance_jacobian(q_deg)
         return float(np.arctan2(horizontal, vertical)), derivative
 
     def _brake(self, q_deg: np.ndarray, velocity: np.ndarray, blue: BlueBottomPose,

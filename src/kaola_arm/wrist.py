@@ -3,15 +3,13 @@
 import cv2
 import numpy as np
 
-from .geometry import forward, model_mapping, numbers
+from .geometry import forward_motor, numbers
 from .planning import vector
 
 
 def tool_pose(g, joints):
     """gripper_frame_link 是夹爪主体上的固定参考系，开合夹指不会移动它。"""
-    sign, offset = model_mapping(g)
-    q = vector(joints, 5, "实测关节角") * sign + offset
-    return forward(q, np.zeros(3))
+    return forward_motor(vector(joints, 5, "实测关节角"), g, np.zeros(3))
 
 
 def rigid(matrix):

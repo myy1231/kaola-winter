@@ -294,7 +294,9 @@ def run_live(cfg, kin, args, planned, out, stop, hard_stop=None, *, existing_pos
     resuming_verified = bool(prior_poses and prior_plane_check and prior_plane_check.get("passed"))
     manifest = dict(profile=cfg["gemini305"]["profile"], marker_id=args.marker_id,
                     marker_size_mm=args.marker_size_mm, frames_per_pose=args.frames_per_pose,
-                    T_base_ext=stream.T_base_ext, disparity_shift_c_inv_mm=stream.c_inv_mm,
+                    T_base_ext=stream.T_base_ext,
+                    base_mount_transform=cfg["geometry"].get("base_mount_transform"),
+                    disparity_shift_c_inv_mm=stream.c_inv_mm,
                     requires_supervised_recovery=False, poses=prior_poses, status="starting",
                     returned_home=False, settle_wait_s=args.settle_wait_s)
     path = out / "capture_manifest.json"

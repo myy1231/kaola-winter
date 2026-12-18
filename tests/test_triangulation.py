@@ -12,7 +12,7 @@ import cv2
 import numpy as np
 
 from kaola_arm.feedback import refine_stage1_pick
-from kaola_arm.geometry import forward, joint_bounds, load_camera, model_mapping
+from kaola_arm.geometry import forward, forward_motor, joint_bounds, load_camera, model_mapping
 from kaola_arm.grasp_collision import GraspCollisionScene
 from kaola_arm.follower import capture_second_view, choose_second_view_joints
 import run_pick_place
@@ -205,17 +205,16 @@ class TriangulationTests(unittest.TestCase):
             ("place_work", g["place"]["work_z_mm"], tcp),
         ]:
             step = next(s for s in steps if s.waypoint == waypoint)
-            self.assertAlmostEqual(forward(step.joints * sign + offset, effector)[2, 3], expected_z, delta=2.)
+            self.assertAlmostEqual(forward_motor(step.joints, g, effector)[2, 3], expected_z, delta=2.)
         # 近景精修沿用测得的支撑高度；检查传给模型拟合和 IK 的实际参数。
         with patch("kaola_vision.pipeline.fit_cube_pose_3d", return_value=cube) as fit:
             refined = refine_stage1_pick(self.cfg, self.second, second, measured_cube=cube)
         self.assertEqual(fit.call_args.args[2], cube["support_z_mm"])
-        self.assertAlmostEqual(forward(refined["pick_work"] * sign + offset, open_tcp)[2, 3],
+        self.assertAlmostEqual(forward_motor(refined["pick_work"], g, open_tcp)[2, 3],
                                support + 19., delta=2.)
 
     def test_open_tcp_offset_shifts_entry_but_keeps_closed_tcp_centered(self):
         g = self.cfg["geometry"]
-        sign, offset = model_mapping(g)
         tcp = np.array(g["tcp_offset_mm"])
         pink = {"center_xy_mm": [312., 0.], "angle_deg": 0.}
         orange = {"center_xy_mm": [312., -135.], "angle_deg": 0.}
@@ -229,8 +228,8 @@ class TriangulationTests(unittest.TestCase):
             steps = make_plan(self.cfg, {}, self.cfg["image_size"], cube_pose_3d=cube, target_frame_3d=orange)
             pick = next(s for s in steps if s.waypoint == "pick_work" and not s.holding)
             place = next(s for s in steps if s.waypoint == "place_work" and s.holding)
-            pick_poses.append(forward(pick.joints * sign + offset, tcp))
-            place_xyz = forward(place.joints * sign + offset, tcp)[:3, 3]
+            pick_poses.append(forward_motor(pick.joints, g, tcp))
+            place_xyz = forward_motor(place.joints, g, tcp)[:3, 3]
             self.assertLess(np.linalg.norm(place_xyz[:2] - orange["center_xy_mm"]), 1.5)
             self.assertAlmostEqual(place_xyz[2], g["place"]["work_z_mm"], delta=2.)
 

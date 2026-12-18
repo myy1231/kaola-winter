@@ -275,7 +275,13 @@ def _fit_patch(mask: np.ndarray, ignored: np.ndarray, origin: np.ndarray, seed: 
             # 按已知的平放或 FK 法向，校核深度点到立方体表面的残差。
             signed = _surface_residual(samples, top, R, half)
             weight = _HELD_DEPTH_WEIGHT if refine_z else 1.05
-            cost += weight * float(np.mean(np.minimum(signed**2, 6.25)))
+            if independent_z:
+                # 顶面遮挡且独立估高时用 C1 Huber 尾项，避免沿视线滑入 2.5 mm 截断零梯度平台。
+                abs_signed = abs(signed)
+                depth_penalty = np.where(abs_signed <= 2.5, signed**2, 6.25 + 5.0 * (abs_signed - 2.5))
+                cost += weight * float(np.mean(depth_penalty))
+            else:
+                cost += weight * float(np.mean(np.minimum(signed**2, 6.25)))
             if refine_z and not measuring_tilt and not independent_z:
                 cost += .025 * params[3]**2
         if tracking_hint is not None and refine_z and not measuring_tilt and not independent_z:

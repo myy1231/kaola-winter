@@ -14,6 +14,7 @@ from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll")
+LINKS = ("shoulder_link", "upper_arm_link", "lower_arm_link", "wrist_link", "gripper_link")
 MOTORS = (*JOINTS, "gripper")
 Bounds = tuple[np.ndarray, np.ndarray]
 
@@ -57,6 +58,32 @@ def _load_chain(path: Path) -> tuple:
     return tuple(chain)
 
 
+@lru_cache(maxsize=4)
+def _load_inertials(path: Path) -> tuple[np.ndarray, np.ndarray]:
+    """读取五根运动连杆的质量（kg）和局部质心（m），供重力柔度补偿使用。"""
+    root = ET.parse(path).getroot()
+    masses, coms = [], []
+    for name in LINKS:
+        inertial = root.find(f"link[@name='{name}']/inertial")
+        if inertial is None:
+            raise ValueError(f"Missing URDF inertial for {name}")
+        masses.append(float(inertial.find("mass").get("value")))
+        coms.append(np.fromstring(inertial.find("origin").get("xyz"), sep=" "))
+    return np.asarray(masses, dtype=float), np.asarray(coms, dtype=float)
+
+
+def _validate_rigid_transform(matrix, name: str) -> np.ndarray:
+    T = np.asarray(matrix, dtype=float)
+    if T.shape != (4, 4) or not np.isfinite(T).all():
+        raise ValueError(f"Invalid {name}")
+    rotation = T[:3, :3]
+    if (not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-6)
+            or not np.isclose(np.linalg.det(rotation), 1.0, atol=1e-6)
+            or not np.allclose(T[3], [0, 0, 0, 1], atol=1e-9)):
+        raise ValueError(f"Invalid {name}")
+    return T
+
+
 def interaction_xy(x: float, y: float, z_m: float) -> np.ndarray:
     """返回点特征交互矩阵 Ls（2×6），输入为去畸变归一化坐标和正光轴深度（m）。
 
@@ -82,21 +109,26 @@ class SO101Kinematics:
 
     def __init__(self, cfg: dict):
         geometry = cfg["geometry"]
-        self.chain = _load_chain(Path(geometry["urdf_file"]))
+        urdf_path = Path(geometry["urdf_file"])
+        self.chain = _load_chain(urdf_path)
+        self._masses, self._coms_m = _load_inertials(urdf_path)
+        self._local_axes = np.asarray([joint[1] for joint in self.chain[:5]], dtype=float)
         self.sign = np.asarray(geometry["model_sign"], dtype=float)
         self.offset = np.asarray(geometry["model_zero_deg"], dtype=float)
         if self.sign.shape != (5,) or not np.isin(self.sign, [-1, 1]).all():
             raise ValueError("model_sign requires five values of +1 or -1")
+        self.k_flex = np.asarray(geometry.get("gravity_compliance_deg_per_nm", (0.0,) * 5), dtype=float)
+        if self.k_flex.shape != (5,) or not np.isfinite(self.k_flex).all():
+            raise ValueError("gravity_compliance_deg_per_nm requires five finite numbers")
+        self._has_compliance = bool(np.any(self.k_flex != 0.0))
+        self.T_world_base = _validate_rigid_transform(
+            geometry.get("base_mount_transform", np.eye(4)), "base_mount_transform")
         self.tcp_offset_mm = np.asarray(geometry["tcp_offset_mm"], dtype=float)
         # 单侧活动指使张爪时的两指中点偏离闭爪中心，追抓对齐沿用 open_tcp。
         self.open_tcp_mm = self.tcp_offset_mm + cfg["gripper_ticks"]["open_tcp_offset_delta_mm"]
         camera = geometry["camera"]
-        self.T_tool_cam = np.asarray(camera["tool_from_camera"], dtype=float)
+        self.T_tool_cam = _validate_rigid_transform(camera["tool_from_camera"], "wrist hand-eye transform")
         rotation = self.T_tool_cam[:3, :3]
-        if (not np.isfinite(self.T_tool_cam).all() or not np.allclose(rotation.T @ rotation, np.eye(3))
-                or not np.isclose(np.linalg.det(rotation), 1.0)
-                or not np.allclose(self.T_tool_cam[3], [0, 0, 0, 1])):
-            raise ValueError("Invalid wrist hand-eye transform")
         with np.load(geometry["clearance_envelope_file"], allow_pickle=False) as asset:
             groups = [asset[key].astype(float) for key in ("fixed_jaw_mm", "moving_jaw_sweep_mm", "camera_bracket_mm")]
         # 将 CAD 标称的 38 mm 电路板和镜头外壳包络用手眼外参转入 tool，
@@ -152,24 +184,64 @@ class SO101Kinematics:
             raise ValueError("Empty effective joint range")
         return low, high
 
-    def forward_chain(self, q_motor_deg: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """将五轴电机角（deg）转换为五个 base←joint 位姿和末端 base←tool 位姿。
+    def _rigid_frames_base(self, model_deg: np.ndarray) -> np.ndarray:
+        """在 URDF base_link 中沿五轴模型角（deg）计算五个关节坐标系，支持单组或批量。"""
+        q_deg = np.asarray(model_deg, dtype=float)
+        vectors = np.deg2rad(q_deg)[..., None] * self._local_axes
+        rotations = Rotation.from_rotvec(vectors.reshape(-1, 3)).as_matrix().reshape(*q_deg.shape, 3, 3)
+        frames = np.empty((*q_deg.shape, 4, 4), dtype=float)
+        T = np.eye(4)
+        for index, (origin, _, _) in enumerate(self.chain[:5]):
+            frame = frames[..., index, :, :]
+            frame[...] = T @ origin
+            frame[..., :3, :3] = frame[..., :3, :3] @ rotations[..., index, :, :]
+            T = frame
+        return frames
 
-        每个变换的平移均为 mm，末端位姿包含 URDF 中腕部输出侧到 tool 的固定变换。
+    def gravity_torques_nm(self, model_deg: np.ndarray) -> np.ndarray:
+        """按标称模型角（deg）计算各轴沿 URDF 正转轴承受的静态重力力矩（N·m）。"""
+        frames = self._rigid_frames_base(model_deg)
+        R = frames[..., :3, :3]
+        joints = frames[..., :3, 3] * 0.001
+        axes = np.einsum("...ijk,ik->...ij", R, self._local_axes)
+        com = joints + np.einsum("...ijk,ik->...ij", R, self._coms_m)
+        moments = np.cumsum((com * self._masses[:, None])[..., ::-1, :], axis=-2)[..., ::-1, :]
+        arms = moments - joints * np.cumsum(self._masses[::-1])[::-1, None]
+        return np.sum(axes * np.cross(arms, [0.0, 0.0, -9.81]), axis=-1)
+
+    def effective_model_deg(self, q_motor_deg: np.ndarray) -> np.ndarray:
+        """由五轴电机角（deg）换算叠加重力柔度挠曲后的有效 URDF 模型角（deg）。"""
+        q = np.asarray(q_motor_deg, dtype=float)
+        q_nom = q * self.sign + self.offset
+        if not self._has_compliance:
+            return q_nom
+        return q_nom + self.k_flex * self.gravity_torques_nm(q_nom)
+
+    def _compliance_jacobian(self, q_motor_deg: np.ndarray) -> np.ndarray:
+        """返回 ∂(q_eff_motor_rad)/∂(q_motor_rad)（5×5），无柔度时为单位阵。"""
+        if not self._has_compliance:
+            return np.eye(5)
+        h_rad = 1e-6
+        h_deg = np.rad2deg(h_rad)
+        q = np.asarray(q_motor_deg, dtype=float)
+        steps = np.eye(5) * h_deg
+        batch_q = np.vstack((q + steps, q - steps))
+        batch_nom = batch_q * self.sign + self.offset
+        taus = self.gravity_torques_nm(batch_nom)
+        dtau_dq_rad = (taus[:5] - taus[5:]).T / (2.0 * h_rad)
+        return np.eye(5) + np.diag(self.sign * np.deg2rad(self.k_flex)) @ dtau_dq_rad
+
+    def forward_chain(self, q_motor_deg: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """将五轴电机角（deg）转换为五个工作系←joint 位姿和末端工作系←tool 位姿。
+
+        每个变换的平移均为 mm，末端位姿包含底座桌面调平外参、重力柔度及 tool 固定变换。
         """
         q = np.asarray(q_motor_deg, dtype=float)
         if q.shape != (5,) or not np.isfinite(q).all():
             raise ValueError("Expected five finite motor angles in degrees")
-        # 电机方向和零点可能与 URDF 不同，先标定到模型角，再用 rad 构造轴角旋转。
-        model_rad = np.deg2rad(q * self.sign + self.offset)
-        pose = np.eye(4)
-        frames = []
-        for index, (origin, axis, _) in enumerate(self.chain):
-            pose = pose @ origin
-            if index < 5:
-                pose[:3, :3] = pose[:3, :3] @ Rotation.from_rotvec(axis * model_rad[index]).as_matrix()
-                frames.append(pose)
-        return np.asarray(frames), pose
+        frames_base = self._rigid_frames_base(self.effective_model_deg(q))
+        tool_base = frames_base[4] @ self.chain[5][0]
+        return self.T_world_base @ frames_base, self.T_world_base @ tool_base
 
     def forward_tool(self, q_motor_deg: np.ndarray) -> np.ndarray:
         """由五轴电机角（deg）求 base←tool 齐次变换，平移为 mm。"""
@@ -216,15 +288,23 @@ class SO101Kinematics:
         sin_tilt = np.linalg.norm(z[:2])
         # 无符号俯角在竖直处有尖点，采用对称导数零以避免除以极小的 sin(tilt)。
         Jtilt = np.cross(axes, z)[:, 2] / sin_tilt if sin_tilt > 1e-9 else np.zeros(5)
+        if self._has_compliance:
+            M = self._compliance_jacobian(q_motor_deg)
+            Jc = Jc @ M
+            Jtcp = Jtcp @ M
+            Jtilt = Jtilt @ M
         return camera, tcp, Jc, Jtcp, tilt, Jtilt[None, :]
 
     def camera_jacobian_cam_frame(self, q_motor_deg: np.ndarray) -> np.ndarray:
         return self.task_geometry(q_motor_deg)[2]
 
     def tool_rotation_and_axes(self, q_motor_deg: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """返回 base←tool 旋转矩阵和 base 系带电机方向的转轴。"""
+        """返回 base←tool 旋转矩阵和按电机角求导的有效转轴（已含柔度链式法则）。"""
         frames, tool = self.forward_chain(q_motor_deg)
-        return tool[:3, :3], self._axes_base(frames)
+        axes = self._axes_base(frames)
+        if self._has_compliance:
+            axes = self._compliance_jacobian(q_motor_deg).T @ axes
+        return tool[:3, :3], axes
 
     def _minimum_envelope_z_mm(self, T_base_tool: np.ndarray) -> float:
         # 最低点再留 0.1 mm，覆盖夹指扫掠包络离散采样的弦误差。
@@ -264,7 +344,7 @@ class SO101Kinematics:
                                    cube_edge_mm: float = 40.0) -> list[np.ndarray]:
         """给出各连杆、夹爪与相机分组包络，供外置 RGB-D 投影遮挡。"""
         frames, tool = self.forward_chain(q_motor_deg)
-        centers = np.vstack((np.zeros(3), frames[:4, :3, 3], frames[4, :3, 3]))
+        centers = np.vstack((self.T_world_base[:3, 3], frames[:4, :3, 3], frames[4, :3, 3]))
         corners = np.array(list(product((-1.0, 1.0), repeat=3)))
         groups = [np.vstack((a + radius * corners, b + radius * corners))
                   for a, b, radius in zip(centers[:-1], centers[1:], (24, 20, 16, 15, 11), strict=True)]
@@ -465,7 +545,7 @@ class SO101Kinematics:
         low[4] = max(low[4], self.roll_safe_deg[0])
         high[4] = min(high[4], self.roll_safe_deg[1])
         tilt_tol = np.deg2rad(self.tilt_tol_deg)
-        radial = target[:2] - self.chain[0][0][:2, 3]
+        radial = target[:2] - (self.T_world_base @ self.chain[0][0])[:2, 3]
         pan = -np.rad2deg(np.arctan2(radial[1], radial[0])) - 10
         initial = np.array([pan, -25.0, 32.0, 76.0, -90.0])
         start = np.clip(initial if seed is None else seed, low, high)

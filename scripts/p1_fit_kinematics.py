@@ -79,7 +79,11 @@ def read_session(args, cfg):
         depth.append(z if z is not None and np.isfinite(z) and z > 0 else np.nan)
     if len(files) < 4:
         raise ValueError("Need at least four usable poses for leave-one-pose-out calibration")
-    return Session(load_model(cfg), np.linalg.inv(manifest["T_base_ext"]), np.array(manifest["K"], float),
+    mount = np.asarray(
+        manifest.get("base_mount_transform", cfg["geometry"].get("base_mount_transform", np.eye(4))),
+        dtype=float,
+    )
+    return Session(load_model(cfg), np.linalg.inv(manifest["T_base_ext"]) @ mount, np.array(manifest["K"], float),
                    np.array(manifest["dist"], float), size, files, np.array(angles), np.array(corners),
                    np.array(depth), args.depth_weight)
 

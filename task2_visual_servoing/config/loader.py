@@ -155,6 +155,20 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
         raise ValueError("green_min_saturation requires an integer")
     _number(gemini["green_min_saturation"], "green_min_saturation", 0, 255)
     _number(gemini["cube_edge_mm"], "cube_edge_mm", 1)
+    if "gravity_compliance_deg_per_nm" in geometry:
+        compliance = geometry["gravity_compliance_deg_per_nm"]
+        if not isinstance(compliance, list) or len(compliance) != 5:
+            raise ValueError("Invalid geometry.gravity_compliance_deg_per_nm")
+        for idx, value in enumerate(compliance):
+            _number(value, f"geometry.gravity_compliance_deg_per_nm[{idx}]", -15.0, 15.0)
+    if "base_mount_transform" in geometry:
+        mount = geometry["base_mount_transform"]
+        if (not isinstance(mount, list) or len(mount) != 4
+                or any(not isinstance(row, list) or len(row) != 4 for row in mount)):
+            raise ValueError("Invalid geometry.base_mount_transform")
+        for r_idx, row in enumerate(mount):
+            for c_idx, value in enumerate(row):
+                _number(value, f"geometry.base_mount_transform[{r_idx}][{c_idx}]", -1e4, 1e4)
     _validate_stack(cfg["m22_stack"], geometry["table_z_mm"])
     if (gemini["cube_edge_mm"] != cfg["m22_stack"]["cube_edge_mm"]
             or not 0 < cfg["state_machine"]["grasp_depth_mm"] < gemini["cube_edge_mm"]):

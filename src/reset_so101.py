@@ -26,7 +26,7 @@ from kaola_arm.follower import (
     read_joint_bounds,
     session,
 )
-from kaola_arm.geometry import check_joint_pose, forward, joint_bounds, load_camera, model_mapping, park_bounds, validate_path
+from kaola_arm.geometry import check_joint_pose, forward_motor, joint_bounds, load_camera, park_bounds, validate_path
 from kaola_arm.motion import plan_interpolation_fractions
 from kaola_arm.planning import JOINTS, MOTORS, vector
 
@@ -55,10 +55,7 @@ def park_target(cfg):
 
 
 def _tcp_z_mm(cfg, joints_deg):
-    g = cfg["geometry"]
-    sign, zero = model_mapping(g)
-    tcp = vector(g["tcp_offset_mm"], 3, "tcp_offset_mm")
-    pose = forward(np.asarray(joints_deg, dtype=float) * sign + zero, tcp)
+    pose = forward_motor(np.asarray(joints_deg, dtype=float), cfg["geometry"])
     return float(pose[2, 3])
 
 

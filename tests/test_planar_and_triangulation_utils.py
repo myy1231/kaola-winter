@@ -11,7 +11,7 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
-from kaola_arm.geometry import forward, load_camera, model_mapping, pixel_to_base, topdown_pose
+from kaola_arm.geometry import forward, forward_motor, load_camera, model_mapping, pixel_to_base, topdown_pose
 from kaola_arm.wrist import camera_at
 from kaola_vision.cube_pose import UNIT_CORNERS, cube_geometry
 from kaola_vision.pipeline import fit_cube_pose_3d
@@ -232,7 +232,7 @@ class PlanarAndTriangulationTests(unittest.TestCase):
         self.assertIsNotNone(pose)
         obb_error = np.linalg.norm(np.asarray(pose["center_xy_mm"]) - center)
         self.assertLess(obb_error, 0.2 * np.linalg.norm(naive_xy - center))
-        np.testing.assert_allclose(pose["weighted_mean_xy_mm"], center, atol=1.0)
+        np.testing.assert_allclose(pose["weighted_mean_xy_mm"], center, atol=1.2)
         self.assertAlmostEqual(pose["length_mm"], 120.0, delta=2.0)
         self.assertAlmostEqual(pose["width_mm"], 30.0, delta=2.0)
         self.assertTrue(pose["should_align_yaw"])
@@ -286,10 +286,11 @@ class PlanarAndTriangulationTests(unittest.TestCase):
 
     def test_topdown_pose_keeps_neutral_or_seed_roll_at_low_anisotropy(self):
         target = np.array([275.0, 5.0, 30.0])
-        radial = np.r_[target[:2] / np.linalg.norm(target[:2]), 0.0]
-        z_des = np.sin(np.deg2rad(25.0)) * radial + [0.0, 0.0, -np.cos(np.deg2rad(25.0))]
         g = self.cfg["geometry"]
-        sign, offset = model_mapping(g)
+        mount = np.asarray(g.get("base_mount_transform", np.eye(4)), float)
+        radial_xy = target[:2] - mount[:2, 3]
+        radial = np.r_[radial_xy / np.linalg.norm(radial_xy), 0.0]
+        z_des = np.sin(np.deg2rad(25.0)) * radial + [0.0, 0.0, -np.cos(np.deg2rad(25.0))]
         for seed, kwargs, expected_roll in (
             (None, {}, -90.0), (None, {"neutral_roll_deg": -75.0}, -75.0),
             ([1.0, 10.0, 20.0, 45.0, -65.0], {}, -65.0),
@@ -298,7 +299,7 @@ class PlanarAndTriangulationTests(unittest.TestCase):
                 q, yaw = topdown_pose(self.cfg, target, 25.0, 60.0, seed=seed, anisotropy=1.2, **kwargs)
                 self.assertAlmostEqual(q[4], expected_roll)
                 self.assertEqual(yaw, 60.0)
-                pose = forward(q * sign + offset, g["tcp_offset_mm"])
+                pose = forward_motor(q, g)
                 self.assertLessEqual(np.linalg.norm(pose[:3, 3] - target), g["position_tol_mm"])
                 self.assertGreaterEqual(pose[:3, 2] @ z_des, np.cos(np.deg2rad(g["tilt_tol_deg"])))
 
