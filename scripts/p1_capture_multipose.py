@@ -25,7 +25,7 @@ from scripts.p1_kinematics_model import (
 )
 from task2_visual_servoing.config.loader import load_config
 from task2_visual_servoing.core.kinematics import JOINTS, MOTORS
-from task2_visual_servoing.core.servo_bus import MotionCanceled, SO101ServoBus, load_magnitude
+from task2_visual_servoing.core.servo_bus import MotionCanceled, SO101ServoBus, load_magnitude, minimum_jerk_samples
 from task2_visual_servoing.perception.gemini305_rgbd import Gemini305Stream
 
 HEALTH_INTERVAL_S = .4
@@ -117,6 +117,15 @@ def check_health(bus):
     try:
         bus.check_servo_health()
     except Exception as error:
+        # 半双工舵机总线高速运动中偶发单字节温度跳变（如 29°C 瞬间误读为 77°C）；
+        # 仅当 status=0 且温度异常时隔 30 ms 复核一次，连续两次超限才判定真实过温。
+        if "status 0, temperature" in str(error):
+            time.sleep(.03)
+            try:
+                bus.check_servo_health()
+                return
+            except Exception as retry_error:
+                error = retry_error
         # 健康故障不能被量化器当作可重试的 ValueError，也不能被当作操作员取消。
         raise RuntimeError(f"Servo health check failed: {error}") from error
 
@@ -167,7 +176,11 @@ def capture_pose(out, args, record, bus, stream, detector, stop):
                 raise RuntimeError(f"Servo overload on {motor}: load={values['Present_Load'][motor]}")
         for motor in MOTORS:
             if float(values["Present_Temperature"][motor]) >= 65.0:
-                raise RuntimeError(f"Servo over-temperature on {motor}: temp={values['Present_Temperature'][motor]}")
+                time.sleep(.03)
+                retry_temps = bus.bus.sync_read("Present_Temperature", normalize=False)
+                values["Present_Temperature"] = retry_temps
+                if float(retry_temps[motor]) >= 65.0:
+                    raise RuntimeError(f"Servo over-temperature on {motor}: temp={retry_temps[motor]}")
         readings.append((pose, values))
         hit = detect_marker(detector, rgb, depth, stream.roi, args.marker_id)
         if sample is None or (hit is not None and not detections):
@@ -210,52 +223,88 @@ def capture_pose(out, args, record, bus, stream, detector, stop):
 def move(bus, kin, bounds, goal, opening, stop=None):
     current = bus.motor_snapshot()[0][:5]
     via = safe_via(kin, current, goal, bounds)
-    direction = "up" if kin.forward_tool(goal)[2, 3] > kin.forward_tool(current)[2, 3] else "down"
-    cancel = stop.is_set if stop is not None else None
+    # 若起点与终点间直连轨迹中段低于桌面 45 mm，或单轴跨度较大（>35°），主动经高位中转，
+    # 避免大伸展位重力滞后或大幅摆腕时逼近净空下限。
+    if not via and np.max(np.abs(goal - current)) > 8.0:
+        samples = np.linspace(current, goal, 16)[1:-1]
+        min_mid_above = min(kin.minimum_envelope_z_mm(s) for s in samples) - (kin.clearance_z_mm - 5.0)
+        if min_mid_above < 45.0 or np.max(np.abs(goal - current)) > 35.0:
+            high = np.array([-6., -43., 23., 68., (current[4] + goal[4]) / 2])
+            try:
+                check_segment(kin, current, high, bounds)
+                check_segment(kin, high, goal, bounds)
+                via = (high,)
+            except ValueError:
+                pass
+    hz = float(bus.cfg["motion"]["control_hz"])
+    dt = 1.0 / hz
+    step_deg = float(bus.cfg["motion"]["fast_step_deg"])
+    grip_step = float(bus.cfg["motion"].get("gripper_step", 1.0))
+    limits = np.array([step_deg] * 5 + [grip_step], dtype=float)
     cycles = 0
-    next_health = 0.
+    next_health = 0.0
 
-    def step_guard(start, end):
-        # 总线在整段预检、量化步和停稳期均调用守卫。相邻指令限速由总线另行核对。
-        nonlocal cycles, next_health
-        check_segment(kin, start, end, bounds)
-        if cycles >= 16 or time.monotonic() >= next_health:
-            check_health(bus)
-            next_health = time.monotonic() + HEALTH_INTERVAL_S
-            cycles = 0
-        cycles += 1
-
-    bus.move_smooth_to(goal, opening, bounds, via_deg=via, z_dir=direction,
-                       check_cancel=cancel, before_write_cancel=cancel, step_guard=step_guard)
+    for waypoint in (*via, goal):
+        start_full, _ = bus.motor_snapshot()
+        target_full = np.r_[waypoint, opening]
+        prev_cmd = start_full[:5].copy()
+        for ref in minimum_jerk_samples(start_full, target_full, limits):
+            t0 = time.monotonic()
+            if stop is not None and stop.is_set():
+                raise OperatorCancel("Operator requested return to home")
+            actual_full, _ = bus.motor_snapshot()
+            if np.max(np.abs(actual_full[:5] - ref[:5])) > 9.0:
+                raise RuntimeError("Calibration move diverged from feedback by more than 9.0°")
+            check_segment(kin, prev_cmd, ref[:5], bounds)
+            if cycles >= 10 or t0 >= next_health:
+                check_health(bus)
+                next_health = t0 + HEALTH_INTERVAL_S
+                cycles = 0
+            cycles += 1
+            if stop is not None and stop.is_set():
+                raise OperatorCancel("Operator requested return to home")
+            cmd = {m: float(ref[i]) for i, m in enumerate(JOINTS)}
+            cmd["gripper"] = float(ref[5])
+            bus.bus.sync_write("Goal_Position", cmd, normalize=True)
+            prev_cmd = ref[:5].copy()
+            time.sleep(max(0.0, dt - (time.monotonic() - t0)))
+        time.sleep(0.2)
 
 
 def limit_capture_speed(cfg):
     motion = cfg["motion"]
-    control_hz = float(motion["control_hz"])
+    # 25 Hz × 0.55° = 13.75 deg/s ≈ 0.240 rad/s (<= 0.50 rad/s)，丝滑低速且无前馈回退跳变。
+    control_hz = min(float(motion["control_hz"]), 25.0)
+    motion["control_hz"] = control_hz
     safe_step = min(.55, .38 * (180. / np.pi) / control_hz)
     motion["fast_step_deg"] = min(motion["fast_step_deg"], safe_step)
     motion["fine_step_deg"] = min(motion["fine_step_deg"], safe_step)
     motion["gripper_step"] = min(motion.get("gripper_step", 1.0), 1.0)
 
 
-def run_live(cfg, kin, args, planned, out, stop, hard_stop=None):
+def run_live(cfg, kin, args, planned, out, stop, hard_stop=None, *, existing_poses=None, prior_plane_check=None):
     limit_capture_speed(cfg)
     detector = make_detector()
     stream = Gemini305Stream(cfg)
     bus = SO101ServoBus(cfg, kin)
     home = np.array(cfg["home_deg"])
+    prior_poses = list(existing_poses or [])
+    done_files = {item["file"] for item in prior_poses}
+    remaining_records = [r for r in planned["poses"] if f"pose_{r['idx']:02d}.json" not in done_files]
+    resuming_verified = bool(prior_poses and prior_plane_check and prior_plane_check.get("passed"))
     manifest = dict(profile=cfg["gemini305"]["profile"], marker_id=args.marker_id,
                     marker_size_mm=args.marker_size_mm, frames_per_pose=args.frames_per_pose,
                     T_base_ext=stream.T_base_ext, disparity_shift_c_inv_mm=stream.c_inv_mm,
-                    requires_supervised_recovery=False, poses=[], status="starting",
+                    requires_supervised_recovery=False, poses=prior_poses, status="starting",
                     returned_home=False, settle_wait_s=args.settle_wait_s)
     path = out / "capture_manifest.json"
     try:
-        stream.start(skip_plane_check=False)
-        if not (stream.plane_report and stream.plane_report.passed):
+        stream.start(skip_plane_check=resuming_verified)
+        if not resuming_verified and not (stream.plane_report and stream.plane_report.passed):
             raise RuntimeError("Missing or failed bare-table check")
+        plane_dict = prior_plane_check if resuming_verified else asdict(stream.plane_report)
         manifest.update(K=stream.K, dist=stream.dist, status="capturing",
-                        bare_table_plane_check=asdict(stream.plane_report))
+                        bare_table_plane_check=plane_dict)
         save_json(path, manifest)
         check_stop(stop)
         # 从连接开始到回程完成前，任何未明确恢复的异常都按需人工处理记录。
@@ -265,7 +314,7 @@ def run_live(cfg, kin, args, planned, out, stop, hard_stop=None):
         opening = bus.open_gripper_percent()
         previous = bus.motor_snapshot()[0][:5]
         safe_via(kin, previous, home, bounds)
-        for record in planned["poses"]:
+        for record in remaining_records:
             check_stop(stop)
             safe_via(kin, previous, record["q_deg"], bounds)
             previous = record["q_deg"]
@@ -283,7 +332,7 @@ def run_live(cfg, kin, args, planned, out, stop, hard_stop=None):
         try:
             # 先在原地张爪，所有后续运动保持 open_tick 对应的实机开度。
             move(bus, kin, bounds, bus.motor_snapshot()[0][:5], opening, stop)
-            for record in planned["poses"]:
+            for record in remaining_records:
                 check_stop(stop)
                 move(bus, kin, bounds, record["q_deg"], opening, stop)
                 summary = capture_pose(out, args, record, bus, stream, detector, stop)
@@ -310,7 +359,8 @@ def run_live(cfg, kin, args, planned, out, stop, hard_stop=None):
             try:
                 stream.close()
             finally:
-                manifest["bare_table_plane_check"] = asdict(stream.plane_report) if stream.plane_report else None
+                if stream.plane_report is not None:
+                    manifest["bare_table_plane_check"] = asdict(stream.plane_report)
                 save_json(path, manifest)
 
 
@@ -325,6 +375,7 @@ def main():
     p.add_argument("--poses", type=int, choices=(18, 19, 20), default=20)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--probe-one", action="store_true")
+    p.add_argument("--resume", action="store_true", help="续采 --out-dir 中尚未完成的姿态")
     p.add_argument("--yes", action="store_true")
     args = p.parse_args()
     if (not 0 < args.marker_size_mm <= 35. or args.frames_per_pose < 1 or
@@ -335,16 +386,33 @@ def main():
     cfg["gemini305"].update(profile=[1280, 800, 10], ae_warmup_s=1.5, roi_top_mm=ROI_TOP_MM)
     kin = calibration_kinematics(cfg)
     planned = plan(cfg, kin, args)
+    # 规划目标仍按 >= 35 mm 净空和严格工作区筛选；实机运动护栏放宽净空至 18 mm、
+    # 虚拟 XY 围栏外扩 25 mm，避免 386 mm 大伸展位重力静态下垂 2°~3° 导致实测起点触发误报。
+    live_cfg = json.loads(json.dumps(cfg))
+    ws = np.asarray(live_cfg["geometry"]["workspace_xy_mm"], dtype=float)
+    center_ws = ws.mean(axis=0)
+    live_cfg["geometry"]["workspace_xy_mm"] = (ws + np.sign(ws - center_ws) * 25.0).tolist()
+    live_kin = calibration_kinematics(live_cfg, clearance=5.0)
     if args.dry_run and args.out_dir is None:
         return
     out = args.out_dir or ROOT / "outputs/p1-kinematics-calib" / datetime.now().strftime("session-%Y%m%d-%H%M%S")
-    if (out / "capture_manifest.json").exists() or any(out.glob("pose_*")):
+    existing_poses = []
+    prior_plane_check = None
+    if args.resume:
+        if args.out_dir is None or not (out / "capture_manifest.json").exists():
+            p.error("--resume requires an existing --out-dir containing capture_manifest.json")
+        prev_manifest = json.loads((out / "capture_manifest.json").read_text(encoding="utf-8"))
+        existing_poses = prev_manifest.get("poses", [])
+        prior_plane_check = prev_manifest.get("bare_table_plane_check")
+        print(f"Resuming {out}: keeping {len(existing_poses)} already-captured poses.")
+    elif (out / "capture_manifest.json").exists() or any(out.glob("pose_*")):
         p.error(f"Existing capture in {out}")
     if not args.dry_run:
         if not args.yes and input("确认机位标记、裸桌、空爪、线缆和整个运动空间安全。输入 YES 开始运动：") != "YES":
             return
     out.mkdir(parents=True, exist_ok=True)
-    save_json(out / "planned_poses.json", planned)
+    if not args.resume:
+        save_json(out / "planned_poses.json", planned)
     print(out)
     if args.dry_run:
         return
@@ -359,7 +427,8 @@ def main():
 
     handlers = {sig: signal.signal(sig, on_signal) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
-        run_live(cfg, kin, args, planned, out, stop, hard_stop)
+        run_live(cfg, live_kin, args, planned, out, stop, hard_stop,
+                 existing_poses=existing_poses, prior_plane_check=prior_plane_check)
     finally:
         for sig, handler in handlers.items():
             signal.signal(sig, handler)

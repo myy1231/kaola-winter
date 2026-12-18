@@ -123,7 +123,11 @@ class CalibrationTests(unittest.TestCase):
 
         def write(register, goals, **kwargs):
             self.assertEqual(register, "Goal_Position")
-            ticks.update(goals)
+            if kwargs.get("normalize", False):
+                for name, val in goals.items():
+                    ticks[name] = round(val / step + 2050) if name != "gripper" else round(val * 37 + 200)
+            else:
+                ticks.update(goals)
             history.append([ticks[name] for name in MOTORS[:5]])
 
         bus = SimpleNamespace(
@@ -145,8 +149,9 @@ class CalibrationTests(unittest.TestCase):
         print(f"pose_20 -> home peak {peak_ticks} ticks, {peak_speed:.4f} rad/s")
         cfg["motion"].update(control_hz=60., fast_step_deg=1., fine_step_deg=.55)
         capture.limit_capture_speed(cfg)
+        self.assertLessEqual(cfg["motion"]["control_hz"], 25.)
         for key in ("fast_step_deg", "fine_step_deg"):
-            self.assertAlmostEqual(cfg["motion"][key], np.rad2deg(.38)/60.)
+            self.assertLessEqual(np.deg2rad(cfg["motion"][key]) * cfg["motion"]["control_hz"], .50)
 
     def synthetic(self, noise, size=16.):
         # 独立用生产 FK、逐连杆求和和畸变投影生成真值，避免用待测前向模型自证。
@@ -314,6 +319,8 @@ class MockCaptureTests(unittest.TestCase):
         self.out = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.stop = Event()
         self.bus = self.enterContext(patch.object(capture, "SO101ServoBus")).return_value
+        self.bus.cfg = self.cfg
+        self.move_mock = self.enterContext(patch.object(capture, "move"))
         self.stream = self.enterContext(patch.object(capture, "Gemini305Stream")).return_value
         self.stream.plane_report = PlaneCheck(True, np.array([0., 0., 1.]), 0., 0., 0., .8, .5)
         self.stream.T_base_ext = np.eye(4)
@@ -338,7 +345,7 @@ class MockCaptureTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Supervised recovery required"):
             self.run_mock()
         # 原地张爪和前往探测点，此后禁止追加回程。
-        self.assertEqual(self.bus.move_smooth_to.call_count, 2)
+        self.assertEqual(self.move_mock.call_count, 2)
         self.bus.disconnect.assert_called_once_with(disable_torque=False)
         manifest = self.manifest()
         self.assertFalse(manifest["returned_home"])
@@ -365,15 +372,15 @@ class MockCaptureTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "bare table"):
             self.run_mock()
         self.bus.connect.assert_not_called()
-        self.bus.move_smooth_to.assert_not_called()
+        self.move_mock.assert_not_called()
 
     def test_overload_during_long_move(self):
-        def simulate_move(goal, opening, bounds, **kwargs):
+        def simulate_move(bus, kin, bounds, goal, opening, stop=None):
             if goal[4] == -140.:
-                for _ in range(17):
-                    kwargs["step_guard"](goal, goal)
+                capture.check_health(bus)
+                capture.check_health(bus)
 
-        self.bus.move_smooth_to.side_effect = simulate_move
+        self.move_mock.side_effect = simulate_move
         self.bus.check_servo_health.side_effect = [None, RuntimeError("overload")]
         self.assert_supervised_recovery()
         self.assertIn("overload", self.manifest()["error"])
@@ -402,7 +409,7 @@ class MockCaptureTests(unittest.TestCase):
         self.assertIn("bus timeout", self.manifest()["error"])
 
     def test_motion_safety_fault_does_not_home(self):
-        self.bus.move_smooth_to.side_effect = [None, ValueError("unsafe path")]
+        self.move_mock.side_effect = [None, ValueError("unsafe path")]
         self.assert_supervised_recovery()
 
     def test_health_failure_before_home(self):
@@ -416,7 +423,7 @@ class MockCaptureTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Gemini failure"):
             self.run_mock()
         self.assertEqual(self.bus.check_servo_health.call_count, 2)
-        np.testing.assert_allclose(self.bus.move_smooth_to.call_args.args[0], self.cfg["home_deg"])
+        np.testing.assert_allclose(self.move_mock.call_args.args[3], self.cfg["home_deg"])
         self.assertTrue(self.manifest()["returned_home"])
 
     def test_frame_timeout_permits_checked_home(self):
@@ -427,17 +434,17 @@ class MockCaptureTests(unittest.TestCase):
         self.assertTrue(self.manifest()["returned_home"])
 
     def test_failed_return_is_never_retried(self):
-        self.bus.move_smooth_to.side_effect = [None, capture.MotionCanceled("operator"),
-                                              RuntimeError("bus fault on return")]
+        self.move_mock.side_effect = [None, capture.MotionCanceled("operator"),
+                                      RuntimeError("bus fault on return")]
         with self.assertRaisesRegex(RuntimeError, "Supervised recovery required"):
             self.run_mock()
-        self.assertEqual(self.bus.move_smooth_to.call_count, 3)
+        self.assertEqual(self.move_mock.call_count, 3)
         self.bus.disconnect.assert_called_once_with(disable_torque=False)
         self.assertFalse(self.manifest()["returned_home"])
         self.assertTrue(self.manifest()["requires_supervised_recovery"])
 
     def test_motion_canceled_permits_checked_home(self):
-        self.bus.move_smooth_to.side_effect = [None, capture.MotionCanceled("operator"), None]
+        self.move_mock.side_effect = [None, capture.MotionCanceled("operator"), None]
         with self.assertRaises(capture.MotionCanceled):
             self.run_mock()
         self.bus.check_servo_health.assert_called_once()
@@ -447,19 +454,19 @@ class MockCaptureTests(unittest.TestCase):
     def test_stop_replans_home_before_disconnect(self):
         events = []
 
-        def simulate_move(goal, opening, bounds, **kwargs):
+        def simulate_move(bus, kin, bounds, goal, opening, stop=None):
             self.assertEqual(opening, 45.45)
             self.pose[:5] = goal
             if goal[4] == -140.:
                 self.stop.set()
-                self.assertTrue(kwargs["before_write_cancel"]())
+                self.assertTrue(stop.is_set())
                 raise capture.OperatorCancel()
             if self.stop.is_set():
-                self.assertIsNone(kwargs["check_cancel"])
+                self.assertIsNone(stop)
                 np.testing.assert_allclose(goal, self.cfg["home_deg"])
                 events.append("home")
 
-        self.bus.move_smooth_to.side_effect = simulate_move
+        self.move_mock.side_effect = simulate_move
         self.bus.check_servo_health.side_effect = lambda: events.append("health")
         self.bus.disconnect.side_effect = lambda **kwargs: events.append("disconnect")
         self.stream.close.side_effect = lambda: events.append("close")
@@ -471,12 +478,12 @@ class MockCaptureTests(unittest.TestCase):
         self.bus.disconnect.assert_called_once_with(disable_torque=False)
 
     def test_interrupted_bus_io_even_with_stop_set_does_not_home(self):
-        def bus_interrupt(goal, opening, bounds, **kwargs):
+        def bus_interrupt(bus, kin, bounds, goal, opening, stop=None):
             if goal[4] == -140.:
                 self.stop.set()
                 raise InterruptedError("serial EINTR")
 
-        self.bus.move_smooth_to.side_effect = bus_interrupt
+        self.move_mock.side_effect = bus_interrupt
         self.assert_supervised_recovery()
 
     def test_telemetry_overload_during_capture_does_not_home(self):
