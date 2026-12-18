@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 import unittest
+import unittest.mock
 from unittest.mock import patch
 
 import numpy as np
@@ -459,3 +460,94 @@ class GravityTrimTest(unittest.TestCase):
         reg, held = robot_err.bus.sync_write.call_args.args
         self.assertEqual(reg, "Goal_Position")
         self.assertEqual(list(held), list(follower.JOINTS))
+
+
+class ServoHealthGlitchConfirmTest(unittest.TestCase):
+    """check_servo_health 对单帧半双工遥测毛刺复读确认，连续两次越限才中止。"""
+
+    def make_robot(self, scripted=None):
+        """scripted: {(register, motor): [依次返回值...]}，耗尽后保持最后一个值；其余返回健康默认值。"""
+        scripted = {k: list(v) for k, v in (scripted or {}).items()}
+        calls = []
+
+        def read(reg, motor, **kw):
+            calls.append((reg, motor))
+            queue = scripted.get((reg, motor))
+            if queue:
+                return queue.pop(0) if len(queue) > 1 else queue[0]
+            return {"Present_Temperature": 28}.get(reg, 0)
+
+        robot = SimpleNamespace(bus=SimpleNamespace(read=read))
+        return robot, calls
+
+    def count(self, calls, reg, motor):
+        return calls.count((reg, motor))
+
+    def test_healthy_reads_once_each(self):
+        robot, calls = self.make_robot()
+        follower.check_servo_health(robot)
+        for motor in follower.MOTORS:
+            for reg in ("Status", "Present_Temperature", "Present_Load"):
+                self.assertEqual(self.count(calls, reg, motor), 1)
+
+    def test_transient_temperature_glitch_does_not_abort(self):
+        robot, calls = self.make_robot({("Present_Temperature", "wrist_roll"): [62, 28]})
+        follower.check_servo_health(robot)
+        self.assertEqual(self.count(calls, "Present_Temperature", "wrist_roll"), 2)
+
+    def test_transient_status_glitch_does_not_abort(self):
+        robot, calls = self.make_robot({("Status", "wrist_roll"): [4, 0]})
+        follower.check_servo_health(robot)
+        self.assertEqual(self.count(calls, "Status", "wrist_roll"), 2)
+
+    def test_transient_arm_load_glitch_does_not_abort(self):
+        robot, calls = self.make_robot({("Present_Load", "elbow_flex"): [620, 80]})
+        follower.check_servo_health(robot)
+        self.assertEqual(self.count(calls, "Present_Load", "elbow_flex"), 2)
+
+    def test_confirmed_values_are_recorded(self):
+        robot, _ = self.make_robot({
+            ("Present_Temperature", "wrist_roll"): [62, 28],
+            ("Status", "wrist_roll"): [4, 0],
+            ("Present_Load", "wrist_roll"): [620, 80],
+        })
+        recording = SimpleNamespace(write=unittest.mock.MagicMock())
+        token = follower.current_recording.set(recording)
+        try:
+            follower.check_servo_health(robot)
+        finally:
+            follower.current_recording.reset(token)
+        rows = {c.kwargs["motor"]: c.kwargs for c in recording.write.call_args_list}
+        self.assertEqual(rows["wrist_roll"], dict(
+            motor="wrist_roll", status=0, temperature_c=28, load_signed=80, load_magnitude=80))
+
+    def test_persistent_temperature_still_raises(self):
+        robot, calls = self.make_robot({("Present_Temperature", "wrist_roll"): [62, 56]})
+        with self.assertRaisesRegex(RuntimeError, "wrist_roll 温度过高（56°C"):
+            follower.check_servo_health(robot)
+        self.assertEqual(self.count(calls, "Present_Temperature", "wrist_roll"), 2)
+
+    def test_persistent_status_still_raises(self):
+        robot, _ = self.make_robot({("Status", "elbow_flex"): [4, 32]})
+        with self.assertRaisesRegex(RuntimeError, "elbow_flex 报硬件故障状态 Status=32"):
+            follower.check_servo_health(robot)
+
+    def test_persistent_arm_load_still_raises(self):
+        robot, _ = self.make_robot({("Present_Load", "shoulder_lift"): [620, 560]})
+        with self.assertRaisesRegex(RuntimeError, "shoulder_lift 负载过高（560"):
+            follower.check_servo_health(robot)
+
+    def test_persistent_negative_arm_load_still_raises(self):
+        robot, _ = self.make_robot({("Present_Load", "shoulder_pan"): [-620, -600]})
+        with self.assertRaisesRegex(RuntimeError, "shoulder_pan 负载过高"):
+            follower.check_servo_health(robot)
+
+    def test_gripper_high_load_is_ignored_without_reread(self):
+        robot, calls = self.make_robot({("Present_Load", "gripper"): [700]})
+        follower.check_servo_health(robot)
+        self.assertEqual(self.count(calls, "Present_Load", "gripper"), 1)
+
+    def test_check_load_false_skips_load_and_reread(self):
+        robot, calls = self.make_robot({("Present_Load", "elbow_flex"): [700]})
+        follower.check_servo_health(robot, check_load=False)
+        self.assertEqual(self.count(calls, "Present_Load", "elbow_flex"), 1)

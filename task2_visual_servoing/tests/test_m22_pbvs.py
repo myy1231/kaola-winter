@@ -23,7 +23,7 @@ from ..control.m21_state_machine import (
 )
 from ..control.m22_state_machine import ActionType, M22StateMachine, State, StateAction
 from ..control.pbvs_controller import PBVSCommand, StackedPBVSController
-from ..core.kinematics import SO101Kinematics, wrap_angle_90
+from ..core.kinematics import JOINTS, SO101Kinematics, wrap_angle_90
 from ..core.servo_bus import MotionCanceled, minimum_jerk_samples
 from ..core import servo_bus as servo_module
 from ..perception.cube_model_rgbd import (
@@ -39,6 +39,16 @@ from ..scripts.test_task2_pbvs_sim_offline import (
 
 
 class TestM22(unittest.TestCase):
+    @staticmethod
+    def _goal_writes(bus) -> list:
+        # 致命冻结会先写入软急停 Acceleration，位置保持断言只看 Goal_Position。
+        return [write for write in bus.writes if write[0] == "Goal_Position"]
+
+    def _assert_soft_brake_first(self, bus) -> None:
+        brake = [write for write in bus.writes if write[0] == "Acceleration"]
+        self.assertEqual(brake, [("Acceleration", {joint: 12}) for joint in JOINTS])
+        self.assertTrue(all(write[0] == "Acceleration" for write in bus.writes[:5]))
+
     @classmethod
     def setUpClass(cls):
         cv2.setNumThreads(1)
@@ -1499,7 +1509,8 @@ class TestM22(unittest.TestCase):
               patch.object(arm, "close_gripper_and_verify") as close, redirect_stdout(io.StringIO())):
             self.assertIs(runner._run_pick(self.cfg, self.kin, live, gemini, wrist), machine)
         close.assert_not_called()
-        self.assertEqual(bus.writes, [("Goal_Position", initial_ticks)])
+        self.assertEqual(self._goal_writes(bus), [("Goal_Position", initial_ticks)])
+        self._assert_soft_brake_first(bus)
         machine.complete_action.assert_called_once_with(
             1.350, action, False,
             "Observation expired before Goal_Position write", interrupted=True)
@@ -1654,7 +1665,8 @@ class TestM22(unittest.TestCase):
                         self.assertEqual(bus.goal["gripper"], 1792)
                         expected_hold = {name: tick for name, tick in feedback_ticks.items() if name != "gripper"}
                 quantized.assert_called_once()
-                self.assertEqual(bus.writes, [("Goal_Position", expected_hold)] if freeze_error is None else [])
+                self.assertEqual(self._goal_writes(bus), [("Goal_Position", expected_hold)] if freeze_error is None else [])
+                self._assert_soft_brake_first(bus)
 
     def test_hover_cancels_and_replans_when_its_source_expires_or_shifts(self):
         for state, source, shifted in (
@@ -2115,7 +2127,9 @@ class TestM22(unittest.TestCase):
               self.assertRaisesRegex(RuntimeError, "Six-motor freeze failed.*Gripper preload verification failed")):
             runner._run_stack(self.cfg, self.kin, live, None, None)
         self.assertEqual(bus.goal["gripper"], 1792)
-        self.assertEqual(bus.writes, [("Goal_Position", {m: bus.position[m] for m in bus.position if m != "gripper"})])
+        self.assertEqual(self._goal_writes(bus),
+                         [("Goal_Position", {m: bus.position[m] for m in bus.position if m != "gripper"})])
+        self._assert_soft_brake_first(bus)
 
         # 场景 B：写完前五轴保持目标后夹爪失载，仍须升级为 RuntimeError 且不覆写 1792。
         bus2 = EncoderBus(self.q, gripper_tick=1818)

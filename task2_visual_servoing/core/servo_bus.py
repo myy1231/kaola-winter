@@ -16,6 +16,13 @@ class MotionCanceled(RuntimeError):
 
 
 SMOOTH_FEEDBACK_LIMIT_DEG = 4.5
+# 致命错误或取消后的软急停：先降低五轴舵机加速度再冻结，避免载重臂被硬刹车而抖动。
+EMERGENCY_BRAKE_ACCELERATION = 12
+# 跨步预紧续接：上一次稳定指令与实测相差不得超过该值才复用，否则按实测重新起步。
+PRELOAD_ACTUAL_TOL_DEG = 1.5
+# 舵机健康遥测的单帧毛刺保护：越限后立即同电机复读一次，两次均越限才视为真实故障。
+MAX_SERVO_TEMP_C = 55
+MAX_ARM_LOAD = 550
 
 
 def minimum_jerk_samples(start: np.ndarray, target: np.ndarray, limits: np.ndarray, *,
@@ -51,6 +58,10 @@ class SO101ServoBus:
         self.robot = None
         self._last_sent_q: np.ndarray | None = None
         self._last_sent_gripper: float | None = None
+        # (最后发送的五轴指令, 稳定时五轴实测)，仅供相邻运动续接重力预紧；任何冻结或流式写入都会清空。
+        self._last_settled_goal: tuple[np.ndarray, np.ndarray] | None = None
+        self._configured_acceleration: int | None = None
+        self._brake_applied = False
 
     @property
     def bus(self):
@@ -64,6 +75,8 @@ class SO101ServoBus:
             raise RuntimeError("Servo bus is already connected")
         self._last_sent_q = None
         self._last_sent_gripper = None
+        self._last_settled_goal = None
+        self._brake_applied = False
         from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
         self.robot = SO101Follower(SO101FollowerConfig(
@@ -91,6 +104,8 @@ class SO101ServoBus:
             self.robot = None
             self._last_sent_q = None
             self._last_sent_gripper = None
+            self._last_settled_goal = None
+            self._brake_applied = False
 
     def read_joint_bounds(self) -> Bounds:
         """核对六舵机的 EEPROM 与本地校准，返回前五轴有效角度下、上限（deg）。
@@ -153,12 +168,19 @@ class SO101ServoBus:
         """
         for motor in MOTORS:
             status = self.bus.read("Status", motor, normalize=False)
+            if status != 0:
+                # STS3215 半双工串口偶发单字节错位，立即复读一次；仅连续两次异常才算真实故障。
+                status = self.bus.read("Status", motor, normalize=False)
             temp = self.bus.read("Present_Temperature", motor, normalize=False)
-            if status != 0 or temp >= 55:
+            if temp >= MAX_SERVO_TEMP_C:
+                temp = self.bus.read("Present_Temperature", motor, normalize=False)
+            if status != 0 or temp >= MAX_SERVO_TEMP_C:
                 raise RuntimeError(f"{motor} reports status {status}, temperature {temp}°C")
             load = load_magnitude(self.bus.read("Present_Load", motor, normalize=False))
-            if motor in JOINTS and load >= 550:
-                raise RuntimeError(f"{motor} load {load} exceeds the arm limit")
+            if motor in JOINTS and load >= MAX_ARM_LOAD:
+                load = load_magnitude(self.bus.read("Present_Load", motor, normalize=False))
+                if load >= MAX_ARM_LOAD:
+                    raise RuntimeError(f"{motor} load {load} exceeds the arm limit")
 
     def _gripper_preload_valid(self, ticks: dict[str, int], *, raise_on_comm_error: bool = False) -> bool:
         """同时确认力矩、持物窗口、负载和闭合方向的目标。"""
@@ -187,7 +209,7 @@ class SO101ServoBus:
                 raise RuntimeError(
                     f"{context} Goal_Position readback mismatch on {motor}: expected {target}, got {value}")
 
-    def configure_servo_mode(self, acceleration: int = 45, *, preserve_gripper_goal: bool = False) -> None:
+    def configure_servo_mode(self, acceleration: int = 25, *, preserve_gripper_goal: bool = False) -> None:
         """在当前位置安全、健康和力矩状态核验通过后设置位置模式。
 
         acceleration 为舵机寄存器值。先写当前位置 tick 作目标，再启用未上力矩的轴。
@@ -210,6 +232,8 @@ class SO101ServoBus:
             if mode[motor] != 0:
                 self.bus.write("Operating_Mode", motor, 0)
             self.bus.write("Acceleration", motor, acceleration)
+        self._configured_acceleration = int(acceleration)
+        self._brake_applied = False
         self.bus.write("Torque_Limit", "gripper", self.cfg["gripper_ticks"]["close_torque_limit"])
         latest, latest_ticks = self.motor_snapshot()
         self.kin.check_step_safety(latest[:5], latest[:5])
@@ -382,6 +406,8 @@ class SO101ServoBus:
         可复用本周期反馈，前五轴为 deg，夹爪开度为百分比，None 时保持其目标。
         步长同时约束实测反馈和上一条已写指令。写入前取消时按实测位置冻结。
         """
+        self._last_settled_goal = None
+        self._restore_acceleration()
         requested_limit = self.kin.max_step_deg if max_step_deg is None else float(max_step_deg)
         limit = min(self.kin.max_step_deg, requested_limit)
         if not np.isfinite(requested_limit) or not np.isfinite(limit) or limit <= 0.:
@@ -454,6 +480,8 @@ class SO101ServoBus:
         """
         self._last_sent_q = None
         self._last_sent_gripper = None
+        settled, self._last_settled_goal = self._last_settled_goal, None
+        self._restore_acceleration()
         start, initial_ticks = self.motor_snapshot()
         motion = self.cfg["motion"]
         max_step = motion["fine_step_deg"] if fine else motion["fast_step_deg"]
@@ -464,15 +492,31 @@ class SO101ServoBus:
         count = len(via_deg) + 1
         via = tuple(np.r_[q, start[-1] + i / count * (target[-1] - start[-1])]
                     for i, q in enumerate(via_deg, 1))
-        path = (start, *via, target)
-        # 运动前筛掉穿越桌面净空或工作区边界的分段，再按发送周期细分。
-        for a, b in zip(path, path[1:]):
-            self.kin.check_step_safety(a[:5], b[:5], bounds=bounds,
-                                       max_step_deg=max(1.0, float(np.max(abs(b[:5] - a[:5])))))
-            if step_guard is not None:
-                step_guard(a[:5], b[:5])
+
+        def check_path(origin: np.ndarray) -> None:
+            # 运动前筛掉穿越桌面净空或工作区边界的分段，再按发送周期细分。
+            path = (origin, *via, target)
+            for a, b in zip(path, path[1:]):
+                self.kin.check_step_safety(a[:5], b[:5], bounds=bounds,
+                                           max_step_deg=max(1.0, float(np.max(abs(b[:5] - a[:5])))))
+                if step_guard is not None:
+                    step_guard(a[:5], b[:5])
+
+        origin = start
+        preload = self._preload_origin(settled, start[:5], bounds)
+        if preload is not None:
+            # 从上一条已发出的指令续接，保留带载重力预紧，而不是退回下垂的实测位置。
+            candidate = np.r_[preload, start[-1]]
+            try:
+                check_path(candidate)
+            except ValueError:
+                pass
+            else:
+                origin = candidate
+        if origin is start:
+            check_path(start)
         limits = np.r_[np.full(5, max_step - quantization), motion["gripper_step"]]
-        sent = start[:5]
+        sent = origin[:5].copy()
         dt = 1.0 / motion["control_hz"]
         tolerance = motion["fine_settle_deg" if fine else "transit_settle_deg"]
         correction_limit = motion["gravity_feedforward_limit_deg"]
@@ -483,7 +527,7 @@ class SO101ServoBus:
         gripper_has_moved = False
 
         try:
-            for reference in minimum_jerk_samples(start, target, limits, via=via):
+            for reference in minimum_jerk_samples(origin, target, limits, via=via):
                 stamp = time.monotonic()
                 if check_cancel is not None and check_cancel():
                     raise MotionCanceled("Guard canceled smooth motion")
@@ -522,12 +566,19 @@ class SO101ServoBus:
             trim_steps = 0
             max_trim_steps = 12
             trim_deadband = 0.25 if fine else min(tolerance, 0.5)
-            trim_gain = 0.65
+            # 静摩擦滞后保护：每次微补后冷却 100 ms，再要求连续 2 帧稳定才补下一步，避免二次越补。
+            trim_gain = 0.45
+            trim_step_cap = min(margin, 0.40)
+            trim_cooldown_s = 0.10
+            trim_stable_frames = 2
+            trim_cooldown_until = 0.0
+            stable_frames = 0
             trim_done = False
             unstable_in_tol_frames = 0
             trim_bounds = (np.maximum(bounds[0], target_q - correction_limit),
                            np.minimum(bounds[1], target_q + correction_limit))
-            deadline = time.monotonic() + 2.0
+            # 最坏情况 12 次微补 × 冷却间隔不会误报超时。
+            deadline = time.monotonic() + 2.5
             while time.monotonic() < deadline:
                 if check_cancel is not None and check_cancel():
                     raise MotionCanceled("Guard canceled smooth-motion settling")
@@ -541,9 +592,15 @@ class SO101ServoBus:
                 error = np.max(abs(err))
                 stable = prev_actual is not None and np.max(abs(actual[:5]-prev_actual)) < .15
                 prev_actual = actual[:5].copy()
-                if stable and not trim_done and trim_steps < max_trim_steps and error > trim_deadband:
+                in_cooldown = time.monotonic() < trim_cooldown_until
+                if in_cooldown or not stable:
+                    stable_frames = 0
+                else:
+                    stable_frames += 1
+                trim_ready = not in_cooldown and stable_frames >= trim_stable_frames
+                if trim_ready and not trim_done and trim_steps < max_trim_steps and error > trim_deadband:
                     step_delta = np.where(abs(err) > trim_deadband,
-                                          np.clip(trim_gain * err, -margin, margin), 0.0)
+                                          np.clip(trim_gain * err, -trim_step_cap, trim_step_cap), 0.0)
                     low = np.maximum(trim_bounds[0], sent - margin)
                     high = np.minimum(trim_bounds[1], sent + margin)
                     corrected = np.clip(sent + step_delta, low, high)
@@ -563,29 +620,94 @@ class SO101ServoBus:
                                 sent = next_sent
                                 trim_steps += 1
                                 unstable_in_tol_frames = 0
+                                stable_frames = 0
                                 seen = 0
+                                trim_cooldown_until = time.monotonic() + trim_cooldown_s
                                 time.sleep(dt)
                                 continue
                     trim_done = True
                 arrived = error <= tolerance
                 opened = gripper_opening is None or abs(actual[-1] - gripper_opening) <= 2.0
                 trim_pending = not trim_done and trim_steps < max_trim_steps and error > trim_deadband
-                if arrived and opened and trim_pending and not stable:
+                if arrived and opened and trim_pending and not stable and not in_cooldown:
                     unstable_in_tol_frames += 1
                     if unstable_in_tol_frames >= 8:
                         trim_done = True
                         trim_pending = False
                 seen = seen + 1 if arrived and opened and not trim_pending else 0
                 if seen >= needed:
+                    self._last_settled_goal = (sent.copy(), actual[:5].copy())
                     return
                 time.sleep(dt)
             raise RuntimeError("Smooth move failed to settle")
         except BaseException as error:
+            self._last_settled_goal = None
             self._freeze_after_error(bounds, error, preserve_gripper_goal=preserve_gripper_goal)
             raise
 
+    def _preload_origin(self, settled: tuple[np.ndarray, np.ndarray] | None, start: np.ndarray,
+                        bounds: Bounds) -> np.ndarray | None:
+        """上一次稳定指令仍与当前实测一致时返回该五轴指令，否则返回 None。"""
+        if settled is None:
+            return None
+        last_sent, last_actual = settled
+        if (np.all(last_sent >= bounds[0]) and np.all(last_sent <= bounds[1])
+                and np.max(abs(start - last_actual)) <= PRELOAD_ACTUAL_TOL_DEG
+                and np.max(abs(start - last_sent)) <= SMOOTH_FEEDBACK_LIMIT_DEG - 1.0):
+            return last_sent.copy()
+        return None
+
+    def _hold_settled_preload(self, q_hold_deg: np.ndarray, measured: np.ndarray, bounds: Bounds,
+                              before_write_cancel: Callable[[], bool] | None) -> bool:
+        """闭爪期间若上一条稳定指令仍有效，则保持原指令（含重力预紧）而不覆写为下垂的实测位置。
+
+        成功返回 True 并保留 ``_last_settled_goal``，供随后的带载抬升从同一预紧续接；
+        指令与实测、目标不一致或 Goal_Position 回读不符时返回 False，由调用方走常规保持写入。
+        """
+        settled = self._last_settled_goal
+        hold = np.asarray(q_hold_deg, dtype=float)
+        if settled is None:
+            return False
+        last_sent, last_actual = settled
+        if (np.max(abs(hold - last_actual)) > PRELOAD_ACTUAL_TOL_DEG
+                or np.max(abs(last_sent - hold)) > SMOOTH_FEEDBACK_LIMIT_DEG - 1.0
+                or self._preload_origin(settled, measured, bounds) is None):
+            return False
+        try:
+            self.kin.check_step_safety(measured, last_sent, bounds=bounds,
+                                       max_step_deg=SMOOTH_FEEDBACK_LIMIT_DEG)
+            goal = self.bus.sync_read("Goal_Position", normalize=False)
+            goal_deg = np.array([self._decode({m: int(goal[m])})[0] for m in JOINTS])
+        except (ValueError, KeyError, TypeError):
+            return False
+        if np.max(abs(goal_deg - last_sent)) > 0.2:
+            return False
+        if before_write_cancel is not None and before_write_cancel():
+            raise MotionCanceled("Observation expired before gripper-closure hold")
+        self._restore_acceleration()
+        return True
+
+    def _restore_acceleration(self) -> None:
+        """软急停后的下一次正常运动前，把五轴加速度恢复为配置值。"""
+        if not self._brake_applied:
+            return
+        acceleration = self._configured_acceleration
+        if acceleration is None:
+            acceleration = int(self.cfg["motion"]["acceleration"])
+        for name in JOINTS:
+            self.bus.write("Acceleration", name, acceleration)
+        self._brake_applied = False
+
     def _freeze_after_error(self, bounds: Bounds, error: BaseException, *,
                             preserve_gripper_goal: bool = False) -> None:
+        self._last_settled_goal = None
+        # 致命错误或取消冻结：尽力先降低加速度柔刹，通信失败不得阻止后续冻结写入。
+        for name in JOINTS:
+            try:
+                self.bus.write("Acceleration", name, EMERGENCY_BRAKE_ACCELERATION)
+                self._brake_applied = True
+            except Exception:
+                pass
         try:
             self.hold_current_pose(bounds, preserve_gripper_goal=preserve_gripper_goal)
         except Exception as hold_error:
@@ -607,8 +729,9 @@ class SO101ServoBus:
             if check_cancel is not None and check_cancel():
                 raise MotionCanceled("Guard canceled gripper closure")
             pose, ticks = self.motor_snapshot()
-            self.send_stream_goal(q_hold_deg, None, bounds, actual_pose=pose,
-                                  before_write_cancel=before_write_cancel)
+            if not self._hold_settled_preload(q_hold_deg, pose[:5], bounds, before_write_cancel):
+                self.send_stream_goal(q_hold_deg, None, bounds, actual_pose=pose,
+                                      before_write_cancel=before_write_cancel)
             self._check_ticks({"gripper": goal_tick})
             calibration = self.bus.calibration["gripper"]
             step = int((calibration.range_max - calibration.range_min) * self.cfg["motion"]["gripper_step"] / 100)
@@ -650,6 +773,7 @@ class SO101ServoBus:
         # 几何护栏触发时仍允许按原始反馈冻结，避免因当前姿态越界而无法停住。
         self._last_sent_q = None
         self._last_sent_gripper = None
+        self._last_settled_goal = None
         pose, ticks = self.motor_snapshot()
         if not np.isfinite(pose).all():
             raise ValueError("Cannot hold invalid motor feedback")

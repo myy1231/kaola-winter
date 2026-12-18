@@ -472,10 +472,11 @@ class M21Test(unittest.TestCase):
     def test_streaming_reversal_respects_measured_and_last_quantized_goal(self):
         arm, bus, _ = self.fake_servo()
         pose, _ = arm.motor_snapshot()
-        delta = np.array([1.05, 0, 0, 0, 0])
+        # 流式单步上限为 fast_step_deg + 0.1（当前 0.85°），反向目标取接近上限的位移。
+        delta = np.array([self.kin.max_step_deg - 0.05, 0, 0, 0, 0])
         first = arm.send_stream_goal(pose[:5] + delta, None, self.kin.bounds, actual_pose=pose)
         second = arm.send_stream_goal(pose[:5] - delta, None, self.kin.bounds, actual_pose=pose)
-        self.assertGreater(first[0] - pose[0], 1.0)
+        self.assertGreater(first[0] - pose[0], 0.7)
         self.assertLessEqual(np.max(abs(second - first)), self.kin.max_step_deg)
         self.assertLessEqual(np.max(abs(second - pose[:5])), self.kin.max_step_deg)
         np.testing.assert_array_equal(arm._last_sent_q, second)

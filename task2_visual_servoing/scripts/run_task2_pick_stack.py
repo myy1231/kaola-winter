@@ -338,7 +338,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                             max_step_deg=float(max(abs(b-a))), cube_rotation_tool=carried.rotation_tool_cube)
 
                     live.poll()
-                    live.arm.move_smooth_to(action.lift_deg, None, live.bounds,
+                    live.arm.move_smooth_to(action.lift_deg, None, live.bounds, fine=True,
                                             check_cancel=lambda: live.poll() or not live.holding_ok(),
                                             z_dir="up", via_deg=action.lift_via_deg, step_guard=lift_guard,
                                             preserve_gripper_goal=True)
@@ -613,7 +613,7 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
         if not touchdown:
             for q, floor in zip((*action.via_deg, action.q_deg), action.path_floors_mm, strict=True):
                 live.poll()
-                arm.move_smooth_to(q, None, bounds, check_cancel=guard,
+                arm.move_smooth_to(q, None, bounds, fine=True, check_cancel=guard,
                                    before_write_cancel=observation_expired,
                                    step_guard=_carried_guard(kin, bounds, action, floor),
                                    preserve_gripper_goal=True)

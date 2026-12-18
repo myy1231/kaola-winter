@@ -496,14 +496,25 @@ def load_magnitude(raw_load):
 
 
 def check_servo_health(robot, *, check_load=True):
-    """读取六台舵机的温度、硬件故障标志和当前负载，任一超限立刻中止保护。"""
+    """读取六台舵机的温度、硬件故障标志和当前负载，任一超限立刻中止保护。
+
+    STS3215 半双工串口偶发单帧遥测毛刺（如 wrist_roll 单次读出 62°C，随后恢复 28°C），
+    因此任一指标首次越限时立即复读一次，仅当复读仍越限才判定为真实故障。
+    """
     bus = robot.bus
     recording = current_recording.get()
     for motor in MOTORS:
         status = bus.read("Status", motor, normalize=False)
+        if status != 0:
+            status = bus.read("Status", motor, normalize=False)
         temp = bus.read("Present_Temperature", motor, normalize=False)
+        if temp >= MAX_SERVO_TEMP_C:
+            temp = bus.read("Present_Temperature", motor, normalize=False)
         raw_load = bus.read("Present_Load", motor, normalize=False)
         load = load_magnitude(raw_load)
+        if check_load and motor in JOINTS and load >= MAX_ARM_LOAD:
+            raw_load = bus.read("Present_Load", motor, normalize=False)
+            load = load_magnitude(raw_load)
         if recording is not None:
             recording.write("servo_health", motor=motor, status=int(status), temperature_c=int(temp),
                             load_signed=int(raw_load), load_magnitude=load)
