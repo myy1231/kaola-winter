@@ -244,8 +244,6 @@ class Gemini305Stream:
     """使用封板档位取流，自检通过后由后台发布带单调时间戳的顶面估计。"""
 
     AUTO = ("COLOR_AUTO_EXPOSURE_BOOL", "DEPTH_AUTO_EXPOSURE_BOOL", "COLOR_AUTO_WHITE_BALANCE_BOOL")
-    MANUAL = ("COLOR_EXPOSURE_INT", "COLOR_GAIN_INT", "DEPTH_EXPOSURE_INT", "DEPTH_GAIN_INT",
-              "COLOR_WHITE_BALANCE_INT")
 
     def __init__(self, cfg: dict, sdk_path: str | None = None):
         self.cfg = cfg["gemini305"]
@@ -302,8 +300,9 @@ class Gemini305Stream:
     def start(self, *, skip_plane_check: bool = False) -> None:
         """按封板档位开启同步 RGB-D，使用 Default 预设和 SW_TD1 软件对齐。
 
-        按配置预热 AE/AWB（s），验证整图深度有效率并锁定收敛值。裸桌自检
-        通过才启动后台检测，启动失败则清理取流并恢复自动曝光和白平衡。
+        按 ae_warmup_s 预热并全程保持 AE/AWB。关闭自动模式会切回固件的
+        默认手动值，引发欠曝和深度塌陷。预热后取有效帧做裸桌自检，启动
+        失败则清理管线并重新启用 AE/AWB。
         """
         if self.pipeline is not None:
             raise RuntimeError("Gemini stream already started")
@@ -311,6 +310,8 @@ class Gemini305Stream:
             ob = _load_sdk(self.sdk_path)
             self._stop.clear()
             self._latest = self._latest_frame = self._error = self.plane_report = None
+            # 提前解析属性 ID，确保选定设备后即使初始化失败也能恢复 AE/AWB。
+            self._auto_ids = tuple(getattr(ob.OBPropertyID, "OB_PROP_" + p) for p in self.AUTO)
             self.latest_depth_scale_mm = None
             self._context = ob.Context()
             devices = self._context.query_devices()
@@ -350,7 +351,6 @@ class Gemini305Stream:
                 if self._align.get_config_value(name) != value:
                     raise RuntimeError(f"Gemini alignment readback failed for {name}")
             self._configure_filters(ob)
-            self._auto_ids = tuple(getattr(ob.OBPropertyID, "OB_PROP_" + p) for p in self.AUTO)
             # 先开彩色和深度 AE、彩色 AWB，避免沿用上次暗曝光造成纯色顶面深度塌陷。
             self._set_automation(True)
             self.pipeline.enable_frame_sync()
@@ -359,19 +359,9 @@ class Gemini305Stream:
             warm_until = time.monotonic() + self.cfg["ae_warmup_s"]
             while time.monotonic() < warm_until:
                 self.pipeline.wait_for_frames(150)
+            # 固件的手动寄存器只返回默认值，帧元数据也没有自动收敛值。
+            # 保持 AE/AWB 开启，避免切回默认值后画面变暗。
             self._camera_model()
-            self._wait_valid_frame()
-            # 锁定已经收敛的曝光、增益与白平衡，抑制人手进出造成的亮度变化。
-            manual_ids = [getattr(ob.OBPropertyID, "OB_PROP_" + p) for p in self.MANUAL]
-            values = [self.device.get_int_property(prop) for prop in manual_ids]
-            self._set_automation(False)
-            for prop, value in zip(manual_ids, values, strict=True):
-                self.device.set_int_property(prop, value)
-                if self.device.get_int_property(prop) != value:
-                    raise RuntimeError(f"Gemini locked property {prop} readback disagrees")
-            settle_until = time.monotonic() + 0.2
-            while time.monotonic() < settle_until:
-                self.pipeline.wait_for_frames(150)
             frame = self._wait_valid_frame()
             if not skip_plane_check:
                 self._check_startup_plane(frame[1])

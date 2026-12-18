@@ -60,7 +60,7 @@ flowchart TD
 | 阶段 | 推荐命令（先在手边准备好随时 `Ctrl+C`） | 本步只验证什么？ | 过关标准 |
 | :--- | :--- | :--- | :--- |
 | **Step 0：离线体检** | `.venv-arm/bin/python -m task2_visual_servoing.scripts.run_task2_pick_stack --dry-run --pick-only` | 配置、URDF、FK/IK、竖直下探与安全包络无误（**不动机械臂**） | 输出 `离线预检通过 / Offline preflight passed. Grasp 0° and lift.` |
-| **Step 1：只读桌面测姿体检** | `.venv-arm/bin/python -m task2_visual_servoing.scripts.check_green_cube_rgbd --save outputs/rgbd_check.png` | **不动机械臂**，验证 Gemini 305 裸桌自检、AE 预热锁曝光、蓝/绿双块 HSV 分离与测高 | 裸桌自检通过；绿块/蓝块线框贴合、高度约 `37.6 mm`、置信度达标 |
+| **Step 1：只读桌面测姿体检** | `.venv-arm/bin/python -m task2_visual_servoing.scripts.check_green_cube_rgbd --save outputs/rgbd_check.png` | **不动机械臂**，验证 Gemini 305 裸桌自检、AE/AWB 预热、蓝/绿双块 HSV 分离与测高 | 裸桌自检通过；绿块/蓝块线框贴合、高度约 `37.6 mm`、置信度达标 |
 | **Step 2：M2.1 接入 Gemini 悬停跟踪** | `.venv-arm/bin/python -m task2_visual_servoing.scripts.run_task2_pick_stack --pick-only --track-only --save-overlay outputs/m21_overlay.png` | 启动自检 + 腕部 IBVS 实时追静态/缓慢挪动蓝块 + 未知高度垫块自适应抬升（注：M2.1 依赖腕部遮挡/速度异常门限，不含 M2.2 深度人手守卫） | 用**长柄惰性工具**缓慢挪动或垫高蓝块（通电期间严禁将手伸入工作区），手臂柔顺跟随无震荡；绿十字与黄点重合；`F5` 随块转动 |
 | **Step 3：M2.1 完整动态追抓** | `.venv-arm/bin/python -m task2_visual_servoing.scripts.run_task2_pick_stack --pick-only --save-overlay outputs/m21_overlay.png` | 全套抓取：悬停跟踪 → 手离场静止收敛 → 受控缓降 → 竖直盲区下探闭爪 → 抬升验证 | 稳稳抓起、居中不侧推打翻、抬升不脱手（注意 `--pick-only` 结束时持物保力矩，需人工接稳再处理） |
 
@@ -237,15 +237,20 @@ flowchart TD
 
 ### 3.1 Gemini 305 启动时的 5 步初始化（哪步报错看这里）
 
-调用 `gemini.start()` 时（[gemini305_rgbd.py](../task2_visual_servoing/perception/gemini305_rgbd.py#L265-L337)），程序会严格走完 5 道安检门：
+调用 [`gemini.start()`](../task2_visual_servoing/perception/gemini305_rgbd.py#L300) 时，程序按以下顺序初始化。
+
 1. **切回 `Default` 预设**（严禁 `Close Range Default`）并配置 `SW_TD1` 软件对齐（`AlignFilter` 开 `TargetDistortion=1.0`）+ 轻量滤波链（`ThresholdFilter [150, 1400] mm` + `NoiseRemovalFilter` + `SpatialFastFilter radius=2`，**刻意不开强 `TemporalFilter` 防止动态拖影**）。
-2. **先开 AE/AWB 自动预热 `1.5 s`**（`ae_warmup_s`）：让彩色和深度曝光在当前冷光灯下自动收敛，彻底杜绝遗留暗曝光引发的深度塌陷。
-3. **等待整图有效深度 `>= 75%`**，丢弃开流起始脏帧。
-4. **读取当前收敛值并锁定手动曝光/增益/白平衡**（防止人手伸进工作区时画面忽明忽暗导致 HSV 失效）；程序退出或异常时在 `close()` 里自动恢复 AE/AWB。
+2. **开启彩色和深度 AE、彩色 AWB**，再启动管线，按 `ae_warmup_s` 预热（默认 `1.5 s`）。方案 A 在预热和后续取流期间全程保持三项开启。
+3. **读取相机模型**，核对 RGB 分辨率并构建工作区 ROI。
+4. **等待整图有效深度 `>= 75%`**，丢弃开流起始脏帧。
 5. **开机裸桌 RANSAC 平面自检（`_check_startup_plane`）**：
    - 把桌面工作区点云拟合出平面，和 12-11 封板的 `bare_table_plane_rgb_cam` 比对：法向偏差 `<= 1.0°`、高度偏差 `<= 3.0 mm`、内点率 `>= 40%` 才放行。
    - **一定要启动时让桌面工作区尽量空旷/无大面积遮挡**，否则平面自检会误报失败！
    - **牢记自检盲区**：桌面是无限平面，**如果你不小心把支架/底座沿桌面平移或面内旋转了，裸桌自检依然会通过**！所以每次上机先用肉眼核对桌面物理定位标记，确认支架和底座没挪位。
+
+程序正常退出或启动异常时，`close()` 都会在停流前尝试重新启用三项 AE/AWB。
+
+2026-12-18 实机确认，AE/AWB 开启时，固件手动寄存器仍读出上电默认值 `156 / 16 / 15600 / 16 / 4600`（依次为彩色曝光、彩色增益、深度曝光、深度增益、彩色白平衡），帧元数据也未提供自动收敛值。关闭 AE 会立即切回默认手动曝光，亮光下灰度从 `141.5` 降至 `126.9`。2026-12-11 的 `bare_table_blue_exp156` 在手动 `exp=156/gain=16` 下蓝块灰度为 `53`、深度塌陷 `-6~-7.5 mm`，裸桌自检失败（内点率 `0.187`）。开启 AE 后，`bare_table_blue_ae` 自检通过（内点率 `0.498`），灰度回升至 `136`，两档测高误差为 `-0.33 mm`（`1280×800`）和 `-0.94 mm`（`848×530`）。
 
 ### 3.2 为什么被动双目这么挑“曝光”和“表面纹理”？
 

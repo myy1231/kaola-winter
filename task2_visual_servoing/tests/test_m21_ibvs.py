@@ -566,9 +566,10 @@ class M21Test(unittest.TestCase):
         self.assertLessEqual(np.max(abs(measured[:5] - target)), 1.2)
         self.assertIsNone(arm._last_sent_q)
 
-    def test_gemini_startup_confirms_mode_then_locks_and_restores(self):
+    def test_gemini_startup_keeps_ae_awb_enabled_after_warmup(self):
         module = "task2_visual_servoing.perception.gemini305_rgbd"
         stream = Gemini305Stream(self.cfg)
+        stream.cfg = {**stream.cfg, "ae_warmup_s": 1.5}
         ob = MagicMock()
         devices = ob.Context.return_value.query_devices.return_value
         device = devices.get_device_by_index.return_value
@@ -578,39 +579,81 @@ class M21Test(unittest.TestCase):
         pipeline = ob.Pipeline.return_value
         ob.AlignFilter.return_value.get_config_value.side_effect = [1.0, 1.0, 0.0]
         ob.SpatialFastFilter.return_value.get_radius_range.return_value = SimpleNamespace(min=1, max=5)
-        ob.OBPropertyID = SimpleNamespace(**{
-            "OB_PROP_" + name: name for name in (*Gemini305Stream.AUTO, *Gemini305Stream.MANUAL)
-        })
+        auto_properties = ("COLOR_AUTO_EXPOSURE_BOOL", "DEPTH_AUTO_EXPOSURE_BOOL",
+                           "COLOR_AUTO_WHITE_BALANCE_BOOL")
+        ob.OBPropertyID = SimpleNamespace(**{"OB_PROP_" + name: name for name in auto_properties})
         automatic = {}
         events = []
+        depth = np.ones((20, 20))
+        warmup_ticks = 0
 
         def property_write(name, value):
             automatic[name] = value
             events.append((name, value))
 
+        def wait_valid_frame():
+            events.append("wait_valid_frame")
+            return None, depth, 0.0
+
+        def wait_for_warmup_frame(_timeout_ms):
+            nonlocal warmup_ticks
+            events.append("warmup")
+            warmup_ticks += 1
+
         device.set_bool_property.side_effect = property_write
         device.get_bool_property.side_effect = lambda name: automatic[name]
-        device.get_int_property.return_value = 100
         pipeline.start.side_effect = lambda _: events.append("start")
         pipeline.stop.side_effect = lambda: events.append("stop")
-        pipeline.wait_for_frames.side_effect = lambda _: events.append("warmup")
-        clock = iter(range(0, 1000, 1))
+        pipeline.wait_for_frames.side_effect = wait_for_warmup_frame
         with (patch(module + "._load_sdk", return_value=ob),
               patch(module + ".Thread"),
-              patch(module + ".time.monotonic", side_effect=lambda: next(clock) / 10),
-              patch.object(stream, "_camera_model"),
-              patch.object(stream, "_wait_valid_frame", return_value=(None, np.ones((20, 20)), 0.0)),
-              patch.object(stream, "_check_startup_plane")):
+              patch(module + ".time.monotonic", side_effect=lambda: warmup_ticks / 10),
+              patch.object(stream, "_camera_model", side_effect=lambda: events.append("camera_model")),
+              patch.object(stream, "_wait_valid_frame", side_effect=wait_valid_frame) as wait_valid,
+              patch.object(stream, "_check_startup_plane",
+                           side_effect=lambda _: events.append("plane_check")) as plane_check):
             stream.start()
             stream.close()
         device.load_preset.assert_called_once_with("Default")
-        self.assertEqual(events[:4], [(p, True) for p in Gemini305Stream.AUTO] + ["start"])
-        first_lock = events.index((Gemini305Stream.AUTO[0], False))
-        self.assertIn("warmup", events[4:first_lock])
-        self.assertEqual(events[-4:], [(p, True) for p in Gemini305Stream.AUTO] + ["stop"])
-        self.assertEqual(device.set_int_property.call_count, 5)
+        enable_events = [(name, True) for name in auto_properties]
+        expected_events = (
+            enable_events + ["start"] + ["warmup"] * 15
+            + ["camera_model", "wait_valid_frame", "plane_check"] + enable_events + ["stop"]
+        )
+        self.assertEqual(events, expected_events)
+        self.assertEqual([call.args for call in device.set_bool_property.call_args_list], enable_events * 2)
+        wait_valid.assert_called_once_with()
+        plane_check.assert_called_once()
+        self.assertIs(plane_check.call_args.args[0], depth)
+        device.get_int_property.assert_not_called()
+        device.set_int_property.assert_not_called()
         self.assertEqual(ob.AlignFilter.return_value.set_config_value.call_count, 3)
         self.assertEqual(len(stream._filters), 3)
+
+    def test_gemini_early_startup_failure_restores_ae_awb(self):
+        stream = Gemini305Stream(self.cfg)
+        ob = MagicMock()
+        ob.OBPropertyID = SimpleNamespace(
+            OB_PROP_COLOR_AUTO_EXPOSURE_BOOL=1,
+            OB_PROP_DEPTH_AUTO_EXPOSURE_BOOL=2,
+            OB_PROP_COLOR_AUTO_WHITE_BALANCE_BOOL=3,
+        )
+        devices = ob.Context.return_value.query_devices.return_value
+        devices.get_count.return_value = 1
+        device = devices.get_device_by_index.return_value
+        device.get_device_info.return_value.get_name.return_value = "Orbbec Gemini 305"
+        device.load_preset.side_effect = RuntimeError("preset load failed")
+        device.get_bool_property.return_value = True
+
+        with (patch("task2_visual_servoing.perception.gemini305_rgbd._load_sdk", return_value=ob),
+              self.assertRaisesRegex(RuntimeError, "preset load failed")):
+            stream.start()
+
+        device.load_preset.assert_called_once_with("Default")
+        self.assertEqual([call.args for call in device.set_bool_property.call_args_list],
+                         [(1, True), (2, True), (3, True)])
+        ob.Pipeline.assert_not_called()
+        self.assertIsNone(stream.device)
 
     def test_gemini_drops_dirty_frames_before_filtering(self):
         stream = Gemini305Stream(self.cfg)
