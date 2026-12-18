@@ -31,7 +31,9 @@ python -m pip install --no-deps --target task3/.sdk pyorbbecsdk2==2.1.3
 
 ### 实机从哪里开始
 
-按 [实机验收单](实机验收.md) 逐项操作。本机已[接入主臂并从 EEPROM 恢复校准](实机验收.md#主臂接入-wsl-与校准恢复)，单步限幅仍需现场确认。操作者认为单手可完成夹取，起点持续对齐时可能需要双手辅助。只读测试中的 2 秒保持用于记录结果。正式示教在对齐后按空格启动，首帧下发前复核起点。
+按 [实机验收单](实机验收.md) 逐项操作。本机已[接入主臂并从 EEPROM 恢复校准](实机验收.md#主臂接入-wsl-与校准恢复)，单步限幅仍需现场确认。
+
+蓝臂已通电稳停、灰臂已卸力时，优先用 `python -m task3 --root task3/runs/pilot rehearse --relative` 做[相对起点演练](实机验收.md#双手对齐与模拟启动)。先按空格，双手大致展开灰臂，全绿后稳住 1 秒，再倒数 3 秒。期间偏离就重新计时。去掉 `--relative` 可演练逐轴精确对齐。两个模式均只读，不驱动从臂，不录制示教。正式 `practice` 和 `record` 仍在对齐后按空格启动，首帧下发前复核起点。
 
 先用 `cameras` 与 `verify-arms` 单独检查相机和机械臂。运动入口需 `--execute`，程序提示后按 C 才配置力矩。终端 Q 或 Esc 退出，Enter 完成，R 标记失败，P 在示教等待阶段临时进入不保存的遥操作。退出时从臂保留力矩。软件快捷键无法代替现场急停。
 
@@ -58,6 +60,7 @@ python -m task3 --root "$ROOT" predict "$EP" --checkpoint "$ROOT/c1/best"
 | --- | --- |
 | [gemini.py](gemini.py) 的 `Gemini.stream` | 读取对应档位的标定，全程保持 AE/AWB 开启，预热后回读开关并做七帧裸桌自检 |
 | [cameras.py](cameras.py) 的 `model_image`、`PairBuffer.get` | 生成两张 448×280 RGB，按主机接收时间匹配未使用帧 |
+| [rehearsal.py](rehearsal.py) 的 `Rehearsal.update` | 根据单调时钟、按键、对齐结果和采样间隔更新模拟启动阶段，返回完成或中止原因 |
 | [live.py](live.py) 的 `run_once`、[station.py](station.py) 的 `send` | 从臂六维反馈、主臂或 ACT 目标、限幅后实际下发值。沿用 [已有工位保护](../stage2_imitation/guardedfollower.py) |
 | [episodes.py](episodes.py) 的 `Recorder` | 训练标签来自示教请求，回放使用实际下发目标。深度独立写入无损 uint16 PNG |
 | [act.py](act.py) 的 `train`、`Predictor.predict` | C1 冻结骨干，C2 联合训练。每次预测 20×6，先执行 4 步，之后再观察 |

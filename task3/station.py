@@ -2,7 +2,7 @@
 
 import json
 import sys
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -135,38 +135,48 @@ def hold(follower):
     follower.bus.sync_write("Goal_Position", {j: ticks[j] for j in MOTORS[:-1]}, normalize=False, num_retry=3)
 
 
-def verify_arms(cfg):
-    """只连接总线、读取校准和反馈，禁止自动校准、改写控制参数和改变力矩。"""
+@contextmanager
+def read_only_arms(cfg):
+    """只连总线。包括连接中途失败在内，始终按原力矩状态断开。"""
     from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
     from lerobot.teleoperators.so_leader import SO101Leader, SO101LeaderConfig
 
-    from kaola_arm.follower import motor_snapshot, read_joint_bounds
+    from kaola_arm.follower import read_joint_bounds
 
     check_ports(cfg, teleop=True, require_cap=False)
     robot = cfg["station"]
-    result = {}
-    for name, arm in (
-        ("leader", SO101Leader(SO101LeaderConfig(port=cfg["leader_port"], id=cfg["leader_id"]))),
-        (
-            "follower",
-            SO101Follower(
-                SO101FollowerConfig(port=robot["port"], id=robot["robot_id"], disable_torque_on_disconnect=False)
-            ),
-        ),
-    ):
-        if not arm.calibration:
-            raise ValueError(f"缺少校准 {arm.calibration_fpath}")
-        try:
+    leader = SO101Leader(SO101LeaderConfig(port=cfg["leader_port"], id=cfg["leader_id"], use_degrees=True))
+    follower = SO101Follower(
+        SO101FollowerConfig(
+            port=robot["port"], id=robot["robot_id"], use_degrees=True, disable_torque_on_disconnect=False
+        )
+    )
+
+    def close(bus):
+        if bus.is_connected:
+            bus.disconnect(disable_torque=False)
+
+    with ExitStack() as stack:
+        result = {}
+        for name, arm in (("leader", leader), ("follower", follower)):
+            if not arm.calibration:
+                raise ValueError(f"缺少校准 {arm.calibration_fpath}")
+            stack.callback(close, arm.bus)
             arm.bus.connect()
-            bounds = read_joint_bounds(arm)
-            state, _ = motor_snapshot(arm)
-            result[name] = {
+            result[name] = (arm, read_joint_bounds(arm))
+        yield result
+
+
+def verify_arms(cfg):
+    from kaola_arm.follower import motor_snapshot
+
+    with read_only_arms(cfg) as pair:
+        return {
+            name: {
                 "id": arm.id,
                 "port": arm.config.port,
-                "pose": state.tolist(),
+                "pose": motor_snapshot(arm)[0].tolist(),
                 "hardware_bounds_deg": bounds.tolist(),
             }
-        finally:
-            if arm.bus.is_connected:
-                arm.bus.disconnect(disable_torque=False)
-    return result
+            for name, (arm, bounds) in pair.items()
+        }
