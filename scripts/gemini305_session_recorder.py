@@ -4,8 +4,8 @@
 Hardware safety: read-only Gemini 305 camera capture only; zero robot/serial access.
 Follows project calibration discipline:
   - Default preset + SW_TD1 AlignFilter (TargetDistortion=1, MatchTargetRes=1, GapFillCopy=0)
-  - Enable Color AE + Depth AE + Color AWB first, warm up to converge, then lock
-  - Always restore Color AE + Depth AE + Color AWB in finally on exit
+  - Scheme A: enable Color AE + Depth AE + Color AWB before warmup and keep all three ON throughout capture
+  - Always re-enable Color AE + Depth AE + Color AWB in finally before stopping pipeline
   - Gate readiness on whole-image valid depth ratio >= 75% and distinct depth timestamps
 """
 
@@ -200,27 +200,18 @@ def main() -> int:
     writer_thread = threading.Thread(target=_writer_loop, daemon=True)
     writer_thread.start()
 
+    # Scheme A (2026-12-18): Enable Color AE + Depth AE + Color AWB before starting stream
+    # and keep all three ON throughout capture (turning AE off reverts to power-on manual defaults).
+    enable_errs = _restore_auto_controls(dev, ob)
     pipe.start(cfg)
     try:
-        # Step 1: Enable AE/AWB first so exposure converges to current lighting.
-        enable_errs = _restore_auto_controls(dev, ob)
         t_warm = time.monotonic()
         while time.monotonic() - t_warm < args.warmup_s and not stop_event.is_set():
             pipe.wait_for_frames(500)
 
         converged_ctrl, converged_errs = _read_camera_controls(dev, ob)
-
-        # Step 2: Lock exposure & white balance to prevent hand-entry flicker.
         lock_errs: dict[str, str] = {}
-        _set_bool(dev, ob, "OB_PROP_COLOR_AUTO_EXPOSURE_BOOL", False, lock_errs)
-        _set_bool(dev, ob, "OB_PROP_COLOR_AUTO_WHITE_BALANCE_BOOL", False, lock_errs)
-        _set_bool(dev, ob, "OB_PROP_DEPTH_AUTO_EXPOSURE_BOOL", False, lock_errs)
-
-        t_settle = time.monotonic()
-        while time.monotonic() - t_settle < 1.0 and not stop_event.is_set():
-            pipe.wait_for_frames(500)
-
-        locked_ctrl, locked_read_errs = _read_camera_controls(dev, ob)
+        locked_ctrl, locked_read_errs = converged_ctrl, converged_errs
         cam_param = serialize_camera_param(pipe.get_camera_param())
 
         # Step 3: Verify >= 3 consecutive valid paired frames before signaling READY.
