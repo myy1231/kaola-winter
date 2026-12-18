@@ -248,7 +248,7 @@ class Stage1PinkOrangeTest(unittest.TestCase):
         stuck.state = np.r_[home + np.array([0.0, 0.0, 3.6, 0.0, 0.0]), self.cfg["grip_open"]]
         stuck.bus.sync_write.side_effect = lambda reg, goals, **kw: None
 
-        ticks = iter(i * 0.5 for i in range(20))
+        ticks = iter(i * 0.5 for i in range(100))
         with patch("kaola_arm.follower.time.sleep"), patch("kaola_arm.follower.time.monotonic", side_effect=ticks):
             with self.assertRaisesRegex(RuntimeError, r"起始张爪 到位超时.*elbow_flex"):
                 move(stuck, step, self.cfg, False, bounds=bounds)

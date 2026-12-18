@@ -36,6 +36,7 @@ JOINT_STEP_DEG = 0.6
 STARTUP_SAG_MARGIN_DEG = 1.5
 RELATIVE_TARGET_DEG = 9.0
 MOTOR_ACCELERATION = 20
+EMERGENCY_BRAKE_ACCELERATION = 12
 DEGREES_PER_TICK = 360.0 / 4095.0
 _GRAVITY_FF_REF_NM = (0.445, 0.352)
 
@@ -298,8 +299,29 @@ def move(robot, step, cfg, was_holding, *, bounds=None, monitor_health=False):
             or trim_stable_frames < 1):
         raise ValueError("motion 编码器微调参数超出有效范围")
 
-    # 原地开合时，插值只改变 F6。F1–F5 从第一帧起就维持上一条已停稳指令。
-    interpolation_start = np.r_[command_joints, start[-1]] if is_in_place_gripper else start
+    can_continue_arm = (
+        prev_record is not None
+        and not is_in_place_gripper
+        and np.all((prev_record[1] >= bounds[0]) & (prev_record[1] <= bounds[1]))
+        and np.max(np.abs(start[:5] - prev_record[2])) <= 1.5
+        and np.max(np.abs(start[:5] - prev_record[1])) <= min(
+            TRACKING_ERROR_DEG - 1.5,
+            RELATIVE_TARGET_DEG - motion.joint_step_deg - 0.5,
+        )
+    )
+    if can_continue_arm:
+        try:
+            validate_path(cfg, prev_record[1], target[:5], label=step.name, bounds=bounds)
+        except ValueError:
+            can_continue_arm = False
+
+    # 原地开合时，插值只改变 F6；连续动作且上一条已停稳指令仍安全时，从该指令续接插值，避免丢掉重力预紧。
+    if is_in_place_gripper:
+        interpolation_start = np.r_[command_joints, start[-1]]
+    elif can_continue_arm:
+        interpolation_start = np.r_[prev_record[1], start[-1]]
+    else:
+        interpolation_start = start
     fractions = plan_interpolation_fractions(
         interpolation_start,
         target,
@@ -588,8 +610,13 @@ def hold_on_motion_error(robot, bounds):
     try:
         yield
     except (Exception, KeyboardInterrupt):
-        # 停在当前反馈位置，保持原夹爪命令。通信中断时只能交给操作者接管。
+        # 停在当前反馈位置，保持原夹爪命令。先降低五轴加速度柔刹，通信中断时交给操作者接管。
         try:
+            for name in JOINTS:
+                try:
+                    robot.bus.write("Acceleration", name, EMERGENCY_BRAKE_ACCELERATION)
+                except Exception:
+                    pass
             actual, ticks = motor_snapshot(robot, check_raw=False)
             check_joint_pose(actual[:5], bounds, "中断后的关节反馈")
             joint_ticks = {name: ticks[name] for name in JOINTS}

@@ -7,7 +7,12 @@ from unittest.mock import patch
 import numpy as np
 
 from kaola_arm import follower
-from kaola_arm.motion import plan_interpolation_fractions
+from kaola_arm.motion import (
+    FINE_WAYPOINTS,
+    TRANSIT_WAYPOINTS,
+    plan_interpolation_fractions,
+    resolve_motion_settings,
+)
 from kaola_arm.planning import Step
 from test_pick_place import SimFollower
 
@@ -332,3 +337,125 @@ class GravityTrimTest(unittest.TestCase):
                                28 * follower.DEGREES_PER_TICK, delta=0.05)
         # F1/F4/F5 在自动模式下保持原目标角不变。
         np.testing.assert_allclose(goal_second[[0, 3, 4]], second_view[[0, 3, 4]])
+
+    def test_vertical_lift_waypoints_use_fine_step_and_transit_settle(self):
+        """pick_lift 与 place_up 必须走精细步幅（fine_step_deg），同时保留中转停稳帧数。"""
+        cfg = {"motion": {"fast_step_deg": 0.75, "fine_step_deg": 0.55,
+                          "transit_settle_frames": 2, "precise_settle_frames": 4}}
+        for wp in ("pick_lift", "place_up"):
+            self.assertIn(wp, FINE_WAYPOINTS)
+            self.assertIn(wp, TRANSIT_WAYPOINTS)
+            settings = resolve_motion_settings(cfg, waypoint=wp)
+            self.assertAlmostEqual(settings.joint_step_deg, 0.55)
+            self.assertEqual(settings.settle_frames, 2)
+        hover = resolve_motion_settings(cfg, waypoint="place_hover")
+        self.assertNotIn("place_hover", FINE_WAYPOINTS)
+        self.assertAlmostEqual(hover.joint_step_deg, 0.75)
+        self.assertEqual(hover.settle_frames, 2)
+
+        robot = SimFollower()
+        robot.state = np.array([0.0, 35.0, 15.0, 40.0, 0.0, 30.0])
+        self.cfg["motion"] = cfg["motion"]
+        follower.move(
+            robot,
+            Step("垂直抬离粉色框", np.array([0.0, 12.6, 15.0, 40.0, 0.0]), 25.0, True,
+                 waypoint="pick_lift", direction="up"),
+            self.cfg,
+            True,
+            bounds=self.bounds,
+        )
+        sent = self.arm_commands(robot)[:self.samples]
+        self.assertGreater(len(sent), 1)
+        self.assertLessEqual(np.max(np.abs(np.diff(sent, axis=0))), 0.55 + follower.DEGREES_PER_TICK)
+
+    def test_continuous_preload_start_prevents_downward_drop_on_lift(self):
+        """闭爪保持重力预紧后直接垂直抬升，首帧指令从 prev_record[1] 续接，不向重力下垂角回落。"""
+        robot = SimFollower()
+        self.cfg["motion"] = {"fast_step_deg": 0.75, "fine_step_deg": 0.55}
+        sag = np.array([0.0, 2.99, 0.0, 0.0, 0.0])
+        target_work = np.array([0.0, 33.54, 15.0, 40.0, 0.0])
+        target_lift = np.array([0.0, 12.6, 15.0, 40.0, 0.0])
+        robot.state[:5] = target_work.copy()
+
+        def write(register, ticks, **kwargs):
+            robot.write_goals(register, ticks, **kwargs)
+            robot.state[:5] += sag
+
+        robot.bus.sync_write.side_effect = write
+        # 1) 下探并微调停稳：实际 F2 ≈ 33.54°，指令预紧在 ≈ 30.55°
+        follower.move(robot, Step("下探到蓝块中心", target_work, 70.0, False,
+                                  waypoint="pick_work", direction="down"),
+                      self.cfg, False, bounds=self.bounds)
+        # 2) 原地闭爪：保持同样的预紧指令
+        follower.move(robot, Step("闭爪夹紧蓝块", target_work, 25.0, True),
+                      self.cfg, False, bounds=self.bounds)
+        prev_cmd_f2 = self.arm_commands(robot)[-1, 1]
+        actual_before_lift = follower.motor_snapshot(robot)[0][1]
+        self.assertGreater(actual_before_lift - prev_cmd_f2, 2.5)
+
+        # 3) 带载垂直抬升：必须从 prev_cmd_f2（~30.55°）平滑向上，绝不掉回 actual（33.54°）
+        robot.bus.sync_write.reset_mock()
+        follower.move(robot, Step("垂直抬离粉色框", target_lift, 25.0, True,
+                                  waypoint="pick_lift", direction="up"),
+                      self.cfg, True, bounds=self.bounds)
+        goals = self.sent_goals(robot)
+        sent = self.arm_commands(robot)[:self.samples]
+        self.assertLessEqual(sent[0, 1], prev_cmd_f2 + follower.DEGREES_PER_TICK)
+        self.assertTrue(np.all(np.diff(sent[:, 1]) <= follower.DEGREES_PER_TICK))
+        self.assertLessEqual(np.max(np.abs(np.diff(sent, axis=0))), 0.55 + follower.DEGREES_PER_TICK)
+        # 搬运期间夹爪持续保持闭爪刻度，无放松跳变
+        grip_ticks = [g["gripper"] for g in goals[:self.samples]]
+        self.assertEqual(len(set(grip_ticks)), 1)
+
+        # 4) 若从 prev_record[1] 出发的路径未通过安全校验，应平稳退回从 start 插值
+        prev_cmd_after_lift = self.arm_commands(robot)[-1].copy()
+        robot.bus.sync_write.reset_mock()
+
+        def reject_prev_start(_cfg, start_q, _end_q, **_kwargs):
+            if np.allclose(start_q, prev_cmd_after_lift, atol=1e-6):
+                raise ValueError("prev_record path blocked")
+
+        self.validate_path.side_effect = reject_prev_start
+        start_f2 = follower.motor_snapshot(robot)[0][1]
+        follower.move(robot, Step("回退测试", np.array([0.0, 20.0, 15.0, 40.0, 0.0]), 25.0, True,
+                                  waypoint="place_hover", direction="down"),
+                      self.cfg, True, bounds=self.bounds)
+        fallback_first_f2 = self.arm_commands(robot)[0, 1]
+        self.assertGreater(fallback_first_f2, start_f2 - 0.1)
+
+    def test_hold_on_motion_error_lowers_acceleration_before_freezing_goal(self):
+        """异常急停锁位前先对五轴降低 Acceleration=12 柔刹，且不触碰夹爪；写加速度失败不阻塞锁位。"""
+        robot = SimFollower()
+        robot.state[:5] = np.array([5.0, 25.0, 10.0, 35.0, -45.0])
+        with self.assertRaisesRegex(RuntimeError, "tracking"):
+            with follower.hold_on_motion_error(robot, self.bounds):
+                raise RuntimeError("tracking error")
+
+        calls = robot.bus.method_calls
+        accel_indices = [
+            i for i, call in enumerate(calls)
+            if call[0] == "write" and call.args[0] == "Acceleration"
+        ]
+        accel_motors = [calls[i].args[1] for i in accel_indices]
+        accel_values = [calls[i].args[2] for i in accel_indices]
+        self.assertEqual(accel_motors, list(follower.JOINTS))
+        self.assertEqual(accel_values, [follower.EMERGENCY_BRAKE_ACCELERATION] * len(follower.JOINTS))
+        self.assertEqual(follower.EMERGENCY_BRAKE_ACCELERATION, 12)
+
+        read_idx = next(i for i, c in enumerate(calls) if c[0] == "sync_read")
+        goal_idx = next(i for i, c in enumerate(calls) if c[0] == "sync_write" and c.args[0] == "Goal_Position")
+        self.assertLess(max(accel_indices), read_idx)
+        self.assertLess(read_idx, goal_idx)
+        self.assertEqual(list(calls[goal_idx].args[1]), list(follower.JOINTS))
+        self.assertNotIn("gripper", calls[goal_idx].args[1])
+
+        # 即使写 Acceleration 抛出总线异常，也绝不能阻塞后续读取与 Goal_Position 冻结。
+        robot_err = SimFollower()
+        robot_err.bus.write.side_effect = OSError("accel write failed")
+        with self.assertRaisesRegex(RuntimeError, "tracking"):
+            with follower.hold_on_motion_error(robot_err, self.bounds):
+                raise RuntimeError("tracking error")
+        robot_err.bus.sync_write.assert_called_once()
+        reg, held = robot_err.bus.sync_write.call_args.args
+        self.assertEqual(reg, "Goal_Position")
+        self.assertEqual(list(held), list(follower.JOINTS))

@@ -25,8 +25,8 @@ DEFAULT_GRIPPER_STEP = 2.0        # 40 Hz 下夹爪峰值 80%/s
 DEFAULT_TRANSIT_SETTLE_FRAMES = 2
 DEFAULT_PRECISE_SETTLE_FRAMES = 4
 
-# 仅近桌下探、预抓取与放块使用精细慢速；其余空中搬运与回位走快速平滑段
-FINE_WAYPOINTS = frozenset({"pick_pre", "pick_work", "place_work"})
+# 近桌下探、预抓取、放块以及带载/近框垂直抬升均使用精细慢速；其余空中搬运与回位走快速平滑段
+FINE_WAYPOINTS = frozenset({"pick_pre", "pick_work", "pick_lift", "place_work", "place_up"})
 # 纯空中中转路点（不拍照也不抓放），到达即平滑衔接下一段
 TRANSIT_WAYPOINTS = frozenset({"pick_lift", "place_hover", "place_up"})
 
