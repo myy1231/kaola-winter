@@ -12,7 +12,14 @@ import cv2
 import numpy as np
 
 from .feedback import align, checked_settings, refine_stage1_pick, verify_live, verify_stage1_transfer
-from .geometry import check_joint_pose, joint_bounds, pixel_to_base, validate_path
+from .geometry import (
+    check_joint_pose,
+    gravity_torques_nm,
+    joint_bounds,
+    model_mapping,
+    pixel_to_base,
+    validate_path,
+)
 from .motion import (
     plan_interpolation_fractions,
     resolve_acceleration,
@@ -30,6 +37,7 @@ STARTUP_SAG_MARGIN_DEG = 1.5
 RELATIVE_TARGET_DEG = 9.0
 MOTOR_ACCELERATION = 20
 DEGREES_PER_TICK = 360.0 / 4095.0
+_GRAVITY_FF_REF_NM = (0.445, 0.352)
 
 _last_settled_arm = WeakKeyDictionary()
 
@@ -198,18 +206,39 @@ def check_tracking(step, actual, command, carrying, holding_range):
 
 
 def _goal_with_gravity_feedforward(target_joints, direction, cfg, bounds, *, start_joints=None):
-    """按 F2/F3 各自的位移方向选取重力补偿，微小位移沿用动作方向。"""
+    """按 F2/F3 各自的位移方向选取重力补偿；未指定动作方向时按目标位姿重力力矩比例自动补偿 F2/F3。"""
     ff_cfg = cfg.get("gravity_feedforward_ticks") or {}
-    if not direction or direction not in ff_cfg:
+    auto_mode = not direction
+    if direction:
+        if direction not in ff_cfg:
+            return target_joints
+        ticks = np.asarray(ff_cfg[direction], dtype=float).copy()
+    elif start_joints is not None and "up" in ff_cfg and "down" in ff_cfg:
+        ticks = np.zeros(len(target_joints), dtype=float)
+    else:
         return target_joints
-    ticks = np.asarray(ff_cfg[direction], dtype=float).copy()
     if start_joints is not None and "up" in ff_cfg and "down" in ff_cfg:
-        for idx in (1, 2):
+        torque_scale = (1.0, 1.0)
+        if auto_mode:
+            geom = cfg.get("geometry")
+            if isinstance(geom, dict):
+                scale, offset = model_mapping(geom)
+                q_model = scale * np.asarray(target_joints, dtype=float) + offset
+            else:
+                q_model = np.asarray(target_joints, dtype=float)
+            tau = gravity_torques_nm(q_model)
+            torque_scale = (
+                float(np.clip(tau[1] / _GRAVITY_FF_REF_NM[0], 0.0, 1.0)),
+                float(np.clip(tau[2] / _GRAVITY_FF_REF_NM[1], 0.0, 1.0)),
+            )
+        for idx, scale_i in zip((1, 2), torque_scale):
             delta = float(target_joints[idx] - start_joints[idx])
             if delta < -0.25:
-                ticks[idx] = float(ff_cfg["up"][idx])
+                ticks[idx] = float(ff_cfg["up"][idx]) * scale_i
             elif delta > 0.25:
-                ticks[idx] = float(ff_cfg["down"][idx])
+                ticks[idx] = float(ff_cfg["down"][idx]) * scale_i
+    if not np.any(ticks):
+        return target_joints
     return np.clip(target_joints - ticks * DEGREES_PER_TICK, bounds[0], bounds[1])
 
 
@@ -256,13 +285,17 @@ def move(robot, step, cfg, was_holding, *, bounds=None, monitor_health=False):
     )
     trim_cfg = cfg.get("motion") or {}
     trim_deadband_deg = float(trim_cfg.get("trim_deadband_deg", 0.25))
-    trim_gain = float(trim_cfg.get("trim_gain", 0.65))
-    trim_max_step_deg = min(float(trim_cfg.get("trim_max_step_deg", 0.6)), 0.6, motion.joint_step_deg)
+    trim_gain = float(trim_cfg.get("trim_gain", 0.45))
+    trim_max_step_deg = min(float(trim_cfg.get("trim_max_step_deg", 0.40)), 0.6, motion.joint_step_deg)
     trim_total_limit_deg = min(float(trim_cfg.get("trim_total_limit_deg", 3.5)), 3.5)
     trim_max_steps = min(int(trim_cfg.get("trim_max_steps", 8)), 8)
+    trim_cooldown_s = float(trim_cfg.get("trim_cooldown_s", 0.10))
+    trim_stable_frames = int(trim_cfg.get("trim_stable_frames", 2))
     if (not np.isfinite(trim_deadband_deg) or trim_deadband_deg < 0
             or not 0 <= trim_gain <= 1 or not 0 <= trim_max_step_deg or not 0 <= trim_total_limit_deg
-            or trim_max_steps < 0):
+            or trim_max_steps < 0
+            or not np.isfinite(trim_cooldown_s) or not 0 <= trim_cooldown_s <= 0.5
+            or trim_stable_frames < 1):
         raise ValueError("motion 编码器微调参数超出有效范围")
 
     # 原地开合时，插值只改变 F6。F1–F5 从第一帧起就维持上一条已停稳指令。
@@ -318,7 +351,9 @@ def move(robot, step, cfg, was_holding, *, bounds=None, monitor_health=False):
     trim_steps = 0
     trim_done = is_in_place_gripper
     unstable_in_tol_frames = 0
-    has_ff = bool(cfg.get("gravity_feedforward_ticks") and direction)
+    stable_frames = 0
+    trim_cooldown_until = 0.0
+    has_ff = not np.array_equal(command_joints, physical_target)
     # 原地开合沿用已停稳的前馈指令及其物理到位容差。
     still_tol = 4.5 if has_ff or is_in_place_gripper else 3.0
     required_settled = motion.settle_frames
@@ -334,9 +369,18 @@ def move(robot, step, cfg, was_holding, *, bounds=None, monitor_health=False):
         grip_ok = grip_low <= actual[-1] <= grip_high if step.holding else abs(actual[-1] - target[-1]) <= 3
         err = physical_target - actual[:5]
         error = np.max(np.abs(err))
+        now_tick = time.monotonic()
         movement = np.inf if last_actual is None else np.max(np.abs(actual[:5] - last_actual[:5]))
         stable = movement <= 0.20
-        if stable and grip_ok and not trim_done:
+        in_cooldown = now_tick < trim_cooldown_until
+        if in_cooldown:
+            stable_frames = 0
+        elif stable:
+            stable_frames += 1
+        else:
+            stable_frames = 0
+        trim_ready = (not in_cooldown) and stable_frames >= trim_stable_frames
+        if trim_ready and grip_ok and not trim_done:
             if error > trim_deadband_deg and trim_steps < trim_max_steps:
                 delta = np.where(np.abs(err) > trim_deadband_deg,
                                  np.clip(trim_gain * err, -trim_max_step_deg, trim_max_step_deg), 0.0)
@@ -345,13 +389,16 @@ def move(robot, step, cfg, was_holding, *, bounds=None, monitor_health=False):
                                              active_cmd - trim_max_step_deg, actual[:5] - tracking_margin))
                 trim_high = np.minimum.reduce((bounds[1], physical_target + trim_total_limit_deg,
                                               active_cmd + trim_max_step_deg, actual[:5] + tracking_margin))
-                new_cmd = np.clip(active_cmd + delta, trim_low, trim_high)
-                if np.all(trim_low <= trim_high) and np.max(np.abs(new_cmd - active_cmd)) >= 0.044:
+                active_mask = delta != 0.0
+                arm_low = np.where(active_mask, trim_low, np.minimum(trim_low, active_cmd))
+                arm_high = np.where(active_mask, trim_high, np.maximum(trim_high, active_cmd))
+                new_cmd = np.where(active_mask, np.clip(active_cmd + delta, trim_low, trim_high), active_cmd)
+                if np.all(arm_low <= arm_high) and np.max(np.abs(new_cmd - active_cmd)) >= 0.044:
                     try:
                         validate_path(cfg, actual[:5], new_cmd, label=step.name, bounds=bounds)
                         sent_trim, trim_ticks = _prepare_pose(
                             robot, np.r_[new_cmd, target[-1]], bounds, actual=actual, cfg=cfg,
-                            arm_goal_bounds=(trim_low, trim_high))
+                            arm_goal_bounds=(arm_low, arm_high))
                     except ValueError:
                         # 微调无法通过净空或量化校验时，保留上一条指令；写入异常仍向上传播。
                         pass
@@ -363,8 +410,10 @@ def move(robot, step, cfg, was_holding, *, bounds=None, monitor_health=False):
                             active_cmd = previous[:5].copy()
                             trim_steps += 1
                             unstable_in_tol_frames = 0
+                            stable_frames = 0
                             settled = 0
                             last_actual = actual
+                            trim_cooldown_until = time.monotonic() + trim_cooldown_s
                             time.sleep(dt)
                             settle_next_tick = time.monotonic()
                             continue
@@ -373,7 +422,8 @@ def move(robot, step, cfg, was_holding, *, bounds=None, monitor_health=False):
         near_target = error <= 2.0 or np.max(np.abs(actual[:5] - active_cmd)) <= 2.0
         still_near_physical = last_actual is not None and movement <= 0.25 and error <= still_tol
         arrived = near_target or still_near_physical
-        if (arrived or error <= still_tol) and grip_ok and not trim_done and error > trim_deadband_deg and not stable:
+        if ((arrived or error <= still_tol) and grip_ok and not trim_done
+                and error > trim_deadband_deg and not stable and not in_cooldown):
             unstable_in_tol_frames += 1
             if unstable_in_tol_frames >= 8:
                 trim_done = True

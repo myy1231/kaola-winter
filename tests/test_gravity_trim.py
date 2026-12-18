@@ -50,6 +50,9 @@ class GravityTrimTest(unittest.TestCase):
             ("up", [0, -1, 2, 0, 0], [1, 5, 28, -2, -3]),
             ("down", [0, 0.25, -0.25, 0, 0], self.cfg["gravity_feedforward_ticks"]["down"]),
             ("up", None, self.cfg["gravity_feedforward_ticks"]["up"]),
+            ("", [0, 1, 2, 0, 0], [0, 35, 28, 0, 0]),
+            ("", [0, -24.0, 20.0, 0, 0], [0, 5, 28, 0, 0]),
+            ("", [0, 0.25, -0.25, 0, 0], [0, 0, 0, 0, 0]),
         )
         for direction, start, ticks in cases:
             with self.subTest(direction=direction, start=start):
@@ -58,9 +61,13 @@ class GravityTrimTest(unittest.TestCase):
                     goal = ff(target, direction, self.cfg, self.bounds)
                 else:
                     goal = ff(target, direction, self.cfg, self.bounds, start_joints=start)
-                np.testing.assert_allclose(goal, expected)
+                if not np.any(ticks):
+                    self.assertIs(goal, target)
+                else:
+                    np.testing.assert_allclose(goal, expected)
         for direction in ("", "missing"):
             self.assertIs(ff(target, direction, self.cfg, self.bounds, start_joints=target), target)
+        self.assertIs(ff(target, "missing", self.cfg, self.bounds, start_joints=[0, 5, 5, 0, 0]), target)
 
     def test_bidirectional_trim_and_gripper_steps_keep_identical_arm_ticks(self):
         robot = SimFollower()
@@ -178,6 +185,7 @@ class GravityTrimTest(unittest.TestCase):
         robot = SimFollower()
         robot.state[1] = -1.0
         robot.bus.sync_write.side_effect = lambda *_args, **_kwargs: None
+        self.cfg["gravity_feedforward_ticks"] = {}
         self.cfg["motion"] = {"trim_total_limit_deg": 0.020}
         with patch.object(follower, "_prepare_pose", wraps=follower._prepare_pose) as prep:
             follower.move(robot, Step("narrow trim", np.zeros(5), 70), self.cfg, False,
@@ -268,3 +276,59 @@ class GravityTrimTest(unittest.TestCase):
         self.assertEqual(len(self.sent_goals(robot)), self.samples)
         self.assertEqual(len(settling_ticks), 8 + 4 - 1)
         self.assertLess(self.now, self.samples / 40 + 0.35)
+
+    def test_trim_cooldown_prevents_stiction_lag_overshoot(self):
+        """模拟 STS3215 75 ms 静摩擦起动延迟：验证冷静期避免连发微补导致过冲。"""
+        robot = SimFollower()
+        self.cfg["gravity_feedforward_ticks"] = {}
+        target = np.array([0.0, 0.0, 11.34, 0.0, 0.0])
+        robot.state[:5] = np.array([0.0, 0.0, 12.6, 0.0, 0.0])
+        sag = np.array([0.0, 0.0, 1.25, 0.0, 0.0])
+        pending = []
+
+        def write(register, ticks, **kwargs):
+            decoded = follower._decode_ticks(robot.bus, ticks)
+            if self.samples and robot.bus.sync_write.call_count > self.samples:
+                # 75 ms 机械起动延迟后再真正生效（旧代码 25 ms 节拍会连续叠发 3 步导致过冲）。
+                pending.append((self.now + 0.075, decoded.copy()))
+            else:
+                robot.state[:5] = decoded[:5] + sag
+                robot.state[-1] = decoded[-1]
+
+        orig_read = robot.bus.sync_read.side_effect
+
+        def read(register, **kwargs):
+            while pending and pending[0][0] <= self.now + 1e-9:
+                _, dec = pending.pop(0)
+                robot.state[:5] = dec[:5] + sag
+                robot.state[-1] = dec[-1]
+            return orig_read(register, **kwargs) if orig_read else robot.read_ticks(register, **kwargs)
+
+        robot.bus.sync_write.side_effect = write
+        robot.bus.sync_read.side_effect = read
+        follower.move(robot, Step("stiction lag", target, 70), self.cfg, False, bounds=self.bounds)
+        trim = self.arm_commands(robot)[self.samples - 1:]
+        self.assertGreater(len(trim), 1)
+        self.assertLessEqual(np.max(np.abs(np.diff(trim, axis=0))), 0.40 + follower.DEGREES_PER_TICK)
+        # 最终物理到位在死区内，且全过程 elbow_flex 无负向过冲（未抬过头）。
+        self.assertLessEqual(abs(robot.state[2] - target[2]), 0.25)
+        self.assertGreaterEqual(np.min(trim[:, 2] + sag[2] - target[2]), -0.05)
+
+    def test_auto_feedforward_scales_with_target_gravity_torque(self):
+        """未指定方向时，后倾观察位不会误加满额 F2 抬升前馈，而第二观察位 F3 仍获足额前馈。"""
+        ff = follower._goal_with_gravity_feedforward
+        home = np.array([-6.5, -53.62, 31.47, 85.84, -90.46])
+        obs_back = np.array([-6.5, -71.62, 33.47, 85.84, -90.46])
+        second_view = np.array([-40.92, -29.49, 11.34, 73.54, -90.51])
+        bounds = (np.full(5, -110.0), np.full(5, 110.0))
+
+        goal_back = ff(obs_back, "", self.cfg, bounds, start_joints=home)
+        # 后倾位 F2 重力力矩 <= 0，不施加正向抬升前馈。
+        self.assertAlmostEqual(goal_back[1], obs_back[1], places=6)
+
+        goal_second = ff(second_view, "", self.cfg, bounds, start_joints=home)
+        # 第二观察位 F3 上抬且重力力矩满额，应获得接近全额 28 tick（2.46°）的前馈。
+        self.assertAlmostEqual(second_view[2] - goal_second[2],
+                               28 * follower.DEGREES_PER_TICK, delta=0.05)
+        # F1/F4/F5 在自动模式下保持原目标角不变。
+        np.testing.assert_allclose(goal_second[[0, 3, 4]], second_view[[0, 3, 4]])

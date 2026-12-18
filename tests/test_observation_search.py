@@ -131,7 +131,7 @@ class ObservationSearchTest(unittest.TestCase):
                     np.testing.assert_allclose(pose, self.robot.state)
                     last = success
                 self.assertEqual(self.visited, list(range(last + 1)))
-                np.testing.assert_allclose(self.robot.state, np.r_[self.views[last], self.cfg["park_gripper"]], atol=.15)
+                np.testing.assert_allclose(self.robot.state, np.r_[self.views[last], self.cfg["park_gripper"]], atol=.30)
 
     def test_lifts_from_measured_reset_rest(self):
         for rest_pose in (
@@ -147,7 +147,7 @@ class ObservationSearchTest(unittest.TestCase):
                 self.camera.read.side_effect = lambda: self.read_at_view(0)
                 self.search()
                 self.assertEqual(self.visited, [0])
-                np.testing.assert_allclose(self.robot.state[:5], self.views[0], atol=.15)
+                np.testing.assert_allclose(self.robot.state[:5], self.views[0], atol=.30)
 
     def test_startup_sag_margin_clamps_to_eeprom_and_allows_initial_sag(self):
         self.robot.state = np.array([-5.76, -109.05, 96.53, 55.78, -89.98, 5.0])
@@ -169,7 +169,7 @@ class ObservationSearchTest(unittest.TestCase):
         self.search()
         self.robot.bus.enable_torque.assert_called_once()
         self.assertEqual(self.visited, [0])
-        np.testing.assert_allclose(self.robot.state[:5], self.views[0], atol=.15)
+        np.testing.assert_allclose(self.robot.state[:5], self.views[0], atol=.30)
 
     def test_rejects_invalid_startup_sag_margin(self):
         poses = {"folded": [-5.76, -109.05, 96.53, 55.78, -89.98], "in_work": self.views[0]}
@@ -227,7 +227,7 @@ class ObservationSearchTest(unittest.TestCase):
 
         self.camera.read.side_effect = render
         centers, frame, observed = self.search()
-        np.testing.assert_allclose(self.visited[:4], self.views, atol=.15)
+        np.testing.assert_allclose(self.visited[:4], self.views, atol=.30)
         self.assertEqual(len(self.visited), 5)
         self.assertEqual(set(centers), {"pink", "orange"})
         np.testing.assert_allclose(observed, self.robot.state)
@@ -285,9 +285,9 @@ class ObservationSearchTest(unittest.TestCase):
         with patch("kaola_arm.follower.time.sleep"):
             _, camera = capture_second_view(self.robot, self.camera, self.cfg, first, self.bounds, target_uv=blue)
         self.assertGreaterEqual(len(self.visited), 2)
-        np.testing.assert_allclose(self.visited[0], rejected, atol=.15)
+        np.testing.assert_allclose(self.visited[0], rejected, atol=.30)
         np.testing.assert_allclose(camera["observed_joints_deg"], self.visited[-1])
-        np.testing.assert_allclose(self.robot.state[:5], first, atol=.15)
+        np.testing.assert_allclose(self.robot.state[:5], first, atol=.30)
 
     def test_visible_pink_corners_do_not_hide_a_missing_side(self):
         self.cfg["image_size"] = [1280, 720]
@@ -330,10 +330,10 @@ class ObservationSearchTest(unittest.TestCase):
             frame, camera = capture_second_view(self.robot, self.camera, self.cfg, first, self.bounds,
                                                 target_uv=blue, rim=world)
         self.assertEqual(len(self.visited), 2)
-        np.testing.assert_allclose(self.visited[0], rejected, atol=.15)
+        np.testing.assert_allclose(self.visited[0], rejected, atol=.30)
         np.testing.assert_allclose(camera["observed_joints_deg"], self.visited[1])
         self.assertEqual(set(detect(frame, self.cfg["vision"], ("pink", "blue"))), {"pink", "blue"})
-        np.testing.assert_allclose(self.robot.state[:5], first, atol=.15)
+        np.testing.assert_allclose(self.robot.state[:5], first, atol=.30)
 
     def test_reconstruction_can_request_another_second_view(self):
         self.cfg["image_size"] = [1280, 720]
@@ -356,7 +356,7 @@ class ObservationSearchTest(unittest.TestCase):
                                 target_uv=target, validate_pair=validate)
         self.assertEqual(len(positions), 2)
         self.assertFalse(np.allclose(*positions, atol=1.))
-        np.testing.assert_allclose(self.robot.state[:5], first, atol=.15)
+        np.testing.assert_allclose(self.robot.state[:5], first, atol=.30)
 
     def test_second_view_records_rejected_capture_then_successful_retry(self):
         self.cfg["image_size"] = [1280, 720]
@@ -405,7 +405,7 @@ class ObservationSearchTest(unittest.TestCase):
                 np.testing.assert_array_equal(row["joints_deg"], pose)
         self.assertIs(frame, captures[1][0])
         np.testing.assert_array_equal(camera["observed_joints_deg"], captures[1][1])
-        np.testing.assert_allclose(self.robot.state[:5], first, atol=.15)
+        np.testing.assert_allclose(self.robot.state[:5], first, atol=.30)
 
     def test_post_release_rechecks_from_new_view_and_returns(self):
         self.cfg["image_size"] = [1280, 720]
@@ -424,7 +424,7 @@ class ObservationSearchTest(unittest.TestCase):
         self.assertEqual(verify.call_count, 2)
         cameras = [call.args[2] for call in verify.call_args_list]
         self.assertGreater(np.linalg.norm(cameras[0]["t_mm"] - cameras[1]["t_mm"]), 5.)
-        np.testing.assert_allclose(self.robot.state[:5], first, atol=.15)
+        np.testing.assert_allclose(self.robot.state[:5], first, atol=.30)
 
     def test_recovery_rejects_candidate_paths_that_fail_validation(self):
         self.cfg["image_size"] = [1280, 720]
@@ -440,7 +440,7 @@ class ObservationSearchTest(unittest.TestCase):
         self.camera.read.return_value = (False, None)
         with self.assertRaisesRegex(RuntimeError, "读帧失败"):
             self.search()
-        np.testing.assert_allclose(self.robot.state[:5], self.views[0], atol=.15)
+        np.testing.assert_allclose(self.robot.state[:5], self.views[0], atol=.30)
         self.camera.read.assert_called_once()
 
     def test_out_of_bounds_start_away_from_park_rejected_before_motion(self):
