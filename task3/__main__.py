@@ -18,6 +18,7 @@ def parser():
     commands.add_parser("doctor", help="只检查环境和配置，不连接设备")
     rehearsal = commands.add_parser("rehearse", help="只读演练双手对齐、倒计时和录制按键，不驱动机械臂")
     rehearsal.add_argument("--relative", action="store_true", help="只读试算相对起点，无需逐轴精确对齐")
+    rehearsal.add_argument("--pick-place", action="store_true", help="只读相对抓放，虚拟腕俯仰 55°，张开后接管夹爪")
     commands.add_parser("verify-arms", help="只读主从臂校准及反馈，不切换力矩")
     for name, desc in (
         ("cameras", "双相机裸桌自检、预览和接收时差报告"),
@@ -136,7 +137,7 @@ def main():
         elif args.command == "rehearse":
             from .rehearsal import rehearse
 
-            rehearse(cfg, args.root, relative=args.relative)
+            rehearse(cfg, args.root, relative=args.relative, pick_place=args.pick_place)
         elif args.command == "smoke":
             from .smoke import smoke
 

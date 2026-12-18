@@ -1,11 +1,16 @@
 import unittest
 from contextlib import ExitStack
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
-from task3.rehearsal import Rehearsal, RelativeStart
-from task3.station import read_only_arms
+from task3.rehearsal import (
+    Rehearsal,
+    RelativeStart,
+    check_rehearsal_health,
+    pick_place_start,
+)
+from task3.station import MOTORS, read_only_arms
 
 
 class RehearsalTests(unittest.TestCase):
@@ -87,6 +92,23 @@ class RehearsalTests(unittest.TestCase):
         blue += 1
         np.testing.assert_array_equal(ref.project(blue, gray), origin + step)
 
+    def test_virtual_start_and_gripper_pickup(self):
+        blue = np.array([-6.0, -54.0, 34.0, 85.67, -90.0, 5.21])
+        virtual, gray, band = pick_place_start(blue, [3] * 5 + [5])
+        self.assertEqual(blue[3], 85.67)
+        self.assertEqual(virtual[3], 55)
+        self.assertEqual(gray[3], 65)
+        self.assertAlmostEqual(gray[5] + band[5], blue[5])
+        ref = RelativeStart(pick_place=True)
+        np.testing.assert_array_equal(ref.project(virtual, gray), virtual)
+        gray[3] += 8
+        for actual, expected in [(4.0, 5.21), (6.0, 6.0), (40.0, 40.0), (0.0, 0.0)]:
+            gray[5] = actual
+            target = ref.project(virtual, gray)
+            self.assertEqual(target[3], 63)
+            self.assertEqual(target[5], expected)
+        self.assertTrue(ref.gripper_active)
+
     def test_read_only_partial_connection_failure(self):
         cfg = {"leader_port": "gray", "leader_id": "a", "station": {"port": "blue", "robot_id": "b"}}
         with ExitStack() as stack:
@@ -102,3 +124,29 @@ class RehearsalTests(unittest.TestCase):
                 arm.configure.assert_not_called()
                 arm.bus.write.assert_not_called()
                 arm.bus.sync_write.assert_not_called()
+
+    def test_group_health_checks(self):
+        leader, follower = Mock(), Mock()
+        leader.bus.sync_read.return_value = dict.fromkeys(MOTORS, 0)
+        values = {
+            "Torque_Enable": dict.fromkeys(MOTORS, 1),
+            "Present_Temperature": dict.fromkeys(MOTORS, 35),
+            "Present_Load": dict.fromkeys(MOTORS, -112),
+            "Status": dict.fromkeys(MOTORS, 0),
+        }
+        follower.bus.sync_read.side_effect = lambda name, normalize: values[name]
+        check_rehearsal_health(leader, follower)
+        self.assertEqual(follower.bus.sync_read.call_count, 4)
+        for register, invalid in (
+            ("Torque_Enable", 0),
+            ("Status", 1),
+            ("Present_Temperature", 55),
+            ("Present_Load", -550),
+            ("Present_Load", 1024 + 550),
+        ):
+            with (
+                self.subTest(register=register),
+                patch.dict(values[register], {MOTORS[2]: invalid}),
+                self.assertRaises(RuntimeError),
+            ):
+                check_rehearsal_health(leader, follower)

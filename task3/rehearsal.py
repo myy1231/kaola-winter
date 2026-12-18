@@ -20,6 +20,8 @@ class RelativeStart:
 
     anchor: np.ndarray | None = None
     origin: tuple[np.ndarray, np.ndarray] | None = None
+    pick_place: bool = False
+    gripper_active: bool = False
 
     def steady(self, gray, tolerance):
         if self.anchor is None:
@@ -33,7 +35,24 @@ class RelativeStart:
         if self.origin is None:
             self.origin = blue.copy(), gray.copy()
         blue_start, gray_start = self.origin
-        return blue_start + (gray - gray_start)
+        target = blue_start + (gray - gray_start)
+        if self.pick_place:
+            # 只在首次张开越过虚拟起点开度后接管，闭爪时不再叠加初始差。
+            if gray[-1] >= blue_start[-1]:
+                self.gripper_active = True
+            target[-1] = gray[-1] if self.gripper_active else blue_start[-1]
+        return target
+
+
+def pick_place_start(blue, tolerance):
+    """分开计算虚拟起点和灰臂握姿范围，保留真实反馈。"""
+    virtual = blue.copy()
+    virtual[3] = 55.0
+    guide = virtual.copy()
+    guide[3] = 65.0
+    band = np.array([20.0, 20.0, 20.0, 10.0, 20.0, min(blue[-1], tolerance[-1]) / 2])
+    guide[-1] -= band[-1]
+    return virtual, guide, band
 
 
 @dataclass
@@ -107,7 +126,7 @@ def tones(window):
             process.stdin.close()
 
 
-def render(ui, gate, blue, gray, tolerance, reason, fonts, relative, target):
+def render(ui, gate, blue, gray, tolerance, reason, fonts, relative, target, pick_place=False):
     from PIL import Image, ImageDraw, ImageTk
 
     im = Image.new("RGB", (840, 568), "#101D30")
@@ -128,7 +147,13 @@ def render(ui, gate, blue, gray, tolerance, reason, fonts, relative, target):
     text(25, 38, ("相对起点" if relative else "只读演练") + "  /  蓝臂不跟随", size=28)
     text(812, 38, title, green if running else amber, 30, "rm")
     for x, label in zip(
-        [25, 220, 375, 570], ["关节", "灰臂当前", "蓝臂实测", "模拟目标" if running else "灰臂怎么调"]
+        [25, 220, 375, 570],
+        [
+            "关节",
+            "灰臂当前",
+            "握姿参考" if pick_place else "蓝臂实测",
+            "模拟目标" if running else "灰臂怎么调",
+        ],
     ):
         text(x, 96, label, light)
     for i, name in enumerate(["底座旋转", "肩关节", "肘关节", "腕部俯仰", "腕部旋转", "夹爪开度"]):
@@ -146,12 +171,15 @@ def render(ui, gate, blue, gray, tolerance, reason, fonts, relative, target):
         elif ok:
             feedback = "不用调" if relative else f"已对齐  {diff:+.2f}{unit}"
         else:
-            feedback = hint if relative else f"{hint}  {abs(diff):.2f}{unit}"
+            feedback = f"{hint}至约 {blue[i]:.0f}{unit}" if relative else f"{hint}  {abs(diff):.2f}{unit}"
         text(570, y, feedback, green if ok else amber)
     if running:
-        text(
-            24, 499, reason or "可单手模拟操作。只保存演练日志，不录制训练数据。", amber if reason else green
+        action = (
+            "先张开 → 接近下探 → 闭爪 → 提起横移 → 下放张开 → 撤离"
+            if pick_place
+            else "可单手模拟操作。只保存演练日志，不录制训练数据。"
         )
+        text(24, 499, reason or action, amber if reason else green)
         text(24, 541, "Enter 完成    R 标记失败    Q / Esc 退出", light)
     else:
         text(
@@ -165,18 +193,38 @@ def render(ui, gate, blue, gray, tolerance, reason, fonts, relative, target):
     ui.label.configure(image=ui.image)
 
 
-def rehearse(cfg, root, *, relative=False):
+def check_rehearsal_health(leader, follower):
+    """每项一次同步读六轴，避免逐台读取阻塞位置采样。"""
+    from kaola_arm.follower import MAX_ARM_LOAD, MAX_SERVO_TEMP_C, load_magnitude
+    from kaola_arm.planning import JOINTS
+
+    for arm, expected, name in ((leader, 0, "主臂"), (follower, 1, "从臂")):
+        torque = arm.bus.sync_read("Torque_Enable", normalize=False)
+        if any(torque.get(m) != expected for m in MOTORS):
+            raise RuntimeError(f"{name}力矩状态异常，请先检查")
+    status = follower.bus.sync_read("Status", normalize=False)
+    temperature = follower.bus.sync_read("Present_Temperature", normalize=False)
+    load = follower.bus.sync_read("Present_Load", normalize=False)
+    for m in MOTORS:
+        if status[m] != 0 or temperature[m] >= MAX_SERVO_TEMP_C:
+            raise RuntimeError(f"{m} 状态 {status[m]}，温度 {temperature[m]}°C，结束演练")
+        if m in JOINTS and load_magnitude(load[m]) >= MAX_ARM_LOAD:
+            raise RuntimeError(f"{m} 负载过高 {load[m]}，结束演练")
+
+
+def rehearse(cfg, root, *, relative=False, pick_place=False):
     from PIL import ImageFont
 
-    from kaola_arm.follower import check_servo_health, checked_pose, motor_snapshot
+    from kaola_arm.follower import checked_pose, motor_snapshot
     from kaola_arm.geometry import joint_bounds, load_camera, validate_path
 
     station = cfg["station"]
     load_camera(station, cfg["safety_file"])
     tolerance = np.array(cfg["start_tolerance"])
     # 20° 只用于寻找舒适握姿，不能传给正式运动的 check_start。
+    relative = relative or pick_place
     band = np.array([20.0] * 5 + [tolerance[-1]]) if relative else tolerance
-    reference = RelativeStart() if relative else None
+    reference = RelativeStart(pick_place=pick_place) if relative else None
     previous_target = None
     font = Path("/mnt/c/Windows/Fonts/msyh.ttc")
     fonts = {n: ImageFont.truetype(str(font), n) for n in (23, 28, 30)}
@@ -198,13 +246,7 @@ def rehearse(cfg, root, *, relative=False):
             while True:
                 before = time.monotonic()
                 if before >= health_at:
-                    check_servo_health(follower)
-                    leader_torque = leader.bus.sync_read("Torque_Enable", normalize=False)
-                    follower_torque = follower.bus.sync_read("Torque_Enable", normalize=False)
-                    if any(leader_torque.get(m) != 0 for m in MOTORS):
-                        raise RuntimeError("主臂力矩未关闭，请先检查")
-                    if any(follower_torque.get(m) != 1 for m in MOTORS):
-                        raise RuntimeError("从臂未保持，请先检查")
+                    check_rehearsal_health(leader, follower)
                     health_at = before + 4
                 blue, _ = motor_snapshot(follower)
                 checked_pose(blue, bounds, "从臂")
@@ -215,10 +257,13 @@ def rehearse(cfg, root, *, relative=False):
                     if not leader.calibration[m].range_min <= ticks[m] <= leader.calibration[m].range_max
                 ]
                 reason = "主臂超出标定行程，请离开端点" if outside else ""
-                aligned = not outside and np.all(abs(blue - gray) <= band)
+                virtual = guide = blue
+                if pick_place:
+                    virtual, guide, band = pick_place_start(blue, tolerance)
+                aligned = not outside and np.all(abs(guide - gray) <= band)
                 if aligned and gate.phase != "running":
                     try:
-                        candidate = blue if relative else gray
+                        candidate = virtual if relative else gray
                         checked_pose(candidate, bounds, "模拟起点")
                         validate_path(station, blue[:5], candidate[:5], bounds=bounds)
                     except ValueError as exc:
@@ -237,11 +282,11 @@ def rehearse(cfg, root, *, relative=False):
                 result = gate.update(now, key, aligned, max(0.2, period * 2))
                 target = None
                 if gate.phase == "running":
-                    target = reference.project(blue, gray) if reference else gray
-                    last = blue if previous_target is None else previous_target
+                    target = reference.project(virtual, gray) if reference else gray
+                    last = virtual if previous_target is None else previous_target
                     try:
                         if previous_target is None:
-                            check_start(blue, target, cfg)
+                            check_start(virtual, target, cfg)
                         checked_pose(target, bounds, "模拟目标")
                         validate_path(station, last[:5], target[:5], bounds=bounds)
                     except ValueError as exc:
@@ -259,6 +304,10 @@ def rehearse(cfg, root, *, relative=False):
                     "blue": blue.tolist(),
                     "gray": gray.tolist(),
                     "relative": relative,
+                    "pick_place": pick_place,
+                    "gripper_active": reference.gripper_active if pick_place else None,
+                    "gray_ticks": ticks,
+                    "outside": outside,
                     "target": None if target is None else target.tolist(),
                     "reason": reason,
                 }
@@ -272,5 +321,5 @@ def rehearse(cfg, root, *, relative=False):
                         beep(1040 if gate.phase == "running" else 660)
                     elif previous[0] == "countdown":
                         beep(330)
-                render(ui, gate, blue, gray, band, reason, fonts, relative, target)
+                render(ui, gate, guide, gray, band, reason, fonts, relative, target, pick_place)
                 time.sleep(max(0, before + period - time.monotonic()))
