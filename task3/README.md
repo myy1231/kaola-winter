@@ -69,7 +69,7 @@ python -m unittest discover -s task3/tests -v
 
 2026-12-14 离线检查使用 RTX 5060 Laptop、PyTorch 2.10.0+cu128、torchvision 0.25.0 和 LeRobot 0.4.4。C1 和 C2 各用两条合成回合做两步训练并重载。12 月 11 日带蓝块的归档桌面数据通过 848×530 的 24 个和 1280×800 的 9 个七帧滑动窗口，窗口之间有重叠。该数据用于回归，现场仍需当日裸桌自检。
 
-2026-12-18 修正 Gemini 305 曝光流程。实测手动寄存器只返回默认值，关闭自动曝光会让画面变暗。新回合和相机检查报告的 `camera.settings` 保存预热后读回的三项自动开关，旧回合的手动参数原样保留。含双档历史数据的 19 项离线测试通过，单相机短测见[实机验收记录](实机验收.md)。
+2026-12-18 Gemini 305 曝光策略已解决并从待办移除。实测手动寄存器只返回默认值，关闭自动曝光会让画面变暗。新回合和相机检查报告的 `camera.settings` 保存预热后读回的三项自动开关，旧回合的手动参数原样保留。含双档历史数据的 19 项离线测试通过，单相机短测见[实机验收记录](实机验收.md)。两次空读单独跟踪。
 
 ## 1. 场景与成功判据
 
@@ -131,6 +131,22 @@ python -m unittest discover -s task3/tests -v
 - 采集前先预留盲测布局。按整组布局划分训练、验证与盲测，同一布局的换色排列、重复回合和相邻视频帧归入同一集合。
 - 每批抽查视频和动作，剔除明显错位、长时间犹豫、持续限幅或失败的示教，保留失败日志用于排查。用独立开发布局决定补采方向，盲测结果不参与调参。
 - C、D 共用同一版数据清单。可从训练集抽取嵌套的 20、40、60、100 条示教，比较数据量与成功率的关系。
+
+### 2026-12-18 数据工具离线试验（选型待讨论）
+
+用 `Recorder` 写入 45 帧、15 Hz 的合成成功回合，双路 RGB 以 `image` 存入 LeRobot v3.0 Parquet，六维状态和动作的每个分量均为 `min(25, max(0, i - 10))`，帧号从 0 开始。以下试验只处理临时数据。
+
+- [LeRobot 0.4.4 可视化工具](https://github.com/huggingface/lerobot/blob/v0.4.4/src/lerobot/scripts/lerobot_dataset_viz.py)配合 Rerun 0.26.2 成功导出双视角和六维状态、六维动作，`rerun rrd verify` 通过。复现时让 `EP` 指向单回合目录，各目录内的回合索引均为 0。
+
+  ```bash
+  HF_HUB_OFFLINE=1 lerobot-dataset-viz --repo-id local/kaola_task3 --root "$EP" --episode-index 0 --num-workers 0 --save 1 --output-dir "$EP/checks"
+  rerun rrd verify "$EP/checks/local_kaola_task3_episode_0.rrd"
+  ```
+
+- [LeRobot Doctor 0.2.0](https://pypi.org/project/lerobot-doctor/0.2.0/) 用 `--checks metadata,temporal,actions` 检出 22% 连续相同动作，但 `trim "$EP" --dry-run` 建议删除 0 帧。该版本裁剪逻辑跳过二维动作数组。
+- [LeRobot Studio 的 suggestTrim](https://github.com/ioai-tech/lerobot-studio/blob/0170d816b20e49148b23c33043e4f76e9ad1b985/src/core/export/suggestTrim.ts) 单独读取六维状态，中等灵敏度、首尾缓冲均为 0 秒时建议保留第 2～43 帧（含两端），默认各 3 秒缓冲时保留全部。尚未验证浏览器完整导入和导出。
+
+下一步建议用 1～2 条真实示教检查闭爪、提离和释放是否保留。保留原始回合，按原帧号核对 `timing.jsonl`、深度 PNG 和训练数据。当前训练入口仍按整回合读取，尚未接入裁剪范围。
 
 ## 4. C、D 对照设计
 
