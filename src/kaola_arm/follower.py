@@ -6,6 +6,7 @@ from dataclasses import replace
 import json
 import sys
 import time
+from weakref import WeakKeyDictionary
 
 import cv2
 import numpy as np
@@ -28,6 +29,9 @@ JOINT_STEP_DEG = 0.6
 STARTUP_SAG_MARGIN_DEG = 1.5
 RELATIVE_TARGET_DEG = 9.0
 MOTOR_ACCELERATION = 20
+DEGREES_PER_TICK = 360.0 / 4095.0
+
+_last_settled_arm = WeakKeyDictionary()
 
 
 class MotionCanceledError(RuntimeError):
@@ -159,7 +163,7 @@ def quantized_goal(robot, pose, bounds, *, opening_bounds=(0., 100.)):
     return result, ticks
 
 
-def send_pose(robot, pose, bounds, *, actual=None, cfg=None):
+def _prepare_pose(robot, pose, bounds, *, actual=None, cfg=None, arm_goal_bounds=None):
     pose = checked_pose(pose, bounds, "下发目标")
     actual = motor_snapshot(robot)[0] if actual is None else actual
     actual = checked_pose(actual, bounds, "当前关节反馈")
@@ -167,9 +171,19 @@ def send_pose(robot, pose, bounds, *, actual=None, cfg=None):
         raise RuntimeError(f"下发目标与当前关节相差超过 {RELATIVE_TARGET_DEG:g} 度")
     relative_bounds = (np.maximum(bounds[0], actual[:5] - RELATIVE_TARGET_DEG),
                        np.minimum(bounds[1], actual[:5] + RELATIVE_TARGET_DEG))
+    if arm_goal_bounds is not None:
+        relative_bounds = (np.maximum(relative_bounds[0], arm_goal_bounds[0]),
+                           np.minimum(relative_bounds[1], arm_goal_bounds[1]))
     sent, ticks = quantized_goal(robot, pose, relative_bounds)
     if cfg is not None:
         validate_path(cfg, actual[:5], sent[:5], label="下发目标", bounds=bounds)
+    return sent, ticks
+
+
+def send_pose(robot, pose, bounds, *, actual=None, cfg=None, arm_goal_bounds=None, cancel_step=None):
+    sent, ticks = _prepare_pose(robot, pose, bounds, actual=actual, cfg=cfg, arm_goal_bounds=arm_goal_bounds)
+    if cancel_step is not None:
+        _check_canceled(cancel_step)
     # 直接写入已校验的刻度，避免 send_action 二次读取反馈后重新裁剪目标。
     robot.bus.sync_write("Goal_Position", ticks, normalize=False)
     return sent
@@ -183,17 +197,20 @@ def check_tracking(step, actual, command, carrying, holding_range):
         raise RuntimeError(f"{step.name} 持物开度异常")
 
 
-def _goal_with_gravity_feedforward(target_joints, direction, cfg, bounds):
-    """按运动方向（下行顺重力 / 上行抗重力）叠加实测重力静差前馈补偿。
-
-    原理：STS3215 在桌面伸展位存在方向相关的稳态静差（下行约 3–8 tick，上行 F2/F3 约 28–35 tick）；
-    将期望物理关节角减去对应方向静差后再下发，可使实际停点落回 1–2 tick 精度内，且严格裁剪在软件限位内。
-    """
+def _goal_with_gravity_feedforward(target_joints, direction, cfg, bounds, *, start_joints=None):
+    """按 F2/F3 各自的位移方向选取重力补偿，微小位移沿用动作方向。"""
     ff_cfg = cfg.get("gravity_feedforward_ticks") or {}
     if not direction or direction not in ff_cfg:
         return target_joints
-    ff_deg = np.asarray(ff_cfg[direction], dtype=float) * (360.0 / 4095.0)
-    return np.clip(target_joints - ff_deg, bounds[0], bounds[1])
+    ticks = np.asarray(ff_cfg[direction], dtype=float).copy()
+    if start_joints is not None and "up" in ff_cfg and "down" in ff_cfg:
+        for idx in (1, 2):
+            delta = float(target_joints[idx] - start_joints[idx])
+            if delta < -0.25:
+                ticks[idx] = float(ff_cfg["up"][idx])
+            elif delta > 0.25:
+                ticks[idx] = float(ff_cfg["down"][idx])
+    return np.clip(target_joints - ticks * DEGREES_PER_TICK, bounds[0], bounds[1])
 
 
 def move(robot, step, cfg, was_holding, *, bounds=None, monitor_health=False):
@@ -201,8 +218,27 @@ def move(robot, step, cfg, was_holding, *, bounds=None, monitor_health=False):
     recording = current_recording.get()
     if bounds is None:
         bounds = joint_bounds(cfg, read_joint_bounds(robot))
+    # 中止或失败的动作会使上一条已停稳目标失效。
+    prev_record = _last_settled_arm.pop(robot, None)
     start = checked_pose(motor_snapshot(robot)[0], bounds, "当前关节反馈")
-    command_joints = _goal_with_gravity_feedforward(step.joints, getattr(step, "direction", ""), cfg, bounds)
+    physical_target = np.asarray(step.joints, dtype=float)
+    direction = getattr(step, "direction", "")
+    is_in_place_gripper = (
+        prev_record is not None
+        and np.all((prev_record[1] >= bounds[0]) & (prev_record[1] <= bounds[1]))
+        and np.max(np.abs(physical_target - prev_record[0])) <= 1e-3
+        and np.max(np.abs(start[:5] - prev_record[2])) <= 1.5
+        and np.max(np.abs(start[:5] - prev_record[1])) <= TRACKING_ERROR_DEG
+        and abs(step.opening - start[-1]) > 0.5
+    )
+    hold_bounds = None
+    if is_in_place_gripper:
+        command_joints = prev_record[1].copy()
+        # 仅当上一条已停稳指令仍在当前限位内时复用原刻度，避免限位收窄后跳过插值步长约束。
+        hold_bounds = (command_joints, command_joints)
+    else:
+        command_joints = _goal_with_gravity_feedforward(
+            physical_target, direction, cfg, bounds, start_joints=start[:5])
     target = checked_pose(np.r_[command_joints, step.opening], bounds, step.name)
     validate_path(cfg, start[:5], target[:5], label=step.name, bounds=bounds)
     carrying = was_holding and step.holding
@@ -218,8 +254,21 @@ def move(robot, step, cfg, was_holding, *, bounds=None, monitor_health=False):
         waypoint=waypoint,
         default_acceleration=MOTOR_ACCELERATION,
     )
+    trim_cfg = cfg.get("motion") or {}
+    trim_deadband_deg = float(trim_cfg.get("trim_deadband_deg", 0.25))
+    trim_gain = float(trim_cfg.get("trim_gain", 0.65))
+    trim_max_step_deg = min(float(trim_cfg.get("trim_max_step_deg", 0.6)), 0.6, motion.joint_step_deg)
+    trim_total_limit_deg = min(float(trim_cfg.get("trim_total_limit_deg", 3.5)), 3.5)
+    trim_max_steps = min(int(trim_cfg.get("trim_max_steps", 8)), 8)
+    if (not np.isfinite(trim_deadband_deg) or trim_deadband_deg < 0
+            or not 0 <= trim_gain <= 1 or not 0 <= trim_max_step_deg or not 0 <= trim_total_limit_deg
+            or trim_max_steps < 0):
+        raise ValueError("motion 编码器微调参数超出有效范围")
+
+    # 原地开合时，插值只改变 F6。F1–F5 从第一帧起就维持上一条已停稳指令。
+    interpolation_start = np.r_[command_joints, start[-1]] if is_in_place_gripper else start
     fractions = plan_interpolation_fractions(
-        start,
+        interpolation_start,
         target,
         joint_step_deg=motion.joint_step_deg,
         gripper_step=motion.gripper_step,
@@ -227,7 +276,7 @@ def move(robot, step, cfg, was_holding, *, bounds=None, monitor_health=False):
     )
     dt = motion.dt
     health_stride = max(1, round(motion.control_hz * 0.5))
-    previous = start
+    previous = interpolation_start
     if recording is not None:
         recording.write(
             "move_start",
@@ -245,12 +294,13 @@ def move(robot, step, cfg, was_holding, *, bounds=None, monitor_health=False):
         _check_canceled(step.name)
         if monitor_health and tick % health_stride == 0:
             check_servo_health(robot)
-        command = start + (target - start) * float(frac)
+        command = interpolation_start + (target - interpolation_start) * float(frac)
         actual, ticks = motor_snapshot(robot)
         if recording is not None:
             recording.motion(step.name, "moving", actual, ticks, previous)
         check_tracking(step, actual, previous, carrying, holding_range)
-        previous = send_pose(robot, command, bounds, actual=actual, cfg=cfg)
+        previous = send_pose(robot, command, bounds, actual=actual, cfg=cfg,
+                             arm_goal_bounds=hold_bounds, cancel_step=step.name)
         next_tick += dt
         now = time.monotonic()
         sleep_s = next_tick - now
@@ -259,16 +309,18 @@ def move(robot, step, cfg, was_holding, *, bounds=None, monitor_health=False):
         else:
             next_tick = now
 
-    # 连续若干帧到位才切换阶段；STS3215 无积分项，存在 1–3° 重力/静摩擦稳态静差（上限由 check_tracking 约束）。
-    # - 施加方向前馈的搬运步允许 ≤ 4.5°；
-    # - 未加前馈的观察位/原地张爪步允许 ≤ 3.0°（与 check_home / view_tolerance_deg 保持一致）。
-    # - 纯空中过渡路点（pick_lift / place_hover / place_up）使用较少确认帧，消除段间多余顿挫。
-    deadline = time.monotonic() + 2
+    # STS3215 无积分项。稳定反馈仍有静差时微调指令，饱和后保留原有物理到位容差。
+    deadline = time.monotonic() + 2.5
     settled = 0
     last_actual = None
     actual = start
-    has_ff = bool(cfg.get("gravity_feedforward_ticks") and getattr(step, "direction", ""))
-    still_tol = 4.5 if has_ff else 3.0
+    active_cmd = previous[:5].copy()
+    trim_steps = 0
+    trim_done = is_in_place_gripper
+    unstable_in_tol_frames = 0
+    has_ff = bool(cfg.get("gravity_feedforward_ticks") and direction)
+    # 原地开合沿用已停稳的前馈指令及其物理到位容差。
+    still_tol = 4.5 if has_ff or is_in_place_gripper else 3.0
     required_settled = motion.settle_frames
     settle_next_tick = time.monotonic()
     while time.monotonic() < deadline:
@@ -280,15 +332,56 @@ def move(robot, step, cfg, was_holding, *, bounds=None, monitor_health=False):
         check_tracking(step, actual, previous, carrying, holding_range)
         validate_path(cfg, actual[:5], actual[:5], label=step.name, bounds=bounds)
         grip_ok = grip_low <= actual[-1] <= grip_high if step.holding else abs(actual[-1] - target[-1]) <= 3
-        near_target = max(abs(actual[:5] - target[:5])) <= 2.0
-        still_near_physical = (
-            last_actual is not None
-            and max(abs(actual[:5] - last_actual[:5])) <= 0.25
-            and max(abs(actual[:5] - step.joints)) <= still_tol
-        )
-        settled = settled + 1 if (near_target or still_near_physical) and grip_ok else 0
+        err = physical_target - actual[:5]
+        error = np.max(np.abs(err))
+        movement = np.inf if last_actual is None else np.max(np.abs(actual[:5] - last_actual[:5]))
+        stable = movement <= 0.20
+        if stable and grip_ok and not trim_done:
+            if error > trim_deadband_deg and trim_steps < trim_max_steps:
+                delta = np.where(np.abs(err) > trim_deadband_deg,
+                                 np.clip(trim_gain * err, -trim_max_step_deg, trim_max_step_deg), 0.0)
+                tracking_margin = TRACKING_ERROR_DEG - 0.5
+                trim_low = np.maximum.reduce((bounds[0], physical_target - trim_total_limit_deg,
+                                             active_cmd - trim_max_step_deg, actual[:5] - tracking_margin))
+                trim_high = np.minimum.reduce((bounds[1], physical_target + trim_total_limit_deg,
+                                              active_cmd + trim_max_step_deg, actual[:5] + tracking_margin))
+                new_cmd = np.clip(active_cmd + delta, trim_low, trim_high)
+                if np.all(trim_low <= trim_high) and np.max(np.abs(new_cmd - active_cmd)) >= 0.044:
+                    try:
+                        validate_path(cfg, actual[:5], new_cmd, label=step.name, bounds=bounds)
+                        sent_trim, trim_ticks = _prepare_pose(
+                            robot, np.r_[new_cmd, target[-1]], bounds, actual=actual, cfg=cfg,
+                            arm_goal_bounds=(trim_low, trim_high))
+                    except ValueError:
+                        # 微调无法通过净空或量化校验时，保留上一条指令；写入异常仍向上传播。
+                        pass
+                    else:
+                        if np.max(np.abs(sent_trim[:5] - active_cmd)) >= 0.044:
+                            _check_canceled(step.name)
+                            robot.bus.sync_write("Goal_Position", trim_ticks, normalize=False)
+                            previous = sent_trim
+                            active_cmd = previous[:5].copy()
+                            trim_steps += 1
+                            unstable_in_tol_frames = 0
+                            settled = 0
+                            last_actual = actual
+                            time.sleep(dt)
+                            settle_next_tick = time.monotonic()
+                            continue
+            trim_done = True
+
+        near_target = error <= 2.0 or np.max(np.abs(actual[:5] - active_cmd)) <= 2.0
+        still_near_physical = last_actual is not None and movement <= 0.25 and error <= still_tol
+        arrived = near_target or still_near_physical
+        if (arrived or error <= still_tol) and grip_ok and not trim_done and error > trim_deadband_deg and not stable:
+            unstable_in_tol_frames += 1
+            if unstable_in_tol_frames >= 8:
+                trim_done = True
+        trim_pending = not trim_done and error > trim_deadband_deg
+        settled = settled + 1 if arrived and grip_ok and not trim_pending else 0
         last_actual = actual
         if settled >= required_settled:
+            _last_settled_arm[robot] = physical_target.copy(), previous[:5].copy(), actual[:5].copy()
             return
         settle_next_tick += dt
         now = time.monotonic()

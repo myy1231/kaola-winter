@@ -296,6 +296,7 @@ class SO101ServoBus:
                         max_feedback_step: float, *,
                         step_guard: Callable[[np.ndarray, np.ndarray], None] | None = None,
                         gripper_limits: tuple[float, float] | None = None,
+                        goal_bounds: Bounds | None = None,
                         ) -> tuple[np.ndarray, dict]:
         """在相邻 tick 候选中选出最接近期望的安全组合，返回解码角度和写入 tick。"""
         goal = np.asarray(q_deg, dtype=float)
@@ -323,6 +324,7 @@ class SO101ServoBus:
         encoded_actual = self.bus._unnormalize(
             {ids[name]: float(angle) for name, angle in zip(JOINTS, actual_q, strict=True)})
         # LeRobot 会截断浮点结果。加入最接近实测角度的 tick，以便亚 tick 步长可以原位保持。
+        goal_low, goal_high = bounds if goal_bounds is None else goal_bounds
         choices = []
         for index, name in enumerate(JOINTS):
             tick = ticks[name]
@@ -334,7 +336,7 @@ class SO101ServoBus:
             for candidate in dict.fromkeys((tick, tick + 1, actual_tick)):
                 if spec.range_min <= candidate <= spec.range_max:
                     angle = self._decode({name: candidate})[0]
-                    if (bounds[0][index] <= angle <= bounds[1][index]
+                    if (goal_low[index] <= angle <= goal_high[index]
                             and abs(angle - reference_q[index]) <= max_step + 1e-8
                             and abs(angle - actual_q[index]) <= max_feedback_step + 1e-8):
                         options.append((candidate, angle, (angle - goal[index]) ** 2))
@@ -352,13 +354,22 @@ class SO101ServoBus:
             return decoded, ticks
         raise ValueError("No adjacent tick goal satisfies pose and step limits")
 
-    def _gravity_goal(self, target: np.ndarray, z_dir: str | None, limit_deg: float) -> np.ndarray:
-        """把方向相关的重力静差前馈（tick）换成受限的目标角补偿（deg）。"""
-        ff = self.cfg["gravity_feedforward_ticks"].get(z_dir)
+    def _gravity_goal(self, target: np.ndarray, z_dir: str | None, limit_deg: float, *,
+                      start: np.ndarray | None = None) -> np.ndarray:
+        """根据 F2/F3 各自的方向选取重力补偿（deg），其余轴沿用 z_dir。"""
+        ff_table = self.cfg["gravity_feedforward_ticks"]
+        ff = ff_table.get(z_dir)
         if ff is None:
             return target
-        # 上行和下行时摩擦方向不同，分别使用 up/down 实测静差，按约定从目标角扣除。
-        return target - np.clip(np.asarray(ff) * 360 / 4095, -limit_deg, limit_deg)
+        ticks = np.asarray(ff, dtype=float).copy()
+        if start is not None and z_dir is not None and "up" in ff_table and "down" in ff_table:
+            for idx in (1, 2):
+                delta = float(target[idx] - start[idx])
+                if delta < -0.25:
+                    ticks[idx] = float(ff_table["up"][idx])
+                elif delta > 0.25:
+                    ticks[idx] = float(ff_table["down"][idx])
+        return target - np.clip(ticks * 360 / 4095, -limit_deg, limit_deg)
 
     def send_stream_goal(self, q_deg: np.ndarray, gripper_opening: float | None, bounds: Bounds,
                          actual_pose: np.ndarray | None = None, z_dir: str | None = None, *,
@@ -465,6 +476,10 @@ class SO101ServoBus:
         dt = 1.0 / motion["control_hz"]
         tolerance = motion["fine_settle_deg" if fine else "transit_settle_deg"]
         correction_limit = motion["gravity_feedforward_limit_deg"]
+        target_q = target[:5]
+        # 按整段起止姿态选前馈，途经点和短插值步沿用同一个补偿向量。
+        nominal_ff = self._gravity_goal(target_q, z_dir, correction_limit, start=start[:5]) - target_q
+        margin = max_step - quantization / 2
         gripper_has_moved = False
 
         try:
@@ -478,8 +493,7 @@ class SO101ServoBus:
                 # 反馈与轨迹的偏差过大时停止推进，避免对滞后或受阻的舵机继续叠加位移。
                 if np.max(abs(actual[:5] - intended)) > SMOOTH_FEEDBACK_LIMIT_DEG:
                     raise RuntimeError("Smooth move goal diverged from feedback by more than 4.5°")
-                margin = max_step - quantization / 2
-                corrected = np.clip(self._gravity_goal(intended, z_dir, correction_limit),
+                corrected = np.clip(intended + nominal_ff,
                                     np.maximum(bounds[0], sent - margin), np.minimum(bounds[1], sent + margin))
                 try:
                     sent, ticks = self._quantized_goal(corrected, grip, actual[:5], bounds, sent,
@@ -505,8 +519,14 @@ class SO101ServoBus:
             # 连续多帧满足腕臂关节和夹爪的到位容差后才回报完成。
             seen = 0
             prev_actual = None
-            trimming = False
-            nominal_ff = self._gravity_goal(target[:5], z_dir, correction_limit) - target[:5]
+            trim_steps = 0
+            max_trim_steps = 12
+            trim_deadband = 0.25 if fine else min(tolerance, 0.5)
+            trim_gain = 0.65
+            trim_done = False
+            unstable_in_tol_frames = 0
+            trim_bounds = (np.maximum(bounds[0], target_q - correction_limit),
+                           np.minimum(bounds[1], target_q + correction_limit))
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline:
                 if check_cancel is not None and check_cancel():
@@ -517,31 +537,45 @@ class SO101ServoBus:
                     step_guard(actual[:5], actual[:5])
                 if np.max(abs(actual[:5] - sent)) > SMOOTH_FEEDBACK_LIMIT_DEG:
                     raise RuntimeError("Smooth move feedback diverged during settling")
-                error = float(np.max(abs(actual[:5]-target[:5])))
+                err = target_q - actual[:5]
+                error = np.max(abs(err))
                 stable = prev_actual is not None and np.max(abs(actual[:5]-prev_actual)) < .15
                 prev_actual = actual[:5].copy()
-                if z_dir is not None and stable and (error > tolerance or trimming and error > .25):
-                    # 静止反馈估计需要保留的补偿。补偿只可向零收窄，每周期复核量化步。
-                    required_ff = np.clip(sent-actual[:5], np.minimum(0., nominal_ff),
-                                          np.maximum(0., nominal_ff))
-                    margin = max_step-quantization/2
-                    corrected = np.clip(target[:5]+required_ff,
-                                        np.maximum(bounds[0], sent-margin),
-                                        np.minimum(bounds[1], sent+margin))
-                    if np.max(abs(corrected-sent)) >= quantization/2:
-                        sent, ticks = self._quantized_goal(
-                            corrected, None, actual[:5], bounds, sent, max_step,
-                            SMOOTH_FEEDBACK_LIMIT_DEG, step_guard=step_guard)
-                        if before_write_cancel is not None and before_write_cancel():
-                            raise MotionCanceled("Observation expired before Goal_Position write")
-                        self.bus.sync_write("Goal_Position", ticks, normalize=False)
-                        trimming = True
-                        seen = 0
-                        time.sleep(dt)
-                        continue
+                if stable and not trim_done and trim_steps < max_trim_steps and error > trim_deadband:
+                    step_delta = np.where(abs(err) > trim_deadband,
+                                          np.clip(trim_gain * err, -margin, margin), 0.0)
+                    low = np.maximum(trim_bounds[0], sent - margin)
+                    high = np.minimum(trim_bounds[1], sent + margin)
+                    corrected = np.clip(sent + step_delta, low, high)
+                    if np.all(low <= high) and np.max(abs(corrected - sent)) >= quantization / 2:
+                        try:
+                            next_sent, ticks = self._quantized_goal(
+                                corrected, None, actual[:5], bounds, sent, max_step,
+                                SMOOTH_FEEDBACK_LIMIT_DEG, step_guard=step_guard, goal_bounds=trim_bounds)
+                        except ValueError:
+                            # 微调没有安全的量化目标时，保留上一条指令。
+                            pass
+                        else:
+                            if not np.array_equal(next_sent, sent):
+                                if before_write_cancel is not None and before_write_cancel():
+                                    raise MotionCanceled("Observation expired before Goal_Position write")
+                                self.bus.sync_write("Goal_Position", ticks, normalize=False)
+                                sent = next_sent
+                                trim_steps += 1
+                                unstable_in_tol_frames = 0
+                                seen = 0
+                                time.sleep(dt)
+                                continue
+                    trim_done = True
                 arrived = error <= tolerance
                 opened = gripper_opening is None or abs(actual[-1] - gripper_opening) <= 2.0
-                seen = seen + 1 if arrived and opened else 0
+                trim_pending = not trim_done and trim_steps < max_trim_steps and error > trim_deadband
+                if arrived and opened and trim_pending and not stable:
+                    unstable_in_tol_frames += 1
+                    if unstable_in_tol_frames >= 8:
+                        trim_done = True
+                        trim_pending = False
+                seen = seen + 1 if arrived and opened and not trim_pending else 0
                 if seen >= needed:
                     return
                 time.sleep(dt)
