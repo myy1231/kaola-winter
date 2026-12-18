@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 import signal
 import sys
-from threading import Event
+from threading import Event, Thread
 import time
 
 import cv2
@@ -548,7 +548,33 @@ def move_joints(
             bus.bus.sync_write("Goal_Position", cmd, normalize=True)
             prev_cmd = ref[:5].copy()
             time.sleep(max(0.0, dt - (time.monotonic() - t0)))
-        time.sleep(0.15)
+        # P0 双向编码器软积分微补：在终点用小步长消除重力静差，确保入爪精度 <= 0.5 mm。
+        trim = np.zeros(5, dtype=float)
+        trim_limit = min(2.0, float(bus.cfg["motion"].get("gravity_feedforward_limit_deg", 2.0)))
+        for _ in range(6):
+            t0 = time.monotonic()
+            check_stop(stop)
+            actual_full, _ = bus.motor_snapshot()
+            err = waypoint - actual_full[:5]
+            if float(np.max(np.abs(err))) <= 0.35:
+                break
+            trim = np.clip(trim + np.clip(0.55 * err, -0.45, 0.45), -trim_limit, trim_limit)
+            cmd_q = np.clip(waypoint + trim, bounds[0], bounds[1])
+            check_segment(
+                kin,
+                prev_cmd,
+                cmd_q,
+                bounds,
+                carried_bottom_offset_mm=carried_bottom_offset_mm,
+                min_bottom_z_mm=min_bottom_z_mm,
+            )
+            cmd = {m: float(cmd_q[i]) for i, m in enumerate(JOINTS)}
+            if gripper_opening is not None:
+                cmd["gripper"] = float(target_grip)
+            bus.bus.sync_write("Goal_Position", cmd, normalize=True)
+            prev_cmd = cmd_q.copy()
+            time.sleep(max(0.0, 0.04 - (time.monotonic() - t0)))
+        time.sleep(0.12)
 
 
 def open_gripper_ticks(bus: SO101ServoBus, stop: Event | None = None) -> int:
@@ -869,6 +895,68 @@ def capture_roll_sweep_pose(
     }
 
 
+class _GeminiVideoRecorder:
+    """后台非阻塞 Gemini 305 RGB 连续录像器（独立线程写 MJPG AVI，不阻塞舵机心跳）。"""
+
+    def __init__(self, stream: Gemini305Stream, video_path: Path, fps: float = 10.0) -> None:
+        self.stream = stream
+        self.video_path = video_path
+        self.fps = float(fps)
+        self.stage = "init"
+        self.frame_count = 0
+        self._stop = Event()
+        self._thread: Thread | None = None
+        self._writer: cv2.VideoWriter | None = None
+        self._t0 = time.monotonic()
+
+    def start(self) -> None:
+        self._t0 = time.monotonic()
+        self._thread = Thread(target=self._loop, name="gemini-video-rec", daemon=True)
+        self._thread.start()
+
+    def set_stage(self, stage: str) -> None:
+        self.stage = stage
+
+    def _loop(self) -> None:
+        last_stamp = float("-inf")
+        period = 1.0 / max(1.0, self.fps)
+        while not self._stop.is_set():
+            pair = self.stream.get_latest_frame(max_age_s=0.5)
+            if pair is not None:
+                rgb, _, stamp = pair
+                if stamp > last_stamp:
+                    last_stamp = stamp
+                    frame = rgb.copy()
+                    elapsed = time.monotonic() - self._t0
+                    cv2.putText(
+                        frame,
+                        f"t={elapsed:6.2f}s | {self.stage}",
+                        (14, 32),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.85,
+                        (0, 255, 255),
+                        2,
+                        cv2.LINE_AA,
+                    )
+                    if self._writer is None:
+                        h, w = frame.shape[:2]
+                        fourcc = cv2.VideoWriter_fourcc(*"MJPG")
+                        self._writer = cv2.VideoWriter(str(self.video_path), fourcc, self.fps, (w, h))
+                    if self._writer.isOpened():
+                        self._writer.write(frame)
+                        self.frame_count += 1
+            self._stop.wait(period * 0.5)
+
+    def stop(self) -> int:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+        if self._writer is not None:
+            self._writer.release()
+            self._writer = None
+        return self.frame_count
+
+
 def _startup_gemini_and_manifest(
     stream: Gemini305Stream,
     cfg: dict,
@@ -941,9 +1029,15 @@ def run_roll_sweep_live(
     holding_cube = bool(args.already_grasped)
     pickup_seq: dict | None = None
     bounds: tuple[np.ndarray, np.ndarray] | None = None
+    recorder: _GeminiVideoRecorder | None = None
 
     try:
         manifest_path = _startup_gemini_and_manifest(stream, cfg, args, out, manifest)
+        if not getattr(args, "no_record_video", False):
+            video_path = out / "gemini305_recording.avi"
+            recorder = _GeminiVideoRecorder(stream, video_path, fps=float(cfg["gemini305"]["profile"][2]))
+            recorder.start()
+            manifest["video_file"] = video_path.name
         check_stop(stop)
         manifest["requires_supervised_recovery"] = True
         bus.connect()
@@ -1001,7 +1095,7 @@ def run_roll_sweep_live(
                     table_cube.center_xyz_base_mm,
                     table_cube.yaw_deg,
                     bounds=bounds,
-                    tilt_candidates_deg=(20.0, 25.0, 15.0, 10.0, 0.0),
+                    tilt_candidates_deg=(0.0, 5.0, 10.0, 15.0, 20.0, 25.0),
                     lift_z_mm=150.0,
                     seed=home,
                 )
@@ -1009,9 +1103,13 @@ def run_roll_sweep_live(
                 manifest["pickup_grasp_tilt_deg"] = float(pickup_seq["tilt_deg"])
                 save_json(manifest_path, manifest)
 
+                if recorder is not None:
+                    recorder.set_stage(f"pickup tilt={pickup_seq['tilt_deg']:.0f}deg")
                 move_joints(bus, kin, bounds, pickup_seq["q_hover_deg"], opening, stop)
                 move_joints(bus, kin, bounds, pickup_seq["q_pregrasp_deg"], opening, stop)
                 move_joints(bus, kin, bounds, pickup_seq["q_grasp_deg"], opening, stop)
+                if recorder is not None:
+                    recorder.set_stage("close_gripper")
                 held, g_tick, g_load = close_gripper_ticks(bus, bounds, stop)
                 manifest["pickup_gripper"] = {"held": bool(held), "tick": int(g_tick), "load": int(g_load)}
                 if not held:
@@ -1030,6 +1128,8 @@ def run_roll_sweep_live(
 
             for record in planned["poses"]:
                 check_stop(stop)
+                if recorder is not None:
+                    recorder.set_stage(f"pose_{record['idx']:02d}_{record['name']}")
                 move_joints(
                     bus,
                     kin,
@@ -1071,11 +1171,15 @@ def run_roll_sweep_live(
             bus.disconnect(disable_torque=False)
         finally:
             try:
-                stream.close()
+                if recorder is not None:
+                    manifest["video_frames"] = recorder.stop()
             finally:
-                if stream.plane_report is not None and not args.skip_plane_check:
-                    manifest["bare_table_plane_check"] = asdict(stream.plane_report)
-                save_json(manifest_path, manifest)
+                try:
+                    stream.close()
+                finally:
+                    if stream.plane_report is not None and not args.skip_plane_check:
+                        manifest["bare_table_plane_check"] = asdict(stream.plane_report)
+                    save_json(manifest_path, manifest)
 
 
 def run_open_gap_live(
@@ -1118,9 +1222,15 @@ def run_open_gap_live(
     manifest_path = out / "capture_manifest.json"
     bounds: tuple[np.ndarray, np.ndarray] | None = None
     gripper_closed = False
+    recorder: _GeminiVideoRecorder | None = None
 
     try:
         manifest_path = _startup_gemini_and_manifest(stream, cfg, args, out, manifest)
+        if not getattr(args, "no_record_video", False):
+            video_path = out / "gemini305_recording.avi"
+            recorder = _GeminiVideoRecorder(stream, video_path, fps=float(cfg["gemini305"]["profile"][2]))
+            recorder.start()
+            manifest["video_file"] = video_path.name
         check_stop(stop)
         manifest["requires_supervised_recovery"] = True
         bus.connect()
@@ -1152,23 +1262,27 @@ def run_open_gap_live(
                 )
                 before_saved = _save_stage_bundle(out, f"{stem}_before", before_frames)
 
-                # 为不同轮次交替尝试 0° / +90° 夹取方向（若不可达则回退 0°）。
+                # 为不同轮次交替尝试 0° / +90° 夹取方向（优先竖直 0°/5° 进给，避免斜咬踢块）。
                 yaw_target = float(p_before.yaw_deg + (90.0 if cycle_idx % 2 == 0 else 0.0))
                 try:
                     seq = plan_grasp_sequence(
                         cfg, kin, p_before.center_xyz_base_mm, yaw_target,
-                        bounds=bounds, tilt_candidates_deg=(25.0, 20.0, 15.0), seed=home,
+                        bounds=bounds, tilt_candidates_deg=(0.0, 5.0, 10.0, 15.0, 20.0, 25.0), seed=home,
                     )
                 except ValueError:
                     seq = plan_grasp_sequence(
                         cfg, kin, p_before.center_xyz_base_mm, p_before.yaw_deg,
-                        bounds=bounds, tilt_candidates_deg=(25.0, 20.0, 15.0), seed=home,
+                        bounds=bounds, tilt_candidates_deg=(0.0, 5.0, 10.0, 15.0, 20.0, 25.0), seed=home,
                     )
 
                 # 2. pre_close：张爪下探至 open_tcp 抓取深度，核验固定指是否碰偏蓝块。
+                if recorder is not None:
+                    recorder.set_stage(f"c{cycle_idx}_approach_tilt{seq['tilt_deg']:.0f}")
                 move_joints(bus, kin, bounds, seq["q_hover_deg"], opening, stop)
                 move_joints(bus, kin, bounds, seq["q_pregrasp_deg"], opening, stop)
                 move_joints(bus, kin, bounds, seq["q_grasp_deg"], opening, stop)
+                if recorder is not None:
+                    recorder.set_stage(f"c{cycle_idx}_pre_close")
                 _settle_wait(args.settle_wait_s, bus, stop)
                 q_pre_close, pre_vals = _read_telemetry_and_guard(bus)
                 T_tool_grasp = kin.forward_tool(q_pre_close[:5])
@@ -1190,6 +1304,8 @@ def run_open_gap_live(
                 pre_saved = _save_stage_bundle(out, f"{stem}_pre_close", pre_frames) if pre_frames else None
 
                 # 3. post_close：轻柔闭爪并停留记录，测量单侧活动指闭合瞬间推块量。
+                if recorder is not None:
+                    recorder.set_stage(f"c{cycle_idx}_close")
                 held, g_tick, g_load = close_gripper_ticks(bus, bounds, stop)
                 gripper_closed = True
                 _settle_wait(args.settle_wait_s, bus, stop)
@@ -1211,6 +1327,8 @@ def run_open_gap_live(
                 post_saved = _save_stage_bundle(out, f"{stem}_post_close", post_frames) if post_frames else None
 
                 # 4. post_open：原地松爪将蓝块留在桌面，抬回悬停并撤回 Home 做无遮挡真值复测。
+                if recorder is not None:
+                    recorder.set_stage(f"c{cycle_idx}_post_open")
                 open_gripper_ticks(bus, stop)
                 gripper_closed = False
                 move_joints(bus, kin, bounds, seq["q_hover_deg"], opening, stop)
@@ -1293,11 +1411,15 @@ def run_open_gap_live(
             bus.disconnect(disable_torque=False)
         finally:
             try:
-                stream.close()
+                if recorder is not None:
+                    manifest["video_frames"] = recorder.stop()
             finally:
-                if stream.plane_report is not None and not args.skip_plane_check:
-                    manifest["bare_table_plane_check"] = asdict(stream.plane_report)
-                save_json(manifest_path, manifest)
+                try:
+                    stream.close()
+                finally:
+                    if stream.plane_report is not None and not args.skip_plane_check:
+                        manifest["bare_table_plane_check"] = asdict(stream.plane_report)
+                    save_json(manifest_path, manifest)
 
 
 def _print_roll_sweep_plan(planned: dict) -> None:
@@ -1345,6 +1467,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
                    help="仅 roll-sweep：跳过自主抓块，从已闭爪持物状态直接开始扫掠")
     p.add_argument("--repeats", type=int, default=3,
                    help="仅 open-gap：重复抓放测量轮数（默认 3）")
+    p.add_argument("--tcp-override", nargs=3, type=float, metavar=("X", "Y", "Z"), default=None,
+                   help="临时覆盖 tcp_offset_mm（mm）进行实机测试，不改写配置文件")
+    p.add_argument("--open-delta-override", nargs=3, type=float, metavar=("DX", "DY", "DZ"), default=None,
+                   help="临时覆盖 open_tcp_offset_delta_mm（mm）进行实机测试，不改写配置文件")
+    p.add_argument("--no-record-video", action="store_true",
+                   help="关闭实机全程 Gemini 305 RGB 连续录像（默认开启）")
     p.add_argument("--dry-run", action="store_true", help="仅做离线规划、净空与 ROI 校验，不连接硬件")
     p.add_argument("--yes", action="store_true", help="跳过实机运动前的人工确认输入")
     return p
@@ -1361,6 +1489,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--already-grasped is only valid for --mode roll-sweep")
 
     cfg = load_config(args.config)
+    if args.tcp_override is not None:
+        cfg["geometry"]["tcp_offset_mm"] = [float(v) for v in args.tcp_override]
+    if args.open_delta_override is not None:
+        cfg["gripper_ticks"]["open_tcp_offset_delta_mm"] = [float(v) for v in args.open_delta_override]
     cfg["gemini305"].update(profile=[1280, 800, 10], ae_warmup_s=1.5, roi_top_mm=ROI_TOP_MM)
     limit_capture_speed(cfg)
     kin = SO101Kinematics(cfg)
