@@ -57,7 +57,7 @@
     ],
     "min_holding_load": 35,
     "open_tcp_offset_delta_mm": [
-      -8.0,
+      -3.75,
       0.0,
       0.0
     ]
@@ -107,9 +107,9 @@
     "table_clearance_mm": 3.0,
     "camera_file": "wrist_camera.json",
     "tcp_offset_mm": [
-      -15.129,
-      3.501,
-      1.712
+      -21.26,
+      0.0,
+      -1.5
     ],
     "model_sign": [
       1,

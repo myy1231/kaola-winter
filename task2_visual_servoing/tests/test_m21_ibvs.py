@@ -166,9 +166,9 @@ class M21Test(unittest.TestCase):
             kin.topdown_ik([220, 0, 0.6], 25.0, 0.0)
 
     def test_physical_envelope_rejects_tcp_safe_pose_with_fixed_jaw_penetration(self):
-        # 构造 open_tcp 位于净空上限之上（z=1.0 mm）、但固定指下沿刺穿桌面的姿态。
+        # 构造 open_tcp 位于净空上限之上（z=3.0 mm）、但固定指下沿刺穿桌面的姿态。
         from scipy.optimize import least_squares
-        target = np.array([230.0, -20.0, 1.0])
+        target = np.array([230.0, -20.0, 3.0])
         seed = np.array([-5.0, -24.0, 68.0, 29.0, -91.0])
         def _res(q):
             pose = self.kin.forward_tcp(q)
@@ -179,7 +179,7 @@ class M21Test(unittest.TestCase):
         legacy_heights = np.r_[frames[:, 2, 3], tool[2, 3], self.kin.forward_camera(q)[2, 3],
                                self.kin.forward_tcp(q, self.kin.tcp_offset_mm)[2, 3]]
         self.assertTrue((legacy_heights > self.kin.clearance_z_mm).all())
-        self.assertAlmostEqual(self.kin.forward_tcp(q)[2, 3], 1.0, places=3)
+        self.assertAlmostEqual(self.kin.forward_tcp(q)[2, 3], 3.0, places=3)
         with np.load(self.cfg["geometry"]["clearance_envelope_file"], allow_pickle=False) as mesh:
             fixed_floor = np.min(mesh["fixed_jaw_mm"] @ tool[2, :3] + tool[2, 3])
         self.assertLess(fixed_floor, self.cfg["geometry"]["table_z_mm"])

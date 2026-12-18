@@ -150,8 +150,9 @@ class LoggedGraspTests(unittest.TestCase):
         self.assertLessEqual(misalignment(np.array(STRICT_CUBE["center_xy_mm"]), tilts["pick_work"], normal), 12.)
         self.assertLessEqual(np.degrees(np.arccos(np.clip(closing @ normal, -1., 1.))), 12.)
         self.assertEqual(tilts["pick_pre"], tilts["pick_work"])
-        self.assertNotEqual(tilts["pick_hover"], tilts["pick_work"])
-        self.assertNotEqual(tilts["pick_lift"], tilts["pick_work"])
+        # 标定后的新运动学下，hover/lift 可直接沿用严格倾角或解耦切换至安全过渡倾角，均须通过碰撞校验。
+        self.assertGreaterEqual(tilts["pick_hover"], tilts["pick_work"] - 1e-6)
+        self.assertGreaterEqual(tilts["pick_lift"], tilts["pick_work"] - 1e-6)
 
 
 class GraspCandidateTests(unittest.TestCase):
@@ -331,7 +332,7 @@ class GraspCandidateTests(unittest.TestCase):
             (marker["work"], marker["lift"]): ("lift", 1),
         }
         tool = np.eye(4)
-        tool[:3, 3] = self.center
+        tool[:3, 3] = self.center - np.asarray(self.cfg["geometry"]["tcp_offset_mm"], dtype=float)
         bounds = joint_bounds(self.cfg)
         cases = (
             ("none", (0.,), (0.,), [(0., 0.)]),

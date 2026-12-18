@@ -141,13 +141,28 @@ class SO101Kinematics:
             raise ValueError("Invalid tabletop clearance envelope")
         self._envelope_tool_mm = np.concatenate(groups)
         fixed, _, bracket, housing = groups
-        # 分开夹指与手掌，避免一个大凸包跨过两指之间的蓝块。
-        rear = fixed[fixed[:, 2] < -15.0]
-        tip = fixed[(fixed[:, 2] >= -15.0) & ((fixed[:, 0] > 3.5) | (fixed[:, 0] < -35.0))]
-        closed_root = np.array(list(product((-48., -12.), (-16., 21.), (-50., -16.))))
-        closed_tip = np.array(list(product((-43., -35.1), (-16., 21.), (-19., 2.))))
-        self._fk_tool_groups = (rear, tip, closed_root, closed_tip, bracket, housing)
         self.cube_edge_mm = cfg.get("m22_stack", {}).get("cube_edge_mm", 40.0)
+        grasp_depth = cfg.get("state_machine", {}).get("grasp_depth_mm", 18.0)
+        cube_half = self.cube_edge_mm / 2.0
+        cube_x_min = float(self.tcp_offset_mm[0]) - cube_half
+        cube_x_max = float(self.tcp_offset_mm[0]) + cube_half
+        cube_z_top = float(self.tcp_offset_mm[2]) - grasp_depth
+        # 分开夹指与手掌，并相对标定 tcp_offset_mm 留出蓝块包络，避免把蓝块自身误当作活动指剔除。
+        z_split = min(-15.0, cube_z_top)
+        rear = fixed[fixed[:, 2] < z_split]
+        tip = fixed[(fixed[:, 2] >= z_split)
+                    & ((fixed[:, 0] > max(3.5, cube_x_max + 2.0)) | (fixed[:, 0] < cube_x_min))]
+        closed_root = np.array(list(product(
+            (min(-48.0, cube_x_min - 13.0), min(-12.0, float(self.tcp_offset_mm[0]) + 3.0)),
+            (-16.0, 21.0),
+            (-55.0, min(-16.0, cube_z_top - 1.5)),
+        )))
+        closed_tip = np.array(list(product(
+            (cube_x_min - 9.0, cube_x_min - 1.5),
+            (-16.0, 21.0),
+            (cube_z_top, float(self.tcp_offset_mm[2]) + 2.0),
+        )))
+        self._fk_tool_groups = (rear, tip, closed_root, closed_tip, bracket, housing)
         self.K = np.asarray(camera["K"], dtype=float)
         self.dist = np.asarray(camera["dist"], dtype=float)
         self.focal = self.K.diagonal()[:2]
