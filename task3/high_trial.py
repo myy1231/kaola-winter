@@ -1,4 +1,4 @@
-"""本工位高位空载试验。仅接管已上力矩的底座和夹爪，退出保持最后一个受限目标。"""
+"""本工位高位接管。默认空载两轴，--table 启用单块六轴示范，退出保持最后受限目标。"""
 
 import argparse
 import json
@@ -14,6 +14,7 @@ from .cameras import Gemini, PairBuffer
 from .controls import controls
 from .rehearsal import Rehearsal, RelativeStart, check_rehearsal_health, tones
 from .station import HERE, MOTORS, calibrated_buses, settings
+from .table_trial import TableTrial
 
 # isort: split
 from kaola_arm.follower import (
@@ -68,7 +69,7 @@ def next_ticks(origin, last, actual, delta, span):
     return goal
 
 
-def preflight(leader, follower, s, bounds):
+def preflight(leader, follower, s, bounds, table=False):
     check_rehearsal_health(leader, follower)
     bus = follower.bus
     modes = bus.sync_read("Operating_Mode", normalize=False)
@@ -84,8 +85,12 @@ def preflight(leader, follower, s, bounds):
     _check_raw_limits(bus, origin)
     goal = _decode_ticks(bus, origin)
     blue, ticks = motor_snapshot(follower)
+    home = np.array(s["home_deg"])
+    if table:
+        # 从上轮已核实的高位接管，不做自动复位。保持原工位限位。
+        home[0] = -0.92
     for pose in (goal, blue):
-        check_home(pose, s["home_deg"], bounds)
+        check_home(pose, home, bounds)
         if not 4 <= pose[-1] <= 7:
             raise ValueError("从臂起始开度应为 4～7")
     next_ticks(origin, origin, ticks, np.zeros(6), cal.range_max - cal.range_min)
@@ -135,10 +140,11 @@ def show(ui, frame, font, title, hint, gray, blue):
     ui.label.configure(image=ui.image)
 
 
-def run(cfg, path):
+def run(cfg, path, *, table=False):
     from PIL import ImageFont
 
     check_station(cfg)
+    duration = 90 if table else DURATION
     s = cfg["station"]
     font = ImageFont.truetype("/mnt/c/Windows/Fonts/msyh.ttc", 23)
     gate, ref = Rehearsal(), RelativeStart()
@@ -152,14 +158,23 @@ def run(cfg, path):
         if ui.window is None:
             raise RuntimeError("需要 WSLg 窗口")
         ui.terminal = False
-        ui.window.title("Task 3 | LIVE • PAN + GRIP")
+        ui.window.title(
+            "Task 3 | LIVE • TABLE" if table else "Task 3 | LIVE • PAN + GRIP"
+        )
         ui.window.bind(
             "<FocusOut>", lambda event: ui.keys.append("q") if confirmed else None
         )
         leader, _ = arms["leader"]
         follower, hw = arms["follower"]
         bounds = joint_bounds(s, hw)
-        origin, start, span = preflight(leader, follower, s, bounds)
+        origin, start, span = preflight(leader, follower, s, bounds, table)
+        trial = (
+            TableTrial(s, bounds, origin, _decode_ticks(follower.bus, origin))
+            if table
+            else None
+        )
+        if trial and not trial.allowed(start[:5]):
+            raise ValueError("当前高位超出示范范围")
         last = origin.copy()
         confirmed = False
         begin = time.monotonic()
@@ -175,7 +190,9 @@ def run(cfg, path):
                 raise RuntimeError("从臂目标回读不符")
             blue, actual = motor_snapshot(follower)
             checked_pose(blue, bounds, "蓝臂反馈")
-            if np.max(abs(blue[1:5] - start[1:5])) > 1 or abs(blue[0] - start[0]) > 8:
+            if not table and (
+                np.max(abs(blue[1:5] - start[1:5])) > 1 or abs(blue[0] - start[0]) > 8
+            ):
                 raise RuntimeError("超出高位试验范围")
             gray, raw = motor_snapshot(leader, check_raw=False)
             outside = [
@@ -187,7 +204,12 @@ def run(cfg, path):
             ]
             key = ui.poll()
             now = time.monotonic()
-            if key == "q" or key == "r" or key == "save" or now - begin >= 180:
+            if (
+                key == "q"
+                or key == "r"
+                or key == "save"
+                or (started is None and now - begin >= 180)
+            ):
                 return key or "timeout"
             if confirmed and ui.window.focus_displayof() is None:
                 return "focus lost"
@@ -202,6 +224,8 @@ def run(cfg, path):
             aligned = (
                 not outside and max(abs(blue[:5] - gray[:5])) <= 20 and gray[-1] <= 12
             )
+            if table:
+                aligned = aligned and 86 <= gray[3] <= 98 and gray[2] <= 53
             if gate.phase != "running":
                 if not aligned or gate.phase == "idle":
                     ref.anchor = None
@@ -212,6 +236,9 @@ def run(cfg, path):
                 return result
             title = "实机空载  ·  人员离开蓝臂，急停就绪后按 C 确认"
             hint = "仅跟随底座和夹爪，肩、肘和手腕保持高位。"
+            if table:
+                title = "实物示范  ·  全六轴跟随，人员离开、急停就绪后按 C"
+                hint = "先按 C，再按空格。双手展开灰臂，稳住等倒数。"
             if confirmed:
                 title = (
                     "按空格预备，再双手展开灰臂"
@@ -224,6 +251,10 @@ def run(cfg, path):
                     for i, d in enumerate(blue[:5] - gray[:5])
                     if abs(d) > 20
                 ]
+                if table and not 86 <= gray[3] <= 98:
+                    adjust.append(f"腕俯仰 {gray[3]:.0f}° 调到 92° 左右")
+                if table and gray[2] > 53:
+                    adjust.append("展开肘部")
                 if gray[-1] > 12:
                     adjust.append("轻合夹爪至 12 以下")
                 hint = "  ".join(adjust) or (
@@ -232,25 +263,37 @@ def run(cfg, path):
             if gate.phase in ("hold", "countdown"):
                 title = f"即将真实跟随   {gate.countdown or '请稳住双手'}"
             if gate.phase == "running":
-                if outside or max(abs(gray[1:5] - start[1:5])) > 35:
+                if outside or (not table and max(abs(gray[1:5] - start[1:5])) > 35):
                     raise ValueError(f"灰臂偏离或越界 {outside}")
                 if started is None:
                     if np.max(abs(blue - start)) > 0.5:
                         raise RuntimeError("起点漂移")
                     started = now
                     ref.origin = blue.copy(), gray.copy()
-                if now - started >= DURATION:
+                if now - started >= duration:
                     return "time limit"
                 delta = gray - ref.origin[1]
-                goal = next_ticks(origin, last, actual, delta, span)
+                goal = (
+                    trial.step(last, actual, delta)
+                    if trial
+                    else next_ticks(origin, last, actual, delta, span)
+                )
                 candidate = {**last, **goal}
                 _check_raw_limits(follower.bus, candidate)
                 target = checked_pose(
-                    _decode_ticks(follower.bus, candidate), bounds, "两轴目标"
+                    _decode_ticks(follower.bus, candidate), bounds, "跟随目标"
                 )
                 validate_path(s, blue[:5], target[:5], bounds=bounds)
-                title = f"蓝臂正在跟随   剩余 {DURATION - (now - started):.1f} 秒"
+                title = f"蓝臂正在跟随   剩余 {duration - (now - started):.1f} 秒"
                 hint = "慢慢张开，再轻合，底座小幅左右转回。结束前不要放下灰臂。"
+                if trial:
+                    title = f"六轴跟随中   夹持中心 Z {trial.tool(blue)[2, 3]:.0f} mm    剩余 {duration - (now - started):.0f} 秒"
+                    hint = trial.hint or (
+                        "先张开至蓝爪 45，再慢慢接近蓝块"
+                        if not trial.opened
+                        or (blue[-1] < 40 and trial.tool(blue)[2, 3] > 110)
+                        else "抓起 → 轻放到空桌面 → 张开 → 撤离 → Enter"
+                    )
                 if ui.poll() is not None or ui.window.focus_displayof() is None:
                     return "stopped"
                 stamp = time.monotonic()
@@ -263,6 +306,7 @@ def run(cfg, path):
                 raise RuntimeError("相机画面过期")
             row = dict(
                 t=now,
+                table=table,
                 phase=gate.phase,
                 key=key,
                 gray=gray.tolist(),
@@ -277,7 +321,7 @@ def run(cfg, path):
                 print(round(now - begin, 2), title, flush=True)
                 if gate.countdown or gate.phase == "running":
                     beep(1040 if gate.phase == "running" else 660)
-            if now >= snapshot_at:
+            if now >= snapshot_at or (table and started is not None):
                 if not cv2.imwrite(str(path / f"{info['front_id']}.jpg"), frame):
                     raise OSError("相机记录失败")
                 snapshot_at = now + (0.15 if started else 2)
@@ -290,11 +334,21 @@ def run(cfg, path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--execute", action="store_true", required=True)
-    parser.parse_args()
-    path = HERE / "runs" / "pilot" / "checks" / f"high-{time.time_ns()}"
+    parser.add_argument(
+        "--table", action="store_true", help="六轴真实跟随，单块桌面示范"
+    )
+    args = parser.parse_args()
+    mode = "table" if args.table else "high"
+    path = HERE / "runs" / "pilot" / "checks" / f"{mode}-{time.time_ns()}"
     path.mkdir(parents=True)
     print("日志", path, flush=True)
     try:
-        print("结束", run(settings(), path), flush=True)
+        result = run(settings(), path, table=args.table)
+        print("结束", result, flush=True)
+    except BaseException as exc:
+        (path / "stop.txt").write_text(repr(exc))
+        raise
+    else:
+        (path / "stop.txt").write_text(result)
     finally:
         print("已停止下发，未切换力矩，请现场核实从臂。", flush=True)
