@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_path=$(readlink -f -- "${BASH_SOURCE[0]}")
+project_dir=$(dirname -- "$(dirname -- "$script_path")")
+python_bin="$project_dir/.venv-arm/bin/python"
+export PYTHONPATH="$project_dir/src:$project_dir${PYTHONPATH:+:$PYTHONPATH}"
+cd "$project_dir"
+
+usage() {
+  cat <<'EOF'
+task2-so101 [子命令] [选项] — 启动 Task 2 视觉伺服与 RGB-D 叠放程序
+
+常用子命令（可与任意原脚本选项组合）：
+  (无参数)        运行完整 Task 2：M2.1 追抓蓝块 + M2.2 对齐叠放绿块 + 回 Home
+  pick [选项]     仅运行 M2.1 追抓蓝块并抬起（等价 --pick-only）
+  stack [选项]    仅运行 M2.2 叠放已夹持蓝块（等价 --m22-only）
+  check [选项]    只读桌面绿/蓝块 RGB-D 体检（不动机械臂）
+  dry-run [选项]  离线运动学与净空预检（不动机械臂）
+
+示例：
+  task2-so101 dry-run
+  task2-so101 check
+  task2-so101 pick --track-only --show
+  task2-so101 pick
+  task2-so101 stack
+  task2-so101
+
+EOF
+}
+
+if [[ $# -eq 0 ]]; then
+  exec "$python_bin" -u -m task2_visual_servoing.scripts.run_task2_pick_stack
+fi
+
+case "$1" in
+  -h|--help)
+    usage
+    exec "$python_bin" -m task2_visual_servoing.scripts.run_task2_pick_stack --help
+    ;;
+  pick)
+    shift
+    exec "$python_bin" -u -m task2_visual_servoing.scripts.run_task2_pick_stack --pick-only "$@"
+    ;;
+  stack)
+    shift
+    exec "$python_bin" -u -m task2_visual_servoing.scripts.run_task2_pick_stack --m22-only "$@"
+    ;;
+  dry-run)
+    shift
+    exec "$python_bin" -u -m task2_visual_servoing.scripts.run_task2_pick_stack --dry-run "$@"
+    ;;
+  check)
+    shift
+    exec "$python_bin" -u -m task2_visual_servoing.scripts.check_green_cube_rgbd "$@"
+    ;;
+  *)
+    exec "$python_bin" -u -m task2_visual_servoing.scripts.run_task2_pick_stack "$@"
+    ;;
+esac
