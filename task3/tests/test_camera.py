@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 from unittest import TestCase, skipUnless
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import numpy as np
 
@@ -35,9 +35,10 @@ class CalibrationTests(TestCase):
         points[:, 2] += np.round(points[:, 0] * 0.04).astype(int)
         self.assertFalse(check(points))
 
-    @patch("task3.gemini.load_sdk")
-    def test_auto_restored_on_failure(self, load):
-        sdk = load.return_value
+    def mock_stream(self):
+        sdk = self.enterContext(patch("task3.gemini.load_sdk")).return_value
+        clock = self.enterContext(patch("task3.gemini.time"))
+        clock.monotonic.side_effect = [0, 0, 0, 1, 2]  # 预设检查、预热和一次等待
         devices = sdk.Context.return_value.query_devices.return_value
         devices.get_count.return_value = 1
         device = devices.get_device_by_index.return_value
@@ -46,7 +47,40 @@ class CalibrationTests(TestCase):
         align = sdk.AlignFilter.return_value
         align.get_config_value.side_effect = [1, 1, 0]
         device.get_bool_property.return_value = True
-        pipeline = sdk.Pipeline.return_value
+        return device, sdk.Pipeline.return_value
+
+    def test_auto_stays_enabled_during_stream(self):
+        device, pipeline = self.mock_stream()
+        cam = Gemini(settings())
+        cam._camera_model = Mock()
+        cam.K, cam.dist, cam.roi = np.eye(3), np.zeros(8), np.ones((2, 2), np.uint8)
+        cam._wait_valid_frame = Mock(return_value=(None, np.ones((2, 2), np.uint16), {"depth_scale_mm": 1}))
+        cam._check_startup_plane = Mock()
+        cam.plane_report = Mock(normal_error_deg=0, offset_error_mm=0, inlier_ratio=1)
+        with cam.stream():
+            self.assertEqual(cam.meta["settings"], {
+                "COLOR_AUTO_EXPOSURE_BOOL": True,
+                "DEPTH_AUTO_EXPOSURE_BOOL": True,
+                "COLOR_AUTO_WHITE_BALANCE_BOOL": True,
+            })
+            self.assertEqual(cam._wait_valid_frame.call_count, 7)
+            enable = [call(prop, True) for prop in cam._auto_ids]
+            self.assertEqual(device.set_bool_property.call_args_list, enable)
+        self.assertEqual(device.set_bool_property.call_args_list, enable * 2)
+        device.get_int_property.assert_not_called()
+        device.set_int_property.assert_not_called()
+        pipeline.stop.assert_called_once()
+
+    def test_auto_lost_during_warmup(self):
+        device, pipeline = self.mock_stream()
+        device.get_bool_property.side_effect = [True] * 3 + [True, False, True] + [True] * 3
+        with self.assertRaisesRegex(RuntimeError, "DEPTH_AUTO_EXPOSURE_BOOL.*False"), Gemini(settings()).stream():
+            self.fail("预热后自动曝光关闭时不应继续采集")
+        self.assertEqual(device.set_bool_property.call_count, 6)
+        pipeline.stop.assert_called_once()
+
+    def test_auto_restored_on_failure(self):
+        device, pipeline = self.mock_stream()
         pipeline.wait_for_frames.side_effect = RuntimeError("模拟开流失败")
         with self.assertRaisesRegex(RuntimeError, "模拟开流失败"), Gemini(settings()).stream():
             self.fail("异常开流不应产生有效相机")

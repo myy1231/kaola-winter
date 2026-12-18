@@ -54,7 +54,7 @@ python -m task3 --root "$ROOT" predict "$EP" --checkpoint "$ROOT/c1/best"
 
 | 入口 | 观察重点 |
 | --- | --- |
-| [gemini.py](gemini.py) 的 `Gemini.stream` | 读取对应档位的标定，预热、锁定曝光、七帧裸桌自检并在退出时恢复 AE/AWB |
+| [gemini.py](gemini.py) 的 `Gemini.stream` | 读取对应档位的标定，全程保持 AE/AWB 开启，预热后回读开关并做七帧裸桌自检 |
 | [cameras.py](cameras.py) 的 `model_image`、`PairBuffer.get` | 生成两张 448×280 RGB，按主机接收时间匹配未使用帧 |
 | [live.py](live.py) 的 `run_once`、[station.py](station.py) 的 `send` | 从臂六维反馈、主臂或 ACT 目标、限幅后实际下发值。沿用 [已有工位保护](../stage2_imitation/guardedfollower.py) |
 | [episodes.py](episodes.py) 的 `Recorder` | 训练标签来自示教请求，回放使用实际下发目标。深度独立写入无损 uint16 PNG |
@@ -68,6 +68,8 @@ python -m unittest discover -s task3/tests -v
 ```
 
 2026-12-14 离线检查使用 RTX 5060 Laptop、PyTorch 2.10.0+cu128、torchvision 0.25.0 和 LeRobot 0.4.4。C1 和 C2 各用两条合成回合做两步训练并重载。12 月 11 日带蓝块的归档桌面数据通过 848×530 的 24 个和 1280×800 的 9 个七帧滑动窗口，窗口之间有重叠。该数据用于回归，现场仍需当日裸桌自检。
+
+2026-12-18 修正 Gemini 305 曝光流程。实测手动寄存器只返回默认值，关闭自动曝光会让画面变暗。新回合和相机检查报告的 `camera.settings` 保存预热后读回的三项自动开关，旧回合的手动参数原样保留。含双档历史数据的 19 项离线测试通过，单相机短测见[实机验收记录](实机验收.md)。
 
 ## 1. 场景与成功判据
 
@@ -101,7 +103,7 @@ python -m unittest discover -s task3/tests -v
 | 腕部 USB 相机 | 沿用 Windows DirectShow 取流，记录局部接近、闭爪和提离过程。检查夹指与目标在裁剪后仍可见。 |
 | Windows + WSL2 Ubuntu | 以 LeRobot 0.4.4 为起点，优先用 RTX 5060 Laptop 8 GB 本地训练和推理，Colab A100 作为可选训练资源。 |
 
-**开机检查。** 沿用[项目标定约定](../AGENTS.md)与 [12 月 11 日 Gemini 305 标定文件](../outputs/gemini305-eval/session-20261211-190139/06_highprec_calib/final_gemini305_calibration.json)。核对物理定位标记并做裸桌自检，底座或支架重夹后复核水平位置。先开启彩色和深度自动曝光及自动白平衡，预热 1–2 秒后锁定，退出时在 `finally` 中恢复。RGB-D 采用 `Default` 与 `SW_TD1`，丢弃有效深度占比低于 75% 的起始帧，绝对 3D 测量前按分辨率应用视差校正。
+**开机检查。** 沿用[项目标定约定](../AGENTS.md)与 [12 月 11 日 Gemini 305 标定文件](../outputs/gemini305-eval/session-20261211-190139/06_highprec_calib/final_gemini305_calibration.json)。核对物理定位标记并做裸桌自检，底座或支架重夹后复核水平位置。开流前启用彩色和深度自动曝光、彩色自动白平衡，预热 1.5 秒后回读三项开关，任一关闭就中止启动。取流全程保持开启，退出时在 `finally` 中于停流前再次启用。RGB-D 采用 `Default` 与 `SW_TD1`，丢弃有效深度占比低于 75% 的起始帧，绝对 3D 测量前按分辨率应用视差校正。
 
 **时间对齐。** 先验证 15 Hz 记录频率。双相机与主从臂同时运行，记录帧序号、采集或接收时间、关节反馈与指令时间，区分接收和曝光时刻。检查丢帧、旧帧、两路时间差中位数和 P95，重点回看闭爪前后的视频与关节曲线。
 

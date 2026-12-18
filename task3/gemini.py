@@ -157,13 +157,6 @@ def _backproject(depth_mm: np.ndarray, select: np.ndarray, K: np.ndarray, dist: 
 
 class Gemini:
     AUTO = ("COLOR_AUTO_EXPOSURE_BOOL", "DEPTH_AUTO_EXPOSURE_BOOL", "COLOR_AUTO_WHITE_BALANCE_BOOL")
-    MANUAL = (
-        "COLOR_EXPOSURE_INT",
-        "COLOR_GAIN_INT",
-        "DEPTH_EXPOSURE_INT",
-        "DEPTH_GAIN_INT",
-        "COLOR_WHITE_BALANCE_INT",
-    )
 
     def __init__(self, cfg):
         self.calibration = cfg["gemini"]
@@ -174,12 +167,12 @@ class Gemini:
         self._auto_ids = ()
         self._streaming = False
 
-    def _set_automation(self, enabled: bool) -> None:
+    def _enable_automation(self) -> None:
         errors = []
         for prop in self._auto_ids:
             try:
-                self.device.set_bool_property(prop, enabled)
-                if bool(self.device.get_bool_property(prop)) != enabled:
+                self.device.set_bool_property(prop, True)
+                if not self.device.get_bool_property(prop):
                     raise RuntimeError(f"Gemini automation property {prop} readback disagrees")
             except Exception as error:  # noqa: BLE001 - 每个自动属性都要尝试恢复
                 errors.append(error)
@@ -231,26 +224,21 @@ class Gemini:
                     raise RuntimeError(f"Gemini alignment readback failed for {name}")
             self._auto_ids = tuple(getattr(ob.OBPropertyID, "OB_PROP_" + p) for p in self.AUTO)
             # 先开彩色和深度 AE、彩色 AWB，避免沿用上次暗曝光造成纯色顶面深度塌陷。
-            self._set_automation(True)
+            self._enable_automation()
             self.pipeline.enable_frame_sync()
             self.pipeline.start(config)
             self._streaming = True
             warm_until = time.monotonic() + 1.5
             while time.monotonic() < warm_until:
                 self.pipeline.wait_for_frames(150)
+            # Gemini 305 的手动寄存器只返回默认值，切回手动会丢失自动收敛结果。
+            settings = {
+                name: bool(self.device.get_bool_property(prop))
+                for name, prop in zip(self.AUTO, self._auto_ids, strict=True)
+            }
+            if not all(settings.values()):
+                raise RuntimeError(f"Gemini AE/AWB disabled after warmup: {settings}")
             self._camera_model()
-            self._wait_valid_frame()
-            # 锁定已经收敛的曝光、增益与白平衡，抑制人手进出造成的亮度变化。
-            manual_ids = [getattr(ob.OBPropertyID, "OB_PROP_" + p) for p in self.MANUAL]
-            values = [self.device.get_int_property(prop) for prop in manual_ids]
-            self._set_automation(False)
-            for prop, value in zip(manual_ids, values, strict=True):
-                self.device.set_int_property(prop, value)
-                if self.device.get_int_property(prop) != value:
-                    raise RuntimeError(f"Gemini locked property {prop} readback disagrees")
-            settle_until = time.monotonic() + 0.2
-            while time.monotonic() < settle_until:
-                self.pipeline.wait_for_frames(150)
             # 静态开机自检用七帧中值，动态示教数据不做时域滤波。
             startup = []
             for _ in range(7):
@@ -262,7 +250,7 @@ class Gemini:
                 "dist": self.dist.tolist(),
                 "preset": preset,
                 "align": "SW_TD1",
-                "settings": dict(zip(self.MANUAL, values, strict=True)),
+                "settings": settings,
                 "calibration": self.calibration,
                 "roi_xywh": list(cv2.boundingRect(self.roi)),
                 "plane_error_deg": self.plane_report.normal_error_deg,
@@ -273,7 +261,7 @@ class Gemini:
         finally:
             try:
                 if self._auto_ids:
-                    self._set_automation(True)
+                    self._enable_automation()
             finally:
                 if self._streaming:
                     self.pipeline.stop()
