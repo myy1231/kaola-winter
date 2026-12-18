@@ -1,7 +1,7 @@
 # Task 2：双流派视觉伺服与 RGB-D 深度感知规划
 
-- **日期**：2026-12-08（2026-12-09 首轮封板；2026-12-11 重固底座联合重标封板；2026-12-15 完成 M2.2 需求定版与 Task 2 全栈代码落地）
-- **状态**：M2.1 + M2.2 全栈代码、离线闭环仿真与多轮对抗审查已在独立分支 `task2` 的 `task2_visual_servoing/` 目录下完成（当前生效标定见 [final_gemini305_calibration.json](../outputs/gemini305-eval/session-20261211-190139/06_highprec_calib/final_gemini305_calibration.json)，已拷贝至 `task2_visual_servoing/config/gemini305_calibration.json`，Task 1 基线零改动）
+- **日期**：2026-12-08（2026-12-09 首轮封板；2026-12-11 重固底座联合重标封板；2026-12-15 完成 M2.2 需求定版与 Task 2 全栈代码落地；2026-12-18–19 完成 P1-1 Option A 柔度运动学、P1-2 TCP/张爪净空联合标定、运动防抖柔刹加固与快捷入口配置）
+- **状态**：M2.1 + M2.2 全栈代码、离线闭环仿真（`126/126` 单测 + `--dry-run` 预检全过）与多轮对抗审查已在独立分支 `task2` 的 `task2_visual_servoing/` 目录下完成；经用户授权同步落地 P0/P1 运动学、TCP 标定与控制防抖升级至 Task 1 与 Task 2 两套配置，待 Task 2 实机联调验收。
 - **阶段定位**：**Task 2**（仅使用 SO-ARM101 Pro 从臂 + 腕部 USB 相机 + 外置 Orbbec Gemini 305 深度相机，暂不启用主臂；原模仿学习方案已调整为 **Task 3** 暂缓实施，见 [第二阶段模仿学习规划.md](第二阶段模仿学习规划.md)）。
 
 ---
@@ -73,7 +73,7 @@ Task 2 旨在将系统从 Task 1 的 **“静态开环规划 + 悬停精修（Lo
     5. `RETREAT_HOVER`：若下降或触地被扰动打断，冻结等待清场并在严格垂直通道内上抬恢复（量化停滞时自动切分段垂直爬升）再重新锁块；
     6. `DONE` / `ABORTED`：完成后触发 Gemini 305 叠放验收，异常则保力矩安全停机。
   - **实机主入口与工具**：
-    - 全流程 / 分段安全入口：`task2_visual_servoing/scripts/run_task2_pick_stack.py`（支持 `--dry-run`、`--pick-only`、`--m22-only`、`--track-only`、`--show`、`--save-overlay`、`--report-json`）；历史单跑脚本 `task2_visual_servoing/scripts/run_m21_ibvs_pick.py` 冻结保留仅作旧 M2.1 归档基线（不用于实机联调）；
+    - 全流程 / 分段安全入口：`task2_visual_servoing/scripts/run_task2_pick_stack.py`（支持 `--dry-run`、`--pick-only`、`--m22-only`、`--track-only`、`--show`、`--save-overlay`、`--report-json`），并已配置全局快捷命令 [task2-so101](../scripts/task2-so101) 与自动落盘日志/叠加图/报告的 [task2-so101-save](../scripts/task2-so101-save)（软链至 `~/.local/bin/`，支持 `dry-run` / `check` / `pick` / `stack` 子命令）；历史单跑脚本 `task2_visual_servoing/scripts/run_m21_ibvs_pick.py` 冻结保留仅作旧 M2.1 归档基线（不用于实机联调）；
     - 只读绿块/蓝块桌面诊断 CLI：`task2_visual_servoing/scripts/check_green_cube_rgbd.py`（支持 `--save` 输出叠加图）；
     - 离线 30 Hz 闭环仿真与单测：`test_task2_pbvs_sim_offline.py`（9 场景含 STS3215 4096-tick 量化与生产执行器全相位故障注入）与 `tests/test_m21_ibvs.py`、`tests/test_m22_pbvs.py`。
 
@@ -98,6 +98,10 @@ Task 2 旨在将系统从 Task 1 的 **“静态开环规划 + 悬停精修（Lo
   - 6 姿一致性：平移 std **`1.60 mm`**、旋转 RMS **`0.200°`**；联合 BA RMSE 腕部 **`0.665 px`**、Gemini `1280×800` **`0.284 px`**；
   - 6 姿 240 角点未叠桌高前纯 RGB 3D 一致度（vs 腕部链）：逐姿均值 **`0.35–0.70 mm`**、最大 **`1.20 mm`**；平放桌高补偿 `+4.13 mm`（`T_base_ext == T_base_ext_stage1`，`tcp_anchor.applied=false`）；
   - 双档位 1 参数视差零点深度校正覆盖 `369.4–491.6 mm`，在 `250–300 mm` 悬停外推中均单调缩短读数（旧机位归档见 [session-20261208-233300/tcp_anchor_report.md](../outputs/gemini305-eval/session-20261208-233300/07_tcp_anchor/tcp_anchor_report.md)，其中已论证单侧夹爪闭爪造成 `3.21–5.46 mm` 非对称形变，不可用于污染 `T_base_ext`）。
+- **2026-12-18–19 运动学、夹爪 TCP 与控制防抖同步升级**：
+  - **P1-1 方案 A（桌面调平 + F2/F3 重力柔度）**：[kinematics.py](../task2_visual_servoing/core/kinematics.py)、[task2.json](../task2_visual_servoing/config/task2.json)、[wrist_camera.json](../task2_visual_servoing/config/wrist_camera.json) 与 [gemini305_calibration.json](../task2_visual_servoing/config/gemini305_calibration.json) 接入 `base_mount_transform`（调平 `~3.6°` 底座倾角）与 `gravity_compliance_deg_per_nm = [0, 2.7015, 0.9614, 0, 0]`（独立 3D RMSE `1.36 mm`）；[pbvs_controller.py](../task2_visual_servoing/control/pbvs_controller.py) 补全柔度与倾斜底座的 `signed_tilt_and_jacobian` 解析项；[cube_model_rgbd.py](../task2_visual_servoing/perception/cube_model_rgbd.py) 对 `independent_z` 深度残差加 C1 Huber 线性尾消除 `2.5 mm` 外零梯度盲区。
+  - **P1-2 多姿态 TCP/张爪净空 + FK 遮挡包络参数化**：统一更新 `tcp_offset_mm = [-21.26, 0.0, -1.50]`、`open_tcp_offset_delta_mm = [-3.75, 0.0, 0.0]`；修复 [kinematics.py](../task2_visual_servoing/core/kinematics.py) `_fk_tool_groups` 旧硬编码坐标吞噬爪内蓝块的隐患，改为随 `tcp_offset_mm`、`cube_edge_mm` 与 `grasp_depth_mm` 动态锚定。
+  - **防抖、柔刹、预紧续接、冷静期与毛刺复读**：[task2.json](../task2_visual_servoing/config/task2.json) 收紧 `fast_step_deg = 0.75`、`acceleration = 25`；[run_task2_pick_stack.py](../task2_visual_servoing/scripts/run_task2_pick_stack.py) 对 `FINAL_GRASP` 抬升与 M2.2 带载转运/爬升启用 `fine=True`；[servo_bus.py](../task2_visual_servoing/core/servo_bus.py) 落地 `_last_settled_goal` 跨步与闭爪预紧续接、`_freeze_after_error` `Acceleration = 12` 柔刹与恢复、`settling` `100 ms` 静摩擦冷静期 + 2 帧停稳 + `trim_gain = 0.45 / 0.40°`，以及 `check_servo_health` 单帧串口毛刺即时复读 1 次确认（`126/126` 离线单测通过，待实机联调）。
 
 ### Task 2 感知与伺服实现避坑要点
 

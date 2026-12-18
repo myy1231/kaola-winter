@@ -343,6 +343,8 @@ STS3215 是位置控制舵机，没有力矩前馈环，靠自身 PID 扛重力�
 
 ### 5.3 M2.2 与全流程分阶段实机开跑顺序
 
+> **快捷命令**：已配置全局命令 `task2-so101` 与自动保存日志/叠加图/JSON 到 `outputs/task2-so101-runs/` 的 `task2-so101-save`（等价下表模块命令：`task2-so101-save dry-run` / `check` / `pick --track-only --show` / `pick` / `stack` / 无参全流程）。
+
 | 阶段 | 推荐命令（手边随时准备 `Ctrl+C`） | 本步只验证什么？ | 过关标准 |
 | :--- | :--- | :--- | :--- |
 | **Step A：离线体检** | `.venv-arm/bin/python -m task2_visual_servoing.scripts.run_task2_pick_stack --dry-run` | 完整 M2.1+M2.2 配置、竖直抓取、悬停/放置俯角、13 点撤离与回 Home（**不动机械臂**） | 输出 `离线预检通过 / Offline preflight passed. Grasp 0°, hover 15°, place 5°, return home (13 retreat points).` |
