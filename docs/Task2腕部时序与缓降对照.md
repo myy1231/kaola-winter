@@ -1,5 +1,13 @@
 # Task 2 腕部时序与缓降对照
 
+<a id="serial-exclusion"></a>
+
+## 2026-12-20 串口并发排查
+
+03:32:52 启动的另一轮 `outputs/task2-so101-runs/run-20261220-033252-MN0953/motion.jsonl` 在初始悬停第 60 步后，约 03:33:09 报 `Present_Position` 无状态包，日志含 `freeze` 和 `ConnectionError`。本会话同时段的只读串口对照曾在握手读固件版本时空读。采样前检查端口空闲不能排除相机预热后另一进程才打开端口。两者可能相互干扰，缺少并发打开的精确记录，无法确认因果，也未核实实际停臂状态。该轮不参与测速。
+
+`SO101ServoBus.connect()` 在 Linux 上按解析后的串口设备名，对同一用户的 `~/.cache/kaola-winter/<设备名>.lock` 非阻塞加锁，通过后才连接总线。断开或初始化失败释放，锁文件保留。仅覆盖使用此实现的程序。2026-12-20 离线运行 `.venv-arm/bin/python -m unittest task2_visual_servoing.tests.{test_serial_exclusion,test_pick_recording,test_pick_performance,test_servo_gravity_trim}` 49/49 通过。另用临时文件及符号链接、模拟总线和两个独立 Python 进程确认第二进程被拒绝，第一进程断开后可重连。未在真实串口上复现争用。下一次运行前先核查设备和姿态，确认其他采集或控制程序均已退出。
+
 <a id="pick-performance"></a>
 
 ## 2026-12-20 M2.1 只读控制周期分解

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from itertools import product
+from pathlib import Path
+import sys
 import time
 
 import numpy as np
@@ -89,6 +91,7 @@ class SO101ServoBus:
         self.kin = kin
         self._motion_logger = motion_logger
         self._sync_health = sync_health
+        self._port_lock = None
         self._pose_listener: Callable[[float, np.ndarray], None] | None = None
         self.robot = None
         self._last_sent_q: np.ndarray | None = None
@@ -125,11 +128,23 @@ class SO101ServoBus:
         self._brake_applied = False
         from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
-        self.robot = SO101Follower(SO101FollowerConfig(
-            port=self.cfg["port"], id=self.cfg["robot_id"], use_degrees=True,
-            disable_torque_on_disconnect=False,
-        ))
         try:
+            if sys.platform == "linux":
+                # WSL 多进程即使都只读也会抢走对方的串口回包。按真实端口跨工作树互斥。
+                import fcntl
+
+                port = Path(self.cfg["port"]).resolve()
+                directory = Path.home() / ".cache" / "kaola-winter"
+                directory.mkdir(parents=True, exist_ok=True)
+                self._port_lock = (directory / f"{port.name}.lock").open("a")
+                try:
+                    fcntl.flock(self._port_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as error:
+                    raise RuntimeError(f"Task 2 serial port busy: {port}") from error
+            self.robot = SO101Follower(SO101FollowerConfig(
+                port=self.cfg["port"], id=self.cfg["robot_id"], use_degrees=True,
+                disable_torque_on_disconnect=False,
+            ))
             if not self.robot.calibration:
                 raise RuntimeError(f"LeRobot calibration missing at {self.robot.calibration_fpath}")
             # 直接连接底层总线，避免高层连接入口触发交互校准或改写配置。
@@ -149,6 +164,9 @@ class SO101ServoBus:
                 self.bus.disconnect(disable_torque=False)
         finally:
             self.robot = None
+            if self._port_lock is not None:
+                self._port_lock.close()
+                self._port_lock = None
             self._last_sent_q = None
             self._last_sent_gripper = None
             self._last_settled_goal = None

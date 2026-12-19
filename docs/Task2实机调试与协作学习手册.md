@@ -231,6 +231,8 @@ scripts/task2-so101-save observe 360 --compare-frames
 
 该命令使用真实双相机、YOLO 和关节反馈，保持原舵机状态，不发运动指令。按关、开、开、关四段各 90 周期对照，退出后查看本轮 `pairing.json` 的 `paired`、`issues`、`comparison` 和 `stats`。首轮只读周期中位数已超过 33.33 ms，配对通过只说明记录可用。双路 180 组约占 1.15 GB。默认运行仅保存日志和叠加图。短时诊断可加 `--sync-frames`，详见[时序记录](Task2腕部时序与缓降对照.md#pick-recording)。
 
+**串口须独占**　只读采集和运动也会争用回包。若出现 `Task 2 serial port busy`，先确认其他会话、工作树、标定和运动入口已正常退出。不要删除锁文件。新版 Task 2 同用户 Linux 进程之间有[连接互斥](Task2腕部时序与缓降对照.md#serial-exclusion)，旧版和第三方串口程序仍可能争用。发生通信异常后先确认实际姿态及现场状态，不能仅靠日志中的 `freeze` 判断已停稳。
+
 **排查 30 Hz 周期**　先运行 `scripts/task2-so101-save observe 180`，无需加存图参数。查看 `pairing.json` 里的 `cycle_hz`、`cycle_ms`、`to_end_ms` 和 `stage_ms`。关注 `poll`（含巡检）、`wait`、`joints`、`yolo`、`tracker_other`、`record` 和 `overlay`。启动信息 `graph=True` 表示 FP32 配置下已通过 CUDA Graph 预热对照。CUDA 不可用或预热加速失败时保留普通 YOLO，检查警告与实际频率。只保存叠加图时按原刷新节奏在后台绘制，`--show` 仍在前台逐帧绘制。含 M2.1 的主入口每 0.75 s 按状态、温度、负载各同步读一次六轴并检查完整性，越限后仍单轴复读。独立 `stack` 维持原巡检路径。详见[分阶段对照](Task2腕部时序与缓降对照.md#pick-performance)。
 
 **复核观测和决策**　按[腕部时序与缓降对照](Task2腕部时序与缓降对照.md)用 `sample_id` 关联观测、决策和写入。对比 `frame_seq`、`receive_s`、`joint_s` 和 `exposure_est_s`。使用可选原图时先看 `queue_full` 和保存失败计数，避免把存图失败当作相机断帧。
