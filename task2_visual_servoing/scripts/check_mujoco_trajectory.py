@@ -26,8 +26,8 @@ def finger_kind(model, geom):
     return None
 
 
-def grip_sweep(cfg, model, data):
-    """冻结闭爪末端和规定蓝块位置，检查开度端点与中点的最小有符号间距。"""
+def finger_distances_mm(model, data):
+    """按当前姿态求两指到蓝块的最小有符号距离，负值表示穿透。"""
     cube = model.geom("blue_cube_geom").id
     finger_geoms = {"moving_finger": [], "fixed_finger": []}
     for i in range(model.ngeom):
@@ -35,6 +35,14 @@ def grip_sweep(cfg, model, data):
         kind = finger_kind(model, geom)
         if kind and geom.group[0] in (3, 4):
             finger_geoms[kind].append(i)
+    return {
+        name: min(mj.mj_geomDistance(model, data, cube, i, .1, None)*1000 for i in ids)
+        for name, ids in finger_geoms.items()
+    }
+
+
+def grip_sweep(cfg, model, data):
+    """冻结闭爪末端和规定蓝块位置，检查开度端点与中点的最小有符号间距。"""
     low, high = model.joint("gripper").range
     probe = mj.MjData(model)
     probe.qpos[:] = data.qpos
@@ -42,10 +50,7 @@ def grip_sweep(cfg, model, data):
     for opening in np.linspace(*cfg["holding_range"], 3):
         probe.joint("gripper").qpos[0] = low + (high-low)*opening/100
         mj.mj_forward(model, probe)
-        distances = {
-            name: min(mj.mj_geomDistance(model, probe, cube, i, .1, None)*1000 for i in ids)
-            for name, ids in finger_geoms.items()
-        }
+        distances = finger_distances_mm(model, probe)
         gaps.append(dict(opening_pct=opening, gap_mm=distances))
     return gaps
 

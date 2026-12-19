@@ -154,3 +154,37 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(classify("green_cube_geom", "open"), "stack")
         self.assertEqual(classify("green_cube_geom", "transit"), "forbidden")
         self.assertEqual(classify("table", "transit"), "forbidden")
+
+
+@unittest.skipUnless(HAS_MUJOCO, "optional MuJoCo")
+class JawCalibrationTest(unittest.TestCase):
+    def test_tick_fit_and_rejection(self):
+        from task2_visual_servoing.scripts.fit_mujoco_jaw import fit_tick_angle
+
+        ticks = np.array([1811., 1835., 1954., 2054., 2146.])
+        angles = 21. + .088*(ticks-1800)
+        np.testing.assert_allclose(fit_tick_angle(ticks, angles), [.088, 21.])
+        with self.assertRaises(ValueError):
+            fit_tick_angle(ticks, -angles)
+        with self.assertRaises(ValueError):
+            fit_tick_angle(ticks[:3], angles[:3])
+
+    def test_recorded_return_stroke(self):
+        from pathlib import Path
+        from task2_visual_servoing.scripts.fit_mujoco_jaw import analyze
+
+        folder = Path(__file__).resolve().parents[2] / "outputs/task2-sim-jaw/session-20261220-0300"
+        if not folder.is_dir():
+            self.skipTest("Local jaw capture missing")
+        result = analyze(folder)
+        self.assertEqual(len(result["rows"]), 12)
+        self.assertGreater(result["return_predicted_mean_iou"], result["return_nominal_mean_iou"] + .3)
+        self.assertLess(result["return_angle_mae_deg"], .5)
+        self.assertEqual(len(result["probe"]), 2)
+        # 两档夹爪开度跨过名义接触点，分别检查残余穿透和正间隙。
+        self.assertLess(result["probe"][0]["candidate_mm"]["moving_finger"], 0.)
+        self.assertGreater(result["probe"][1]["candidate_mm"]["moving_finger"], 0.)
+        for item in result["probe"]:
+            self.assertLess(item["nominal_mm"]["moving_finger"], -5.)
+            self.assertLess(abs(item["candidate_mm"]["moving_finger"]), 1.)
+            self.assertAlmostEqual(item["candidate_mm"]["fixed_finger"], item["nominal_mm"]["fixed_finger"])
