@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -133,6 +134,11 @@ class WristObservation:
     s_dot_ext_px_s: np.ndarray
     target_speed_mm_s: float
     velocity_valid: bool
+    velocity_status: str = "initial"
+    gate_source: str = "hsv"
+    yolo_confidence: float | None = None
+    touches_gripper: bool = False
+    rectified_area_ratio: float | None = None
 
 
 class WristBlueTracker:
@@ -154,6 +160,7 @@ class WristBlueTracker:
     ):
         """按标定分辨率建立掩膜，将固定/活动夹指屏蔽区缩放到当前图像。"""
         self.cfg = cfg["wrist_tracker"]
+        self._match_window_s = cfg["state_machine"]["lost_s"]
         self.kin = kinematics
         self.width, self.height = cfg["image_size"]
         self.kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (self.cfg["morph_size_px"],) * 2)
@@ -185,13 +192,64 @@ class WristBlueTracker:
             self.yolo_gate = yolo_gate
 
         self.last_gate_source = "hsv"
+        self._positions: deque[WristObservation] = deque(maxlen=8)
         self.reset()
 
+    @property
+    def previous(self) -> WristObservation | None:
+        """最近的完整定位，只能作为匹配提示或连续差分的起点。"""
+        return self._positions[-1] if self._positions else None
+
     def reset(self) -> None:
-        """清除历史观测和速度，避免丢失目标后的首帧产生差分尖峰。"""
-        self.previous = None
+        """新任务、时钟异常或目标失锁后重新建锁。"""
+        self._positions.clear()
+        self._last_frame_s = None
         self.velocity = np.zeros(2)
         self._missed_yolo_frames = 0
+        self.invalidate_velocity("initial")
+
+    def invalidate_velocity(self, reason: str) -> None:
+        """打断差分，不丢弃用于重新匹配的位置，也不把失效速度当成静止。"""
+        self._previous_flow = None
+        self.velocity_status = reason
+
+    def _match_center(self, timestamp_s: float) -> np.ndarray | None:
+        """连续跟踪用最近位置，断续后用近期最多三个完整位置的中值抑制单帧偏移。"""
+        while self._positions and timestamp_s - self._positions[0].timestamp_s > self._match_window_s:
+            self._positions.popleft()
+        if not self._positions:
+            return None
+        if self._previous_flow is not None or len(self._positions) < 3:
+            return self.previous.center_base_mm
+        return np.median([self._positions[i].center_base_mm for i in (-3, -2, -1)], axis=0)
+
+    def _decay(self, elapsed_s: float) -> None:
+        """无可靠测速时按实际帧间隔衰减，内部记忆不直接输出给控制器。"""
+        self.velocity *= np.exp(-elapsed_s / self.cfg["velocity_tau_s"])
+
+    def _measure_velocity(self, xy: np.ndarray, center: np.ndarray, flow: np.ndarray,
+                          elapsed_s: float) -> float | None:
+        """完整帧更新归一化前馈，返回基座平面的原始速度（mm/s）供推块守卫使用。"""
+        previous = self.previous
+        old_flow, self._previous_flow = self._previous_flow, flow
+        if previous is None or old_flow is None:
+            self._decay(elapsed_s)
+            if self.velocity_status != "initial":
+                self.velocity_status = f"warmup_after_{self.velocity_status}"
+            return None
+
+        # 仅相邻完整帧可差分，两端 Ls @ Jc @ qdot 的均值近似腕部自运动的光流。
+        instant = (xy - previous.xy) / elapsed_s - .5 * (flow + old_flow)
+        if not previous.velocity_valid:
+            # 恢复后的首次测速只沿用与新运动同向且不超过新测速的分量。
+            # 遮挡期间停下或反向时，不能让旧前馈把夹爪带向原来的方向。
+            length_sq = float(instant @ instant)
+            keep = np.clip((self.velocity @ instant) / length_sq, 0., 1.) if length_sq > 0. else 0.
+            self.velocity = keep * instant
+        alpha = elapsed_s / (self.cfg["velocity_tau_s"] + elapsed_s)
+        self.velocity += alpha * (instant - self.velocity)
+        self.velocity_status = "valid"
+        return float(np.linalg.norm(center[:2] - previous.center_base_mm[:2]) / elapsed_s)
 
     def close(self) -> None:
         """释放由本跟踪器持有的 YOLO 门控资源。"""
@@ -235,15 +293,13 @@ class WristBlueTracker:
 
     def _semantic_gate_mask(
         self,
-        bgr: np.ndarray,
-        previous: WristObservation | None,
+        detections: list[tuple[float, np.ndarray]],
         last_uv: np.ndarray | None,
     ) -> tuple[np.ndarray | None, bool, bool]:
         """第 1 层：返回 (门控区掩膜或 None, 是否命中门控/允许继续, 是否处于短时漏检兜底)。"""
         if self.yolo_gate is None:
             self.last_gate_source = "hsv"
             return None, True, False
-        detections = self.yolo_gate(bgr)
         if detections:
             self._missed_yolo_frames = 0
             gate_mask = np.zeros((self.height, self.width), np.uint8)
@@ -257,7 +313,7 @@ class WristBlueTracker:
             return gate_mask, True, False
 
         # YOLO 偶发单帧漏检且已有稳定锁时，仅在上帧重投影局部圆窗内短时续跟；无锁绝不盲回纯 HSV。
-        if (previous is not None and last_uv is not None
+        if (self._previous_flow is not None and last_uv is not None
                 and self._missed_yolo_frames < self._max_missed_yolo_frames):
             self._missed_yolo_frames += 1
             local_gate = np.zeros((self.height, self.width), np.uint8)
@@ -279,30 +335,45 @@ class WristBlueTracker:
         """
         if bgr.shape != (self.height, self.width, 3):
             raise ValueError("Wrist observations require the calibrated image size")
-        previous = self.previous
-        dt = np.inf if previous is None else timestamp_s - previous.timestamp_s
-        if not 0 < dt <= self.cfg["max_dt_s"]:
+        if not np.isfinite(timestamp_s) or (self._last_frame_s is not None and timestamp_s <= self._last_frame_s):
             self.reset()
-            previous = None
+            self.velocity_status = "invalid_timestamp"
+            return None
+        if self.previous is not None and timestamp_s - self.previous.timestamp_s > self._match_window_s:
+            self.reset()
+            self.velocity_status = "lost"
+        elapsed = 0. if self._last_frame_s is None else timestamp_s - self._last_frame_s
+        self._last_frame_s = timestamp_s
+        if elapsed > self.cfg["max_dt_s"] and self._previous_flow is not None:
+            self.invalidate_velocity("frame_gap")
 
         tool = self.kin.forward_tool(q_deg)
         camera, _, Jc, _, _, _ = self.kin.task_geometry(q_deg)
         last_uv = None
-        if previous is not None:
-            # 用当前 camera 重投影上帧的 base 中心，让连续性门限容忍腕部自身运动。
-            last_cam = camera[:3, :3].T @ (previous.center_base_mm - camera[:3, 3])
+        hint = self._match_center(timestamp_s)
+        if hint is not None:
+            # 即使测速已中断，仍可用近期位置重投影筛选目标。旧位置不能单独续锁。
+            last_cam = camera[:3, :3].T @ (hint - camera[:3, 3])
             if last_cam[2] > 0:
                 last_uv = cv2.projectPoints(last_cam[None], np.zeros(3), np.zeros(3),
                                             self.kin.K, self.kin.dist)[0].ravel()
+            if last_uv is None or not np.isfinite(last_uv).all():
+                self.reset()
+                self._last_frame_s = timestamp_s
+                last_uv = None
 
-        gate_mask, ok, used_fallback = self._semantic_gate_mask(bgr, previous, last_uv)
+        continuous = self._previous_flow is not None
+        detections = [] if self.yolo_gate is None else self.yolo_gate(bgr)
+        gate_mask, ok, used_fallback = self._semantic_gate_mask(detections, last_uv)
         if not ok:
-            self.reset()
+            self.invalidate_velocity("gate_miss")
+            self._decay(elapsed)
             return None
         mask = self._hsv_blue_mask(bgr, gate_mask)
 
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         candidates = []
+        rejected_at_gripper = False
         image_area = mask.size
         low, high = self.cfg["area_ratio_bounds"]
         for contour in contours:
@@ -325,7 +396,7 @@ class WristBlueTracker:
 
             # 第 3 层：3D 反投影工作区硬过滤，杜绝底座或桌外蓝色干扰物建锁/续跟。
             margin_mm = float(self.kin.workspace_signed_margin_mm(center[:2]))
-            min_margin = 0.0 if (previous is None or used_fallback) else self._TRACKING_WORKSPACE_SLACK_MM
+            min_margin = 0.0 if (not continuous or used_fallback) else self._TRACKING_WORKSPACE_SLACK_MM
             if margin_mm < min_margin:
                 continue
 
@@ -336,14 +407,16 @@ class WristBlueTracker:
             pixels = contour[:, 0, :]
             touches_gripper = bool(self.exclusion_edge[pixels[:, 1], pixels[:, 0]].any())
             if used_fallback and (clipped or touches_gripper):
+                rejected_at_gripper |= touches_gripper
                 continue
             # 无历史跟踪锁时拒绝贴边残影或尺度严重异常的轮廓，避免误建锁。
-            if previous is None and (clipped or not (low * 0.7 <= area_ratio <= high * 1.25)):
+            if not continuous and (clipped or not (low * 0.7 <= area_ratio <= high * 1.25)):
                 continue
 
             candidates.append((distance, -area, uv, xy, center, z_cam, area_ratio, clipped, touches_gripper, contour))
         if not candidates:
-            self.reset()
+            self.invalidate_velocity("fallback_at_gripper" if rejected_at_gripper else "no_candidate")
+            self._decay(elapsed)
             return None
         (_, negative_area, uv, xy, center, z_cam, area_ratio,
          clipped, touches_gripper, contour) = min(candidates, key=lambda item: item[:2])
@@ -360,6 +433,7 @@ class WristBlueTracker:
         rays = np.c_[npixels, np.ones(len(npixels))] @ camera[:3, :3].T
         valid = abs(rays[:, 2]) > 1e-7
         base_yaw = 0.0
+        rectified_area_ratio = None
         if valid.all():
             scales = (z_top_mm - camera[2, 3]) / rays[:, 2]
             valid = scales > 0
@@ -372,7 +446,8 @@ class WristBlueTracker:
                 if touches_gripper:
                     # 轮廓碰到夹指屏蔽多边形时提高面积门槛，把缺角方块标记为局部遮挡（partial_occlusion）。
                     min_ratio = max(min_ratio, self.cfg["min_area_ratio_near_gripper"])
-                partial |= moments["m00"] < min_ratio * self.cfg["cube_edge_mm"] ** 2
+                rectified_area_ratio = moments["m00"] / self.cfg["cube_edge_mm"] ** 2
+                partial |= rectified_area_ratio < min_ratio
                 if not partial:
                     # 用完整顶面的平面质心代替图像质心，消除斜视导致的质心偏差。
                     if moments["m00"] > 0:
@@ -389,28 +464,30 @@ class WristBlueTracker:
             delta = image[1] - image[0]
             theta_ref_deg = float(np.rad2deg(np.arctan2(delta[1], delta[0])))
 
-        velocity_valid = previous is not None and not (partial or previous.partial_occlusion)
-        speed = 0.0
-        if velocity_valid:
-            # 帧间图像变化包含目标运动和腕部自运动。用两端 Ls @ Jc @ qdot 的均值
-            # 近似这段时间的相机光流，扣除后低通再供 IBVS 前馈。
-            measured = (xy - previous.xy) / dt
-            previous_twist, previous_L = self._previous_motion
-            twist = Jc @ q_dot_rad_s
-            L = interaction_xy(*xy, z_cam)
-            camera_motion = 0.5 * (L @ twist + previous_L @ previous_twist)
-            instant = measured - camera_motion
-            alpha = dt / (self.cfg["velocity_tau_s"] + dt)
-            self.velocity += alpha * (instant - self.velocity)
-            speed = float(np.linalg.norm(center[:2] - previous.center_base_mm[:2]) / dt)
-        elif previous is not None:
-            # 遮挡时让已有前馈衰减，抓取门限仍以 velocity_valid 判断是否可信。
-            self.velocity *= self.cfg["velocity_tau_s"] / (self.cfg["velocity_tau_s"] + dt)
-        self._previous_motion = (Jc @ q_dot_rad_s, interaction_xy(*xy, z_cam))
+        complete = bool(valid.all() and not partial)
+        if complete:
+            flow = interaction_xy(*xy, z_cam) @ (Jc @ q_dot_rad_s)
+            speed = self._measure_velocity(xy, center, flow, elapsed)
+        else:
+            self.invalidate_velocity("occluded" if partial else "invalid_geometry")
+            self._decay(elapsed)
+            speed = None
+
+        # YOLO 可能同时输出多个蓝色实例，仅记录覆盖本次候选中心的实例分数。
+        confidence = None
+        for score, raw in detections:
+            x = int(uv[0] * raw.shape[1] / self.width)
+            y = int(uv[1] * raw.shape[0] / self.height)
+            if 0 <= x < raw.shape[1] and 0 <= y < raw.shape[0] and raw[y, x] > 0:
+                confidence = float(score)
+                break
+        feedforward = self.velocity.copy() if speed is not None else np.zeros(2)
         observation = WristObservation(
             uv, xy, timestamp_s, theta, wrap_angle_90(theta - theta_ref_deg),
-            bool(valid.all() and not partial), partial, area, area_ratio, z_cam, center, base_yaw,
-            self.velocity.copy(), self.velocity * self.kin.focal, speed, velocity_valid,
+            complete, partial, area, area_ratio, z_cam, center, base_yaw,
+            feedforward, feedforward * self.kin.focal, speed if speed is not None else 0., speed is not None,
+            self.velocity_status, self.last_gate_source, confidence, touches_gripper, rectified_area_ratio,
         )
-        self.previous = observation
+        if complete:
+            self._positions.append(observation)
         return observation

@@ -165,6 +165,10 @@ class M21StateMachine:
 
     def _wrist(self, now: float, obs: WristObservation | None) -> WristObservation | None:
         if obs is not None and 0 <= now - obs.timestamp_s <= self.cfg["wrist_max_age_s"]:
+            # 低增益跟踪和缓降守卫需要看到遮挡标记，重新建锁则要求完整定位。
+            if (self.state in (State.ACQUIRE_HOVER, State.LOST_RECOVERY)
+                    and (obs.partial_occlusion or not obs.orientation_valid)):
+                return None
             return obs
         return None
 

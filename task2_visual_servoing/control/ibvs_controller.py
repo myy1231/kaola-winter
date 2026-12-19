@@ -117,12 +117,12 @@ class StackedIBVSController:
         )
         # 远处用较高增益追目标，近处用软死区压低噪声引起的抖动，并保留微调能力。
         deadband = max(0.05, 1.0 - (cfg["deadband_px"] / max(err_px, 1e-9)) ** 2)
-        ff = cfg["k_ff"] * (cfg["occluded_ff_scale"] if wrist_obs.partial_occlusion else 1.0)
-        # 目标运动会额外推动图像误差，前馈取负号抵消这部分漂移。
-        # 局部遮挡时质心和速度都更易偏，降低反馈和前馈的作用。
+        # 局部遮挡时悬停只做低增益位置修正。测速未恢复时禁用目标运动前馈。
         if wrist_obs.partial_occlusion:
             gain *= cfg["occluded_position_scale"]
-        s_dot_des = -gain * deadband * e_xy - ff * wrist_obs.s_dot_ext
+        s_dot_des = -gain * deadband * e_xy
+        if wrist_obs.velocity_valid and not wrist_obs.partial_occlusion:
+            s_dot_des -= cfg["k_ff"] * wrist_obs.s_dot_ext
         if not xy_enabled:
             s_dot_des = np.zeros(2)
         J_img = interaction_xy(*observed_xy, point[2] * 0.001) @ Jc

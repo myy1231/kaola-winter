@@ -347,8 +347,8 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             stamp = frame.timestamp_s - cfg["wrist_tracker"]["capture_latency_s"]
             q_image, dq_image = _sample_q(history, stamp)
             obs = tracker.observe(frame.bgr, frame.timestamp_s, q_image, dq_image, top)
-        elif obs is not None and not 0 <= now-obs.timestamp_s <= settings["wrist_max_age_s"]:
-            tracker.reset()
+        elif frame is not None or (obs is not None and not 0 <= now-obs.timestamp_s <= settings["wrist_max_age_s"]):
+            tracker.invalidate_velocity("unusable_frame")
             obs = None
         if show and frame is not None and (live.args.show or live.args.save_overlay):
             live.overlay(_annotated_overlay(frame.bgr, frame.fps, kin, pose[:5], top, obs,
@@ -370,6 +370,11 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 "wrist_prev_age_s": None if previous_stamp is None else round(now - previous_stamp, 4),
                 "wrist_dt_s": None if wrist_obs is None or previous_stamp is None
                 else round(wrist_obs.timestamp_s - previous_stamp, 4),
+                "wrist_velocity_status": tracker.velocity_status,
+                "wrist_gate": None if wrist_obs is None else wrist_obs.gate_source,
+                "wrist_confidence": None if wrist_obs is None else wrist_obs.yolo_confidence,
+                "wrist_touches_gripper": None if wrist_obs is None else wrist_obs.touches_gripper,
+                "wrist_rectified_area_ratio": None if wrist_obs is None else wrist_obs.rectified_area_ratio,
                 "speed_mm_s": None if wrist_obs is None or not wrist_obs.velocity_valid
                 else round(wrist_obs.target_speed_mm_s, 2),
                 "gemini_mm": None if ext is None else ext.center_xyz_base_mm.round(3).tolist(),
@@ -431,7 +436,8 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                     holding_stationary = False
             if holding_stationary:
                 _report_hold(live, "M2.1", machine.state.name, stream_fault)
-                tracker.reset()
+                # 冻结后不能沿用写前观测、关节插值或差分起点，保留位置仅供新帧匹配。
+                tracker.invalidate_velocity("write_canceled")
                 history.clear()
                 obs = None
                 machine.controller.reset()

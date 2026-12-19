@@ -409,7 +409,6 @@
     "adaptive_err_px": 35.0,
     "deadband_px": 2.2,
     "k_ff": 0.9,
-    "occluded_ff_scale": 0.15,
     "lambda_z": 5.0,
     "lambda_tilt": 4.0,
     "lambda_roll": 4.0,

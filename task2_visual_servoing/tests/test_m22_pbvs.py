@@ -1589,7 +1589,8 @@ class TestM22(unittest.TestCase):
                     self.assertIs(runner._run_pick(self.cfg, self.kin, live, gemini, wrist), machine)
                 arm.send_stream_goal.assert_not_called()
                 arm.hold_current_pose.assert_called_once_with(self.kin.bounds)
-                tracker.reset.assert_called_once_with()
+                tracker.invalidate_velocity.assert_called_once_with("write_canceled")
+                tracker.reset.assert_not_called()
                 machine.controller.reset.assert_called_once_with()
                 self.assertIsNone(machine.step.call_args.args[3])
                 self.assertEqual(len(sample_q.call_args.args[0]), 1)
@@ -1793,7 +1794,8 @@ class TestM22(unittest.TestCase):
                               patch.object(runner, "WristBlueTracker", return_value=tracker),
                               patch.object(runner, "_sample_q", wraps=runner._sample_q) as sample):
                             self.assertIs(runner._run_pick(self.cfg, self.kin, live, gemini, wrist), machine)
-                        tracker.reset.assert_called_once_with()
+                        tracker.invalidate_velocity.assert_called_once_with("write_canceled")
+                        tracker.reset.assert_not_called()
                         machine.controller.reset.assert_called_once_with()
                         self.assertIsNone(machine.step.call_args_list[1].args[3])
                         self.assertEqual(len(sample.call_args.args[0]), 2)
@@ -1992,7 +1994,9 @@ class TestM22(unittest.TestCase):
 
                 def wrist_observation(_bgr, stamp, *_args):
                     xy = wrist_other_target if source == "external" else (new_target if stamp >= changed_at else target)
-                    return SimpleNamespace(timestamp_s=stamp, center_base_mm=xy, partial_occlusion=True)
+                    blocked = state == PickState.LOST_RECOVERY
+                    return SimpleNamespace(timestamp_s=stamp, center_base_mm=xy, partial_occlusion=blocked,
+                                           orientation_valid=not blocked)
 
                 gemini = SimpleNamespace(get_latest_cube=latest_external)
                 wrist = SimpleNamespace(read_latest=lambda _timeout: SimpleNamespace(bgr=None, timestamp_s=clock.now))

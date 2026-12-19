@@ -169,6 +169,9 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     _validate_motion(cfg["motion"])
     _validate_gripper(cfg.get("gripper_ticks"))
     _validate_wrist_yolo_gate(cfg["wrist_tracker"], defaults["wrist_tracker"])
+    for key in ("velocity_tau_s", "max_dt_s"):
+        _number(cfg["wrist_tracker"][key], f"wrist_tracker.{key}", 1e-9)
+    _number(cfg["state_machine"]["lost_s"], "state_machine.lost_s", 1e-9)
     for key in ("green_hsv", "green_min_saturation", "cube_edge_mm", "offline_camera_models",
                 "max_cube_top_z_mm", "max_cube_footprint_mm", "robot_mask_dilate_px", "robot_pose_max_age_s"):
         gemini.setdefault(key, defaults["gemini305"][key])

@@ -710,6 +710,18 @@ class M21Test(unittest.TestCase):
         self.assertIsNotNone(obs)
         self.assertTrue(obs.orientation_valid)
 
+    def test_wrist_history_requires_positive_finite_timing(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "task2.json"
+            for section, key in (("wrist_tracker", "velocity_tau_s"), ("wrist_tracker", "max_dt_s"),
+                                 ("state_machine", "lost_s")):
+                cfg = json.loads((CONFIG_DIR / "task2.json").read_text(encoding="utf-8"))
+                for value in (0., -1., np.nan, True):
+                    with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                        cfg[section][key] = value
+                        path.write_text(json.dumps(cfg))
+                        load_config(path)
+
     def test_wrist_tracker_ruler_and_velocity_reset(self):
         tracker = WristBlueTracker(self.cfg, self.kin)
         q, point = self.pose(), np.array([230.0, -20.0, 60.0])
@@ -725,12 +737,127 @@ class M21Test(unittest.TestCase):
         self.assertTrue(blocked.partial_occlusion)
         self.assertFalse(blocked.orientation_valid)
         self.assertFalse(blocked.velocity_valid)
+        self.assertIs(tracker.previous, observed)
+        np.testing.assert_array_equal(blocked.s_dot_ext, np.zeros(2))
+        np.testing.assert_allclose(tracker.velocity, observed.s_dot_ext * np.exp(-.033 / .085))
         missing = np.zeros((720, 1280, 3), np.uint8)
         self.assertIsNone(tracker.observe(missing, 0.1, q, np.zeros(5), point[2]))
+        self.assertIs(tracker.previous, observed)
+        np.testing.assert_allclose(tracker.velocity, observed.s_dot_ext * np.exp(-.067 / .085))
         back = self.observe(q, point, t=0.133, tracker=tracker)
+        self.assertFalse(back.velocity_valid)
+        self.assertEqual(back.velocity_status, "warmup_after_no_candidate")
         np.testing.assert_array_equal(back.s_dot_ext, [0.0, 0.0])
+        stopped = self.observe(q, point, t=.166, tracker=tracker)
+        self.assertTrue(stopped.velocity_valid)
+        self.assertEqual(stopped.target_speed_mm_s, 0.)
+        np.testing.assert_array_equal(stopped.s_dot_ext, np.zeros(2))
         self.assertFalse(self.observe(q, point, t=0.9, tracker=tracker).velocity_valid)
+        self.assertEqual(len(tracker._positions), 1)
         self.assertEqual(wrap_angle_90(91), 1)
+
+    def test_velocity_reacquisition_cannot_carry_old_motion_into_reversal(self):
+        q, point = self.pose(), np.array([230., -20., 60.])
+        tracker = WristBlueTracker(self.cfg, self.kin)
+        self.observe(q, point, tracker=tracker)
+        old = self.observe(q, point + [0, 5, 0], t=.04, tracker=tracker)
+        tracker.invalidate_velocity("write_canceled")
+        self.assertIs(tracker.previous, old)
+        start = self.observe(q, point, t=.08, tracker=tracker)
+        self.assertFalse(start.velocity_valid)
+        self.assertEqual(start.velocity_status, "warmup_after_write_canceled")
+        self.assertGreater(np.linalg.norm(tracker.velocity), 0.)
+        reverse = self.observe(q, point - [0, 1, 0], t=.12, tracker=tracker)
+        self.assertTrue(reverse.velocity_valid)
+        self.assertLess(reverse.s_dot_ext @ old.s_dot_ext, 0.)
+        self.assertAlmostEqual(reverse.target_speed_mm_s, 25., delta=2.)
+        # 即使上游传入残留速度，控制器也不能将其用于前馈。
+        def command(obs):
+            return StackedIBVSController(self.cfg, self.kin).solve(q, obs, 60., 100., 25., .033).q_next_deg
+
+        np.testing.assert_array_equal(command(start), command(replace(start, s_dot_ext=old.s_dot_ext)))
+
+    def test_wrist_position_history_is_bounded_and_only_guides_reassociation(self):
+        q, point = self.pose(), np.array([230., -20., 60.])
+        tracker = WristBlueTracker(self.cfg, self.kin)
+        for i in range(10):
+            stable = self.observe(q, point, t=i * .02, tracker=tracker)
+        outlier = self.observe(q, point + [0, 4, 0], t=.20, tracker=tracker)
+        self.assertEqual(len(tracker._positions), 8)
+        self.assertIs(tracker.previous, outlier)
+        self.assertIsNone(tracker.observe(np.zeros((720, 1280, 3), np.uint8), .22, q, np.zeros(5), point[2]))
+        np.testing.assert_allclose(tracker._match_center(.22), stable.center_base_mm)
+        # 旧锁仍有效时拒绝跳到远处的蓝色干扰物。锁过期后必须独立建锁，首帧无速度。
+        other = point + [0, 50, 0]
+        self.assertIsNone(self.observe(q, other, t=.24, tracker=tracker))
+        self.assertIs(tracker.previous, outlier)
+        fresh = self.observe(q, other, t=.50, tracker=tracker)
+        self.assertIsNotNone(fresh)
+        self.assertFalse(fresh.velocity_valid)
+        np.testing.assert_array_equal(tracker.velocity, np.zeros(2))
+        for bad_time in (.50, .4, np.nan):
+            with self.subTest(bad_time=bad_time):
+                self.assertIsNone(self.observe(q, point, t=bad_time, tracker=tracker))
+                self.assertIsNone(tracker.previous)
+                self.assertFalse(self.observe(q, point, t=.50, tracker=tracker).velocity_valid)
+
+    def test_partial_wrist_cannot_start_hover_or_replace_valid_position(self):
+        tracker = WristBlueTracker(self.cfg, self.kin)
+        q, point = self.pose(), np.array([230., -20., 60.])
+        good = self.observe(q, point, tracker=tracker)
+        blocked = self.observe(q, point, t=.05, tracker=tracker, ruler=True)
+        machine = M21StateMachine(self.cfg, self.kin, StackedIBVSController(self.cfg, self.kin))
+        machine.z_top_mm = point[2]
+        self.assertEqual(machine.step(.05, q, np.zeros(5), blocked, None).kind, ActionType.HOLD)
+        self.assertIs(tracker.previous, good)
+        back = self.observe(q, point, t=.10, tracker=tracker)
+        self.assertEqual(back.velocity_status, "warmup_after_occluded")
+        self.assertFalse(back.velocity_valid)
+        self.assertTrue(self.observe(q, point, t=.14, tracker=tracker).velocity_valid)
+
+    def test_blue_finger_contact_partial_occlusion_and_fallback_loss(self):
+        # 003119 第四次缓降的实测姿态。合成不同位置的顶面、同色张爪和 YOLO 掩膜。
+        q = np.array([-40.92, 7.34, 6.24, 58.15, -107.21])
+        point = np.r_[self.kin.forward_tcp(q)[:2, 3], 35.741]
+        tool = self.kin.forward_tool(q)
+        yaw = np.degrees(np.arctan2(-tool[0, 1], tool[1, 1])) % 90.
+        hover = self.kin.topdown_ik(point + [0., 0., 65.], 25., yaw, seed=q)
+        tracker = WristBlueTracker(self.cfg, self.kin)
+        machine = M21StateMachine(self.cfg, self.kin, StackedIBVSController(self.cfg, self.kin))
+        machine.z_top_mm = point[2]
+        dq = np.zeros(5)
+
+        def observe_at(pose, offset, stamp, detected=True):
+            img = render_top(self.kin, pose, point + offset, self.cfg["image_size"], yaw_deg=yaw)
+            mask = (img[:, :, 0] > 180).astype(np.uint8) * 255
+            img[tracker.allowed == 0] = (220, 63, 18)
+            tracker.yolo_gate = lambda _: [(.95, mask)] if detected else []
+            return tracker.observe(img, stamp, pose, dq, point[2])
+
+        mild = observe_at(q, [0., 9., 0.], 0.)
+        self.assertTrue(mild.touches_gripper)
+        self.assertGreaterEqual(mild.rectified_area_ratio, .91)
+        self.assertFalse(mild.partial_occlusion)
+        self.assertIsNone(observe_at(q, [0., 9., 0.], .04, detected=False))
+        self.assertEqual(tracker.velocity_status, "fallback_at_gripper")
+        blocked = observe_at(q, [0., 18., 0.], .08)
+        self.assertTrue(blocked.touches_gripper)
+        self.assertLess(blocked.rectified_area_ratio, .91)
+        self.assertTrue(blocked.partial_occlusion)
+        self.assertIs(tracker.previous, mild)
+        machine.state = State.IBVS_DESCENT
+        action = machine.step(.08, q, dq, blocked, None)
+        self.assertEqual(action.reason, "Descent retreat")
+        self.assertIn("partially occluded", machine.last_transition_reason)
+        self.assertEqual(machine.state, State.IBVS_TRACK)
+        machine.complete_action(.8, action, True)
+        blocked = observe_at(hover, [-12., 18., 0.], .85)
+        self.assertTrue(blocked.partial_occlusion)
+        self.assertEqual(machine.step(.85, hover, dq, blocked, None).kind, ActionType.STREAM_JOINTS)
+        self.assertEqual(machine.state, State.IBVS_TRACK)
+        for t in (.90, 1.16):
+            self.assertEqual(machine.step(t, hover, dq, None, None).kind, ActionType.HOLD)
+        self.assertEqual(machine.state, State.LOST_RECOVERY)
 
     def test_wrist_velocity_compensates_camera_motion(self):
         tracker = WristBlueTracker(self.cfg, self.kin)
@@ -893,8 +1020,11 @@ class M21Test(unittest.TestCase):
                     self.assertEqual(frames[1]["wrist_prev_age_s"], .145)
                     self.assertEqual(frames[1]["wrist_dt_s"], .115)
                     self.assertEqual(frames[1]["speed_mm_s"], 0.)
+                    self.assertEqual(frames[1]["wrist_velocity_status"], "valid")
                 else:
                     self.assertIsNone(frames[1]["speed_mm_s"])
+                    status = "warmup_after_write_canceled" if case == "veto" else "warmup_after_frame_gap"
+                    self.assertEqual(frames[1]["wrist_velocity_status"], status)
                     self.assertEqual(frames[2]["speed_mm_s"], 0.)
                     if case == "veto":
                         holds = [r["reason"] for r in records if r["event"] == "hold"]
@@ -1897,12 +2027,14 @@ class M21Test(unittest.TestCase):
         obs1 = tracker_yolo.observe(img_with_distractor, 0.033, q, np.zeros(5), float(cube[2]))
         self.assertIsNotNone(obs1)
         self.assertEqual(tracker_yolo.last_gate_source, "yolo")
+        self.assertEqual(obs1.yolo_confidence, .95)
         self.assertTrue(obs1.orientation_valid)
         self.assertLess(float(np.linalg.norm(obs1.center_base_mm - cube)), 0.35)
 
         obs_fb1 = tracker_yolo.observe(img_with_distractor, 0.066, q, np.zeros(5), float(cube[2]))
         self.assertIsNotNone(obs_fb1)
         self.assertEqual(tracker_yolo.last_gate_source, "fallback")
+        self.assertIsNone(obs_fb1.yolo_confidence)
         self.assertLess(float(np.linalg.norm(obs_fb1.center_base_mm - cube)), 0.35)
 
         obs_fb2 = tracker_yolo.observe(img_with_distractor, 0.099, q, np.zeros(5), float(cube[2]))
@@ -1911,10 +2043,18 @@ class M21Test(unittest.TestCase):
 
         self.assertIsNone(tracker_yolo.observe(img_with_distractor, 0.132, q, np.zeros(5), float(cube[2])))
         self.assertEqual(tracker_yolo.last_gate_source, "none")
+        self.assertIs(tracker_yolo.previous, obs_fb2)
 
         obs_rec = tracker_yolo.observe(img_with_distractor, 0.165, q, np.zeros(5), float(cube[2]))
         self.assertIsNotNone(obs_rec)
         self.assertEqual(tracker_yolo.last_gate_source, "yolo")
+        self.assertFalse(obs_rec.velocity_valid)
+        self.assertEqual(obs_rec.velocity_status, "warmup_after_gate_miss")
+        # 帧间隔超过测速有效期，旧位置只供重新匹配，不得靠圆窗续锁。
+        tracker_yolo.yolo_gate = lambda _: []
+        self.assertIsNone(tracker_yolo.observe(img_cube, .335, q, np.zeros(5), float(cube[2])))
+        self.assertIs(tracker_yolo.previous, obs_rec)
+        self.assertEqual(tracker_yolo.last_gate_source, "none")
 
 
 if __name__ == "__main__":
