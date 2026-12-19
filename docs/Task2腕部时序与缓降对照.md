@@ -66,7 +66,7 @@ log=outputs/task2-so101-runs/run-20261220-012226-1ZiUjF/motion.jsonl
 
 **保留联合方案作离线候选（历史阶段）。** 实测时序下慢移至首次停止已达 174 ms，确认回退时真实水平误差可达 6.998 mm，观测对应过去的姿态。冻结重打时间戳仍可绕过时效判定，固定 30 Hz 时冻结期间甚至写了 11 次。
 
-## 2026-12-20 冻结双层防护、联合测速暂停确认正式启用与真实耗时评估
+## 2026-12-20 冻结双层防护、联合测速暂停确认正式启用与耗时模拟
 
 针对上述两项上线阻塞，完成以下加固并正式在默认配置 `task2_visual_servoing/config/task2.json` 中启用 `state_machine.descent_speed_review`（离线已全量验证，待受监护实机复测）：
 
@@ -75,16 +75,32 @@ log=outputs/task2-so101-runs/run-20261220-012226-1ZiUjF/motion.jsonl
    - **跟踪器层（`perception/wrist_tracker.py`）**：`WristBlueTracker.observe()` 对完整图像计算上下半帧 64-bit `zlib.crc32` 摘要（~0.6 ms、无下采样盲区）。若整帧像素零变化且相机 3D 光心位移 `>= 1.5 mm` 或旋转 `>= 0.5°`，立即判为冻结重打时间戳（`velocity_status="frozen_frame"`）并返回 `None`，且锁定冻结标记直到图像内容真正更新（不会因超过 `lost_s` 触发 `reset()` 而漏放一帧）；静态无噪声合成画面下 `q` 不变时零误报。
 2. **联合测速与缓降暂停确认升级启用（`control/descent_speed.py`、`control/m21_state_machine.py`）**：
    - 配置显式化为 `state_machine.descent_speed_review`（`enabled=true`, `window_frames=3`, `confirm_timeout_s=0.25`, `resume_speed_mm_s=10.0`, `confirm_instant_mm_s=10.0`, `max_sample_span_s=0.35`），`config/loader.py` 补充边界校验与旧 JSON 缺省回退。
-   - `M21StateMachine` 默认按配置启用 `speed_review`；切入 `IBVS_DESCENT` 时调用 `seed()` 写入锚点消除前两帧无趋势空窗；复核期除多帧趋势 `> 25 mm/s` 且瞬时 `> 10 mm/s` 外，新增**连续两帧同向超速**（位移夹角余弦 `> 0.3`）即时确认回退（不误伤单帧反向回弹尖峰）；样本跨度超 `0.35 s` 自动修剪；进入盲区 `final_ready` 同步要求趋势速度 `<= 10 mm/s`。
+   - `M21StateMachine` 默认按配置启用 `speed_review`；切入 `IBVS_DESCENT` 时调用 `seed()` 写入第一个位置样本；复核期除多帧趋势 `> 25 mm/s` 且瞬时 `> 10 mm/s` 外，新增与触发步同向的再次超速（位移夹角余弦 `> 0.3`）确认回退；样本跨度超 `0.35 s` 自动修剪；`final_ready` 在趋势可用时要求其 `<= 10 mm/s`，缺失时的行为见下文。
    - `motion.jsonl` 的 `pick_decision` 新增 `speed_trend_mm_s`、`speed_review`（`idle/pending/confirmed/expired`），与 `sample_id` 一一对应。
-3. **更新后的四组离线对照结果（含真实 YOLO + 串口耗时 `--compute-ms 25 --write-ms 8`）**：
+3. **更新后的四组离线对照结果（含固定模拟耗时 `--compute-ms 25 --write-ms 8`）**：
    - 复现命令在前述三条基础上追加：`--log "$log" --compute-ms 25 --write-ms 8`。
 
 | 工况组 | `restamp` 盲写次数 / 结果 | `spike`（`review` vs `instant`） | `slow` 30 mm/s（停下行 / 回退 / 额外下降） | `push` 350 mm/s（停下行 / 回退 / 额外下降） |
 | --- | --- | --- | --- | --- |
 | 固定 30 Hz（5+3 ms） | **`1`**（原 `11`）→ 拦截中断 | `review` 保持 100.0 ms 恢复授权；`instant`/`trend` 误中断 | `93.33 / 126.67 ms / 2.181 mm`（停下行与额外下降同 `instant`） | `60.0 / 60.0 ms / 1.382 mm` |
 | 实测间隔（5+3 ms） | **`0`**（原 `6`）→ 拦截中断 | `review` 保持 118.7 ms 恢复授权；`instant` 误中断 | `174.0 / 238.6 ms / 1.724 mm`（停下行与额外下降同 `instant`） | `57.1 / 119.9 ms / 0.339 mm` |
-| **实测间隔 + 真实耗时（25+8 ms）** | **`0`** → 拦截中断 | `review` 保持 118.7 ms 恢复授权；`instant` 误中断 | **`199.0 / 263.6 ms / 2.059 mm`**（停下行与额外下降与 `instant` 逐位一致，`stale_at_apply=0`） | **`82.1 / 144.9 ms / 0.735 mm`** |
+| **实测间隔 + 模拟耗时（25+8 ms）** | **`0`** → 拦截中断 | `review` 保持 118.7 ms 恢复授权；`instant` 误中断 | **`199.0 / 263.6 ms / 2.059 mm`**（停下行与额外下降与 `instant` 逐位一致，`stale_at_apply=0`） | **`82.1 / 144.9 ms / 0.735 mm`** |
 | 压力组（量化+1px抖动+旧25ms） | **`1`** → 拦截中断 | — | `238.6 / 299.4 ms / 2.220 mm`（Gemini 8.50 mm 移位硬拦截） | `57.1 / 119.9 ms / 0.497 mm` |
 
-- **结论与待实机验证**：在真实 YOLO+串口耗时（25+8 ms）与实测帧间隔下，联合暂停确认方案对 30 mm/s 慢移的**首次停下行时刻（199.0 ms）与额外下降量（2.059 mm）与纯瞬时中断完全一致，无额外下压风险**；单帧尖峰误中断清零；冻结重打时间戳盲写由 6–11 次压至 0–1 次（真机叠加上游取流去重后为 0 次）。以上均为离线验证结果，**尚未完成实机闭环验收**，下一步在用户监护下用真实蓝块完成静止缓降与缓慢推块实机复测，并核对同步原图、`wrist_duplicates`、`speed_trend_mm_s` 与 `speed_review` 日志。
+上述表格中的 `25+8 ms` 是固定计算和写入耗时参数。脚本使用合成图、关闭 YOLO、模拟执行器及 Gemini。停止时刻表示模拟命令生效，尚无实机停止距离或冻结期间写入次数的验收结果。
+
+<a id="p0-review"></a>
+
+## 2026-12-20 默认 P0 路径复核（`452a3df`）
+
+**离线对照**　按上方命令用 `012226` 时序和 `--compute-ms 25 --write-ms 8` 重跑 10 场景 × 3 策略。历史 5 个超速点均先保持，缺少各次中断后的连续观测，不能认定全部可恢复。合成 11 px 单帧偏移时，联合策略保持 118.7 ms 后恢复至下探授权。30 mm/s 慢移时瞬时策略和联合策略都在 199.0 ms 首次停止下行，额外下降 2.059 mm。联合策略在 263.6 ms 退出缓降，较瞬时策略晚 64.6 ms。此例只说明首次停止未推迟。
+
+**固定棋盘格独立复算**　沿用 `session-20261220-021457` 三轮和 56 ms 补偿。用 `analyze_trial` 的 `static_board_pose.T_base_board` 和原始 `valid_mask` 调用 `evaluate_static_stability`，这次包含静止段，以免运动筛选在复核中截断序列。得到 847 个有编码器插值支持的位置，轮内共 844 次测速。每轮用第一个位置初始化 [SpeedReview](../task2_visual_servoing/control/descent_speed.py)，按相邻基座 XY 位移除以接收间隔计算瞬时速度，`now=stamp=t_vis`，遇 `retreat` 用当帧重新初始化。21 次暂停中 20 次恢复，1 次误判持续移动。第 1 轮相邻两步分别间隔 20.84 和 29.79 ms，第二步瞬时 23.31 mm/s、趋势 27.96 mm/s，满足 `confirmed_motion`。此处只回放测速决策，机械臂按原采集轨迹运动，不随暂停改变。上文 676 次仅统计运动段。两者均不能推算蓝块抓取成功率。
+
+**离线复现的待修项**　使用默认 `_pick_machine` 和 [状态机](../task2_visual_servoing/control/m21_state_machine.py) 的 `step()`，按 `tests/test_ibvs_timing.py` 构造已对中缓降，俯角 25°、目标顶高 37.6 mm、外置目标持续有效、关节速度为零。
+
+1. **缺少趋势仍授权下探。** TCP 设为 `[227, -17, 62.6] mm`，上次有效测速在 0.97 s。用 `render_top` 合成静止目标并依次在 1.00、1.06、1.20 s 提供新图，首张重建测速，1.10、1.14、1.18 s 沿用 1.06 s 观测。首张无速度导致复核窗口重置，后两张间隔 140 ms，满足 150 ms 差分上限且超过 130 ms 稳定期。`trend_ok` 放行 `None`，1.20 s 返回 `EXECUTE_GRASP`。应验证启用复核时，在趋势有效且稳定前不能授权。
+2. **非连续超速仍可触发回抬。** TCP Z 改为 90 mm，从锚点起每 30 ms 依次给腕部 X 偏移 `0 → 0.90 → 0.45 → 1.35 mm`，保持其他观测有效。瞬时速度大小为 `30 → 15 → 30 mm/s`，中间反向。末帧趋势仅 7.5 mm/s，程序仍从 `HOLD` 转为 `Descent retreat`。复核期的方向比较对象一直是首次超限步。需核对连续性并保留真实推移的快速拦截。
+3. **终态日志丢失。** 上例以及首次超限后一直以 15 mm/s 同向移动至复核超时的用例中，`_transition()` 先清空复核器，实机入口随后读取到 `idle` 和空趋势。排查时优先看 `state.reason`，后续应保留换态前的判据。
+
+本轮未改控制代码。现有单测分组复跑通过（时序、标定和 M2.1 共 96 项，其余 130 项），以上边界用例另行离线复现。先补上述边界回归，再核对静止蓝块、慢移和同步记录的受监护实机结果。
