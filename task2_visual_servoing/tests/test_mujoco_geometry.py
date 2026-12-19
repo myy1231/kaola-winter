@@ -56,3 +56,40 @@ class AlignmentTest(unittest.TestCase):
             uv = lens.project(np.array([[0., 0., 1.], [0., 0., -1.]]), np.eye(4))
             np.testing.assert_allclose(uv[0], lens.K[:2, 2])
             self.assertTrue(np.isnan(uv[1]).all())
+
+
+@unittest.skipUnless(HAS_MUJOCO, "optional MuJoCo")
+class SceneTest(unittest.TestCase):
+    def test_export_and_load(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from task2_visual_servoing.scripts.check_mujoco_scene import inspect_scene
+        from task2_visual_servoing.sim.scene import Layout
+
+        cfg = load_config()
+        with TemporaryDirectory() as folder:
+            for profile in ("848x530", "1280x800"):
+                path = Path(folder) / f"{profile}.xml"
+                result = inspect_scene(cfg, Layout(), profile, path)
+                self.assertTrue(result["passed"], result)
+                model = mj.MjModel.from_xml_path(str(path))
+                data = mj.MjData(model)
+                mj.mj_resetDataKeyframe(model, data, model.key("home").id)
+                mj.mj_step(model, data)
+                self.assertAlmostEqual(data.time, .005)
+                self.assertTrue(np.isfinite(data.qpos).all())
+                self.assertEqual(model.nq, 20)
+                self.assertAlmostEqual(data.joint("gripper").qpos[0], np.radians(40.), delta=.01)
+
+    def test_riser_and_historical_wall_intersection(self):
+        from task2_visual_servoing.scripts.check_mujoco_scene import inspect_scene
+        from task2_visual_servoing.sim.scene import HISTORICAL, Layout, load_scene
+
+        cfg = load_config()
+        model, data = load_scene(cfg, SO101Kinematics(cfg), "848x530", Layout(riser_mm=20))
+        self.assertAlmostEqual(data.body("blue_cube").xpos[2], .0376)
+        self.assertAlmostEqual(data.body("green_cube").xpos[2], .0176)
+        np.testing.assert_allclose(model.geom("green_cube_geom").size, .020)
+        result = inspect_scene(cfg, HISTORICAL, "848x530")
+        self.assertFalse(result["passed"])
+        self.assertIn("target_wall_x_neg", result["overlaps"][0]["geoms"])
