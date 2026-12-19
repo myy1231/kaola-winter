@@ -13,6 +13,14 @@
   --replay outputs/wrist-latency-calib/session-20261220-021457 --out-dir "$(mktemp -d)"
 ```
 
+<a id="speed-counts"></a>
+
+### 2026-12-20 超速次数与缓降中断次数
+
+取上述三轮固定棋盘格数据，按 [标定脚本](../task2_visual_servoing/scripts/calibrate_wrist_latency.py) 的 `_run_replay` 读取各轮数据，调用 `analyze_trial` 时分别设 `current_latency_s=0.025` 和 `0.056`。统计 `analyze_trial` 返回的 `stability.current`，对运动评估段的 `t_vis` 做相邻差分，只取 `0 < dt ≤ 150 ms` 与 `speed_mm_s` 配对。三轮共 676 次有效测速，超过 25 mm/s 的次数从 47 降至 20。56 ms 下三轮分别有 8、5、7 次。按接收间隔分组，短于 30 ms 的有 19/170 次超限，其余为 1/506。30 ms 仅用于描述分布。固定补偿能改善图像与关节姿态的配对，但不会改变相邻帧接收间隔。
+
+另查 `outputs/task2-so101-runs/` 下 12 月 20 日的 `motion.jsonl`。筛选 `event=descent` 且 `speed_mm_s` 非空的记录，按 `state.reason` 核对中断。00:31:19 的 154 次有效测速无超限，5 次中断均因无法测速。01:22:26 的 124 次有效测速中有 5 次超限，旧策略每次立即退出缓降，3 次回抬、2 次近悬停保持。两轮第 6 次均人工停止。后续用同版本蓝块实测分别统计有效测速超限、暂停后恢复、回抬和整轮抓取结果，避免把同一轮内的多次重试当作独立抓取。
+
 ## 2026-12-20 三种缓降策略的离线对照
 
 [时序入口](../task2_visual_servoing/scripts/compare_ibvs_timing.py)从已对准的 `IBVS_DESCENT` 开始，到首次中断、超时或授权 `FINAL_GRASP` 为止。三组共用主入口 `_pick_machine()` 和 `_sample_q()`、腕部跟踪器、实机标定和同一扰动序列。实机仍采用瞬时超速中断。候选策略只由离线脚本注入。
