@@ -172,6 +172,13 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     for key in ("velocity_tau_s", "max_dt_s"):
         _number(cfg["wrist_tracker"][key], f"wrist_tracker.{key}", 1e-9)
     _number(cfg["state_machine"]["lost_s"], "state_machine.lost_s", 1e-9)
+    recovery = cfg["wrist_tracker"].setdefault("rgbd_recovery", defaults["wrist_tracker"]["rgbd_recovery"])
+    if not isinstance(recovery, dict):
+        raise ValueError("Invalid wrist_tracker.rgbd_recovery")
+    for key, low, high in (("max_skew_s", .01, .25), ("max_center_delta_mm", 1., 20.),
+                           ("max_height_delta_mm", 1., 12.), ("min_visible_fraction", .5, 1.),
+                           ("min_visible_iou", .8, 1.)):
+        _number(recovery.get(key), f"wrist_tracker.rgbd_recovery.{key}", low, high)
     for key in ("green_hsv", "green_min_saturation", "cube_edge_mm", "offline_camera_models",
                 "max_cube_top_z_mm", "max_cube_footprint_mm", "robot_mask_dilate_px", "robot_pose_max_age_s"):
         gemini.setdefault(key, defaults["gemini305"][key])

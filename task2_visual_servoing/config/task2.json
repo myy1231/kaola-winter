@@ -397,6 +397,13 @@
     "max_aspect_ratio": 1.55,
     "velocity_tau_s": 0.085,
     "max_dt_s": 0.15,
+    "rgbd_recovery": {
+      "max_skew_s": 0.12,
+      "max_center_delta_mm": 20.0,
+      "max_height_delta_mm": 8.0,
+      "min_visible_fraction": 0.55,
+      "min_visible_iou": 0.86
+    },
     "morph_size_px": 5,
     "capture_latency_s": 0.025,
     "min_rectified_area_ratio": 0.78,

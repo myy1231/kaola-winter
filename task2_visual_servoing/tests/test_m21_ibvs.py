@@ -973,12 +973,15 @@ class M21Test(unittest.TestCase):
         tool = self.kin.forward_tool(q)
         yaw = np.degrees(np.arctan2(-tool[0, 1], tool[1, 1])) % 90.
         image = render_top(self.kin, q, point, self.cfg["image_size"], yaw_deg=yaw)
-        for case in ("jitter", "gap", "veto"):
+        for case in ("jitter", "gap", "veto", "rgbd"):
             with self.subTest(case=case):
                 clock = SimpleNamespace(now=1., sleep=lambda _: None)
                 clock.monotonic = lambda: clock.now
                 tracker = WristBlueTracker(self.cfg, self.kin)
                 tracker.observe(image, .90, q, np.zeros(5), point[2])
+                if case == "rgbd":
+                    tracker.yolo_gate = lambda _: []
+                    tracker._max_missed_yolo_frames = 0
                 machine = runner._pick_machine(self.cfg, self.kin, self.kin.bounds, False)
                 machine.state = State.IBVS_DESCENT
                 machine.z_top_mm, machine._descent_z = point[2], self.kin.forward_tcp(q)[2, 3]
@@ -1014,9 +1017,15 @@ class M21Test(unittest.TestCase):
                       patch.object(machine, "step", side_effect=bounded_step), redirect_stdout(io.StringIO())):
                     runner._run_pick(self.cfg, self.kin, live, gemini, wrist)
                 frames = [r for r in records if r["event"] == "descent"]
-                self.assertEqual(arm.send_stream_goal.call_count, {"jitter": 3, "gap": 2, "veto": 1}[case])
-                self.assertEqual(arm.hold_current_pose.call_count, int(case != "jitter"))
-                if case == "jitter":
+                self.assertEqual(arm.send_stream_goal.call_count, {"jitter": 3, "gap": 2, "veto": 1, "rgbd": 3}[case])
+                self.assertEqual(arm.hold_current_pose.call_count, int(case in ("veto", "gap")))
+                if case == "rgbd":
+                    recovered = [r for r in records if r["event"] == "rgbd_recovery"]
+                    self.assertEqual(len(recovered), 4)
+                    self.assertTrue(all(r["reason"] == "gate_miss" for r in recovered))
+                    self.assertTrue(all(r["wrist_gate"] == "gemini_rgbd" for r in frames))
+                    json.dumps(records, allow_nan=False)
+                elif case == "jitter":
                     self.assertEqual(frames[1]["wrist_prev_age_s"], .145)
                     self.assertEqual(frames[1]["wrist_dt_s"], .115)
                     self.assertEqual(frames[1]["speed_mm_s"], 0.)
@@ -1029,6 +1038,46 @@ class M21Test(unittest.TestCase):
                     if case == "veto":
                         holds = [r["reason"] for r in records if r["event"] == "hold"]
                         self.assertIn("Gemini XYZ shift 8.00 mm", holds[0])
+
+    def test_cached_rgbd_recovery_keeps_original_gemini_reference(self):
+        from task2_visual_servoing.scripts import run_task2_pick_stack as runner
+
+        q = self.pose()
+        point = np.r_[self.kin.forward_tcp(q)[:2, 3], 35.]
+        image = render_top(self.kin, q, point, self.cfg["image_size"])
+        cube = ExternalCubeEstimate(point, point[2], 1300, .9, .9, (0, 0, 35, 35), 1.)
+        moved = replace(cube, center_xyz_base_mm=point + [8., 0., 0.], timestamp_s=1.04)
+        clock = SimpleNamespace(now=1., sleep=lambda _: None)
+        clock.monotonic = lambda: clock.now
+        arm, wrist, gemini, records = MagicMock(), MagicMock(), MagicMock(), []
+        arm.motor_snapshot.return_value = np.r_[q, 45.], {}
+        live = SimpleNamespace(arm=arm, bounds=self.kin.bounds, poll=lambda: False,
+                               args=runner._arguments(["--pick-only"]), motion_log=records.append)
+        machine = runner._pick_machine(self.cfg, self.kin, self.kin.bounds, False)
+        machine.state = State.IBVS_TRACK
+        machine.z_top_mm = point[2]
+
+        def read(_):
+            if wrist.read_latest.call_count == 1:
+                gemini.get_latest_cube.return_value = cube
+                return SimpleNamespace(bgr=image, timestamp_s=1.)
+            clock.now = 1.04
+            gemini.get_latest_cube.return_value = moved
+            raise TimeoutError
+
+        wrist.read_latest.side_effect = read
+        step = machine.step
+
+        def bounded_step(*args):
+            return StateAction(ActionType.DONE) if wrist.read_latest.call_count == 3 else step(*args)
+
+        with (patch.object(runner, "time", clock), patch.object(runner, "_pick_machine", return_value=machine),
+              patch.object(machine, "step", side_effect=bounded_step), redirect_stdout(io.StringIO())):
+            runner._run_pick(self.cfg, self.kin, live, gemini, wrist, yolo_gate=lambda _: [])
+        self.assertEqual(sum(r["event"] == "rgbd_recovery" for r in records), 1)
+        arm.send_stream_goal.assert_called_once()
+        arm.hold_current_pose.assert_called_once()
+        self.assertTrue(any(r["event"] == "hold" and "8.00 mm" in r["reason"] for r in records))
 
     def test_descent_fault_identifies_drift_push_and_loss(self):
         machine = M21StateMachine(self.cfg, self.kin, StackedIBVSController(self.cfg, self.kin))

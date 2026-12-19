@@ -1992,7 +1992,7 @@ class TestM22(unittest.TestCase):
                         return external
                     return None
 
-                def wrist_observation(_bgr, stamp, *_args):
+                def wrist_observation(_bgr, stamp, *_args, **_kwargs):
                     xy = wrist_other_target if source == "external" else (new_target if stamp >= changed_at else target)
                     blocked = state == PickState.LOST_RECOVERY
                     return SimpleNamespace(timestamp_s=stamp, center_base_mm=xy, partial_occlusion=blocked,
@@ -2117,7 +2117,7 @@ class TestM22(unittest.TestCase):
                 machine._descent_external = top
                 machine._descent_z = self.kin.forward_tcp(start_pose[:5])[2, 3]
                 tracker, wrist, gemini = Mock(), Mock(), Mock()
-                tracker.observe.side_effect = lambda _, stamp, *_args: SimpleNamespace(
+                tracker.observe.side_effect = lambda _, stamp, *_args, **_kwargs: SimpleNamespace(
                     timestamp_s=stamp, velocity_valid=True, partial_occlusion=False, orientation_valid=True,
                     center_base_mm=top, target_speed_mm_s=0., base_yaw_deg=8., s_dot_ext=np.zeros(2))
                 wrist.read_latest.side_effect = lambda _: SimpleNamespace(bgr=None, timestamp_s=clock.now)

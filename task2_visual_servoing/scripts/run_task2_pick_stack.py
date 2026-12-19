@@ -321,6 +321,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
     settings = cfg["state_machine"]
     history = deque(maxlen=14)
     obs = None
+    recovery_source = None
     gripper = live.arm.open_gripper_percent()
     period = 1. / cfg["ibvs"]["control_hz"]
     holding_stationary = False
@@ -328,7 +329,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
     last_hold_reason: str | None = None
 
     def observe(timeout: float = .01, *, show: bool = True) -> tuple:
-        nonlocal obs
+        nonlocal obs, recovery_source
         try:
             frame = wrist.read_latest(timeout)
         except TimeoutError:
@@ -346,7 +347,20 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
         if frame is not None and top is not None and 0 <= now-frame.timestamp_s <= settings["wrist_max_age_s"]:
             stamp = frame.timestamp_s - cfg["wrist_tracker"]["capture_latency_s"]
             q_image, dq_image = _sample_q(history, stamp)
-            obs = tracker.observe(frame.bgr, frame.timestamp_s, q_image, dq_image, top)
+            obs = tracker.observe(frame.bgr, frame.timestamp_s, q_image, dq_image, top,
+                                  external=machine._external(now, ext))
+            # 缓存腕部帧时保留实际引导这次补检的 Gemini 帧，不能被后到的外置帧替换。
+            recovery_source = ext if getattr(obs, "gate_source", None) == "gemini_rgbd" else None
+            if recovery_source is not None and getattr(live, "motion_log", None) is not None:
+                live.motion_log({
+                    "event": "rgbd_recovery", "phase": "M2.1", "state": machine.state.name,
+                    "reason": obs.primary_failure, "visible_iou": round(obs.visible_iou, 4),
+                    "wrist_touches_gripper": obs.touches_gripper,
+                    "wrist_rectified_area_ratio": round(obs.rectified_area_ratio, 4),
+                    "wrist_mm": obs.center_base_mm.round(3).tolist(),
+                    "gemini_mm": ext.center_xyz_base_mm.round(3).tolist(),
+                    "skew_s": round(obs.timestamp_s - ext.timestamp_s, 4),
+                })
         elif frame is not None or (obs is not None and not 0 <= now-obs.timestamp_s <= settings["wrist_max_age_s"]):
             tracker.invalidate_velocity("unusable_frame")
             obs = None
@@ -396,22 +410,24 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 if wrist_obs is None or not 0 <= t-wrist_obs.timestamp_s <= settings["wrist_max_age_s"]:
                     stream_fault = "wrist observation expired before stream write"
                     return True
-                if machine.state != PickState.IBVS_DESCENT or gemini is None:
+                if (machine.state != PickState.IBVS_DESCENT and recovery_source is None) or gemini is None:
                     return False
-                if (ext is None or ext.timestamp_s is None
-                        or not 0 <= t-ext.timestamp_s <= settings["external_max_age_s"]):
+                reference = recovery_source if recovery_source is not None else ext
+                if (reference is None or reference.timestamp_s is None
+                        or not 0 <= t-reference.timestamp_s <= settings["external_max_age_s"]):
                     stream_fault = "Gemini observation expired before stream write"
                     return True
                 latest = gemini.get_latest_cube()
                 if latest is None:
                     stream_fault = "Gemini target lost before stream write"
                     return True
-                if latest is not ext:
+                if latest is not reference:
                     source = machine._external(t, latest)
                     if source is None or source.timestamp_s is None:
                         stream_fault = "Gemini estimate invalid before stream write"
                         return True
-                    anchor = getattr(machine, "_descent_external", None)
+                    anchor = (getattr(machine, "_descent_external", None) if machine.state == PickState.IBVS_DESCENT
+                              else reference.center_xyz_base_mm)
                     if isinstance(anchor, np.ndarray):
                         shift = np.linalg.norm(source.center_xyz_base_mm - anchor)
                         if not shift <= settings["push_shift_mm"]:

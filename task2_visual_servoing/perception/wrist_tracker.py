@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 
 from ..core.kinematics import SO101Kinematics, interaction_xy
-from .gemini305_rgbd import blue_mask
+from .gemini305_rgbd import ExternalCubeEstimate, blue_mask
 
 
 def wrap_angle_90(angle_deg: float) -> float:
@@ -139,6 +139,22 @@ class WristObservation:
     yolo_confidence: float | None = None
     touches_gripper: bool = False
     rectified_area_ratio: float | None = None
+    visible_iou: float | None = None
+    primary_failure: str | None = None
+
+
+@dataclass(frozen=True)
+class _WristShape:
+    """腕部轮廓的定位结果，尚未写入测速历史。"""
+    center: np.ndarray
+    theta: float
+    yaw: float
+    area: float
+    area_ratio: float
+    touches_gripper: bool
+    rectified_area_ratio: float | None
+    partial: bool
+    visible_iou: float | None = None
 
 
 class WristBlueTracker:
@@ -161,6 +177,8 @@ class WristBlueTracker:
         """按标定分辨率建立掩膜，将固定/活动夹指屏蔽区缩放到当前图像。"""
         self.cfg = cfg["wrist_tracker"]
         self._match_window_s = cfg["state_machine"]["lost_s"]
+        self._min_external_confidence = cfg["state_machine"]["min_external_confidence"]
+        self._recovery = self.cfg["rgbd_recovery"]
         self.kin = kinematics
         self.width, self.height = cfg["image_size"]
         self.kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (self.cfg["morph_size_px"],) * 2)
@@ -272,12 +290,13 @@ class WristBlueTracker:
             mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self.kernel)
             mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self.kernel) & self.allowed
         else:
-            ys, xs = np.nonzero(region_mask)
-            if ys.size == 0:
+            # Gemini 补检区域可覆盖大半幅图，避免枚举每一个非零像素。
+            x, y, w, h = cv2.boundingRect(region_mask)
+            if w == 0 or h == 0:
                 return np.zeros((self.height, self.width), np.uint8)
             pad = int(self.cfg["morph_size_px"]) + 2
-            x0, x1 = max(0, int(xs.min()) - pad), min(self.width, int(xs.max()) + pad + 1)
-            y0, y1 = max(0, int(ys.min()) - pad), min(self.height, int(ys.max()) + pad + 1)
+            x0, x1 = max(0, x - pad), min(self.width, x + w + pad)
+            y0, y1 = max(0, y - pad), min(self.height, y + h + pad)
             sub_allowed = self.allowed[y0:y1, x0:x1]
             sub = blue_mask(bgr[y0:y1, x0:x1], self.cfg["hsv"], min_saturation=0) & sub_allowed
             sub = cv2.morphologyEx(sub, cv2.MORPH_OPEN, self.kernel)
@@ -314,6 +333,7 @@ class WristBlueTracker:
 
         # YOLO 偶发单帧漏检且已有稳定锁时，仅在上帧重投影局部圆窗内短时续跟；无锁绝不盲回纯 HSV。
         if (self._previous_flow is not None and last_uv is not None
+                and self.previous.gate_source != "gemini_rgbd"
                 and self._missed_yolo_frames < self._max_missed_yolo_frames):
             self._missed_yolo_frames += 1
             local_gate = np.zeros((self.height, self.width), np.uint8)
@@ -325,50 +345,24 @@ class WristBlueTracker:
         self.last_gate_source = "none"
         return None, False, False
 
-    def observe(self, bgr: np.ndarray, timestamp_s: float, q_deg: np.ndarray, q_dot_rad_s: np.ndarray,
-                z_top_mm: float, theta_ref_deg: float | None = None) -> WristObservation | None:
-        """处理一帧标定尺寸的 BGR 图像，返回目标观测，无法定位时返回 None。
-
-        timestamp_s 为同一单调时钟上的帧时间（s），关节角（deg）和速度
-        （rad/s）应已回溯到估计曝光时刻。z_top_mm 是 base 系水平顶面的 Z，
-        可选 theta_ref_deg 是图像内参考角。偏航和速度有单独的有效性标志。
-        """
-        if bgr.shape != (self.height, self.width, 3):
-            raise ValueError("Wrist observations require the calibrated image size")
-        if not np.isfinite(timestamp_s) or (self._last_frame_s is not None and timestamp_s <= self._last_frame_s):
-            self.reset()
-            self.velocity_status = "invalid_timestamp"
+    def _plane_contour(self, pixels: np.ndarray, camera: np.ndarray, z_top_mm: float) -> np.ndarray | None:
+        """把畸变轮廓射线打到已知高度水平面，返回基座 XY（mm）。"""
+        rays = np.c_[self._undistort(pixels), np.ones(len(pixels))] @ camera[:3, :3].T
+        if not np.all(abs(rays[:, 2]) > 1e-7):
             return None
-        if self.previous is not None and timestamp_s - self.previous.timestamp_s > self._match_window_s:
-            self.reset()
-            self.velocity_status = "lost"
-        elapsed = 0. if self._last_frame_s is None else timestamp_s - self._last_frame_s
-        self._last_frame_s = timestamp_s
-        if elapsed > self.cfg["max_dt_s"] and self._previous_flow is not None:
-            self.invalidate_velocity("frame_gap")
+        scale = (z_top_mm - camera[2, 3]) / rays[:, 2]
+        if not np.all(scale > 0):
+            return None
+        return (camera[:2, 3] + rays[:, :2] * scale[:, None]).astype(np.float32)
 
-        tool = self.kin.forward_tool(q_deg)
-        camera, _, Jc, _, _, _ = self.kin.task_geometry(q_deg)
-        last_uv = None
-        hint = self._match_center(timestamp_s)
-        if hint is not None:
-            # 即使测速已中断，仍可用近期位置重投影筛选目标。旧位置不能单独续锁。
-            last_cam = camera[:3, :3].T @ (hint - camera[:3, 3])
-            if last_cam[2] > 0:
-                last_uv = cv2.projectPoints(last_cam[None], np.zeros(3), np.zeros(3),
-                                            self.kin.K, self.kin.dist)[0].ravel()
-            if last_uv is None or not np.isfinite(last_uv).all():
-                self.reset()
-                self._last_frame_s = timestamp_s
-                last_uv = None
-
+    def _primary_shape(self, bgr: np.ndarray, camera: np.ndarray, z_top_mm: float,
+                       last_uv: np.ndarray | None, detections: list[tuple[float, np.ndarray]]
+                       ) -> tuple[_WristShape | None, str | None]:
+        """优先使用原有腕部检测，返回候选和需要补充识别的原因。"""
         continuous = self._previous_flow is not None
-        detections = [] if self.yolo_gate is None else self.yolo_gate(bgr)
         gate_mask, ok, used_fallback = self._semantic_gate_mask(detections, last_uv)
         if not ok:
-            self.invalidate_velocity("gate_miss")
-            self._decay(elapsed)
-            return None
+            return None, "gate_miss"
         mask = self._hsv_blue_mask(bgr, gate_mask)
 
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -413,12 +407,10 @@ class WristBlueTracker:
             if not continuous and (clipped or not (low * 0.7 <= area_ratio <= high * 1.25)):
                 continue
 
-            candidates.append((distance, -area, uv, xy, center, z_cam, area_ratio, clipped, touches_gripper, contour))
+            candidates.append((distance, -area, center, area_ratio, clipped, touches_gripper, contour))
         if not candidates:
-            self.invalidate_velocity("fallback_at_gripper" if rejected_at_gripper else "no_candidate")
-            self._decay(elapsed)
-            return None
-        (_, negative_area, uv, xy, center, z_cam, area_ratio,
+            return None, "fallback_at_gripper" if rejected_at_gripper else "no_candidate"
+        (_, negative_area, center, area_ratio,
          clipped, touches_gripper, contour) = min(candidates, key=lambda item: item[:2])
         area = -negative_area
 
@@ -429,34 +421,165 @@ class WristBlueTracker:
                    or max(width, height) / max(min(width, height), 1.0) > self.cfg["max_aspect_ratio"])
         # 斜视使正方形在图像中变形。将整条轮廓射线打到已知顶面，
         # 再在 base 平面测边缘朝向和面积。原始图像角仍用于像素域角误差。
-        npixels = self._undistort(contour[:, 0, :])
-        rays = np.c_[npixels, np.ones(len(npixels))] @ camera[:3, :3].T
-        valid = abs(rays[:, 2]) > 1e-7
-        base_yaw = 0.0
-        rectified_area_ratio = None
-        if valid.all():
-            scales = (z_top_mm - camera[2, 3]) / rays[:, 2]
-            valid = scales > 0
-            if valid.all():
-                plane_xy = camera[:2, 3] + scales[:, None] * rays[:, :2]
-                plane_contour = plane_xy.astype(np.float32)
-                base_yaw = float(cv2.minAreaRect(plane_contour)[2])
-                moments = cv2.moments(plane_contour)
-                min_ratio = self.cfg["min_rectified_area_ratio"]
-                if touches_gripper:
-                    # 轮廓碰到夹指屏蔽多边形时提高面积门槛，把缺角方块标记为局部遮挡（partial_occlusion）。
-                    min_ratio = max(min_ratio, self.cfg["min_area_ratio_near_gripper"])
-                rectified_area_ratio = moments["m00"] / self.cfg["cube_edge_mm"] ** 2
-                partial |= rectified_area_ratio < min_ratio
-                if not partial:
-                    # 用完整顶面的平面质心代替图像质心，消除斜视导致的质心偏差。
-                    if moments["m00"] > 0:
-                        center[:2] = np.array([moments["m10"], moments["m01"]]) / moments["m00"]
-                        corrected = camera[:3, :3].T @ (center - camera[:3, 3])
-                        xy = corrected[:2] / corrected[2]
-                        z_cam = corrected[2] * 0.001
-                        uv = cv2.projectPoints(corrected[None], np.zeros(3), np.zeros(3),
-                                               self.kin.K, self.kin.dist)[0].ravel()
+        plane = self._plane_contour(contour[:, 0, :], camera, z_top_mm)
+        if plane is None:
+            return None, "invalid_geometry"
+        base_yaw = float(cv2.minAreaRect(plane)[2])
+        moments = cv2.moments(plane)
+        min_ratio = self.cfg["min_rectified_area_ratio"]
+        if touches_gripper:
+            min_ratio = max(min_ratio, self.cfg["min_area_ratio_near_gripper"])
+        rectified_area_ratio = moments["m00"] / self.cfg["cube_edge_mm"] ** 2
+        partial |= rectified_area_ratio < min_ratio
+        if not partial:
+            # 用完整顶面的平面质心代替图像质心，消除斜视导致的质心偏差。
+            center[:2] = np.array([moments["m10"], moments["m01"]]) / moments["m00"]
+        shape = _WristShape(center, theta, base_yaw, area, area_ratio, touches_gripper,
+                            rectified_area_ratio, partial)
+        return shape, "occluded" if partial else None
+
+    def _recover_rgbd(self, bgr: np.ndarray, camera: np.ndarray, z_top_mm: float, timestamp_s: float,
+                      external: ExternalCubeEstimate, last_uv: np.ndarray | None) -> _WristShape | None:
+        """Gemini 提供独立搜索区，用本帧腕部可见轮廓拟合标准方块，避免沿用残缺质心。"""
+        cfg = self._recovery
+        prior = external.center_xyz_base_mm
+        if (external.timestamp_s is None or not abs(timestamp_s - external.timestamp_s) <= cfg["max_skew_s"]
+                or not self._min_external_confidence <= external.confidence <= 1.
+                or not .3 <= external.valid_depth_ratio <= 1.
+                or not np.isfinite(prior).all() or not self.kin.point_in_workspace(prior[:2])
+                or not abs(external.top_z_base_mm - z_top_mm) <= cfg["max_height_delta_mm"]):
+            return None
+
+        edge = self.cfg["cube_edge_mm"]
+        corners = np.array([[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]])
+        # 用多段边界保留近距离腕部图像的镜头畸变。
+        t = np.arange(12)[:, None, None] / 12.
+        outline = (corners + t * (np.roll(corners, -1, axis=0) - corners)).transpose(1, 0, 2).reshape(-1, 2)
+
+        def project(points):
+            xyz = np.column_stack((points, np.full(len(points), z_top_mm)))
+            cam = (xyz - camera[:3, 3]) @ camera[:3, :3]
+            if np.any(cam[:, 2] <= 0):
+                return None
+            uv = cv2.projectPoints(cam, np.zeros(3), np.zeros(3), self.kin.K, self.kin.dist)[0][:, 0]
+            if not np.isfinite(uv).all() or np.max(abs(uv)) > 4 * max(self.width, self.height):
+                return None
+            return np.rint(uv).astype(np.int32)
+
+        radius = edge / np.sqrt(2.) + cfg["max_center_delta_mm"] + 3.
+        roi = project(prior[:2] + radius * outline)
+        if roi is None:
+            return None
+        search = np.zeros_like(self.allowed)
+        cv2.fillPoly(search, [roi], 255)
+        mask = self._hsv_blue_mask(bgr, search)
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        best = None
+        for contour in contours:
+            area = cv2.contourArea(contour)
+            if not self.cfg["min_area_fraction"] <= area / mask.size <= self.cfg["max_area_fraction"]:
+                continue
+            pixels = contour[:, 0, :]
+            if np.any(pixels <= 1) or np.any(pixels >= [self.width - 2, self.height - 2]):
+                continue
+            touches = bool(self.exclusion_edge[pixels[:, 1], pixels[:, 0]].any())
+            plane = self._plane_contour(pixels, camera, z_top_mm)
+            if plane is None:
+                continue
+            ratio = cv2.contourArea(plane) / edge**2
+            # 只有已知夹指能解释缺角时才放宽面积要求，拒绝任意遮挡或蓝色碎片。
+            min_fraction = cfg["min_visible_fraction"] if touches else self.cfg["min_area_ratio_near_gripper"]
+            if not min_fraction <= ratio <= 1.12:
+                continue
+            middle, sides, yaw = cv2.minAreaRect(plane)
+            if not (.5 * edge <= min(sides) and max(sides) <= 1.10 * edge):
+                continue
+            angle = np.deg2rad(yaw)
+            axes = np.array([[np.cos(angle), np.sin(angle)], [-np.sin(angle), np.cos(angle)]])
+            boundary = .5 * edge * outline @ axes
+            # 缺角时外接矩形通常仍有两条完整跨度。整条边被遮住时，从相对边反推中心。
+            delta = np.maximum(0., edge - np.array(sides)) * .5
+            offsets = [[0.] if d < .5 else [-d, d] for d in delta]
+            for dx in offsets[0]:
+                for dy in offsets[1]:
+                    center = middle + np.array([dx, dy]) @ axes
+                    if (not self.kin.point_in_workspace(center)
+                            or np.linalg.norm(center - prior[:2]) > cfg["max_center_delta_mm"]):
+                        continue
+                    uv = project(np.vstack((center, center + boundary)))
+                    if (uv is None or np.any(uv <= 1) or np.any(uv >= [self.width - 2, self.height - 2])
+                            or (last_uv is not None and np.linalg.norm(uv[0] - last_uv) > self.cfg["continuity_gate_px"])):
+                        continue
+                    x, y, w, h = cv2.boundingRect(np.vstack((uv[1:], pixels)))
+                    expected = np.zeros((h, w), np.uint8)
+                    cv2.fillPoly(expected, [uv[1:] - np.array([x, y], np.int32)], 255)
+                    expected &= self.allowed[y:y+h, x:x+w]
+                    actual = mask[y:y+h, x:x+w]
+                    iou = cv2.countNonZero(expected & actual) / max(1, cv2.countNonZero(expected | actual))
+                    if iou < cfg["min_visible_iou"] or (best is not None and iou <= best.visible_iou):
+                        continue
+                    xyz = np.r_[center, z_top_mm]
+                    depth = (xyz - camera[:3, 3]) @ camera[:3, 2]
+                    area_ratio = area / (self.kin.focal[0] * edge / depth)**2
+                    best = _WristShape(xyz, float(cv2.minAreaRect(contour)[2]), yaw, area, area_ratio,
+                                       touches, ratio, False, iou)
+        return best
+
+    def observe(self, bgr: np.ndarray, timestamp_s: float, q_deg: np.ndarray, q_dot_rad_s: np.ndarray,
+                z_top_mm: float, theta_ref_deg: float | None = None, *,
+                external: ExternalCubeEstimate | None = None) -> WristObservation | None:
+        """处理一帧标定尺寸的 BGR 图像，返回目标观测，无法定位时返回 None。
+
+        timestamp_s 为同一单调时钟上的帧时间（s），关节角（deg）和速度
+        （rad/s）应已回溯到估计曝光时刻。z_top_mm 是 base 系水平顶面的 Z，
+        可选 theta_ref_deg 是图像内参考角。external 由入口检查时效后提供，只在主检测不足时使用。
+        """
+        if bgr.shape != (self.height, self.width, 3):
+            raise ValueError("Wrist observations require the calibrated image size")
+        if not np.isfinite(timestamp_s) or (self._last_frame_s is not None and timestamp_s <= self._last_frame_s):
+            self.reset()
+            self.velocity_status = "invalid_timestamp"
+            return None
+        if self.previous is not None and timestamp_s - self.previous.timestamp_s > self._match_window_s:
+            self.reset()
+            self.velocity_status = "lost"
+        elapsed = 0. if self._last_frame_s is None else timestamp_s - self._last_frame_s
+        self._last_frame_s = timestamp_s
+        if elapsed > self.cfg["max_dt_s"] and self._previous_flow is not None:
+            self.invalidate_velocity("frame_gap")
+
+        tool = self.kin.forward_tool(q_deg)
+        camera, _, Jc, _, _, _ = self.kin.task_geometry(q_deg)
+        last_uv = None
+        hint = self._match_center(timestamp_s)
+        if hint is not None:
+            # 即使测速已中断，仍可用近期位置重投影筛选目标。旧位置不能单独续锁。
+            last_cam = camera[:3, :3].T @ (hint - camera[:3, 3])
+            if last_cam[2] > 0:
+                last_uv = cv2.projectPoints(last_cam[None], np.zeros(3), np.zeros(3),
+                                            self.kin.K, self.kin.dist)[0].ravel()
+            if last_uv is None or not np.isfinite(last_uv).all():
+                self.reset()
+                self._last_frame_s = timestamp_s
+                last_uv = None
+
+        detections = [] if self.yolo_gate is None else self.yolo_gate(bgr)
+        shape, primary_failure = self._primary_shape(bgr, camera, z_top_mm, last_uv, detections)
+        if primary_failure and external is not None:
+            recovered = self._recover_rgbd(bgr, camera, z_top_mm, timestamp_s, external, last_uv)
+            if recovered is not None:
+                shape = recovered
+                self.last_gate_source = "gemini_rgbd"
+        if shape is None:
+            self.invalidate_velocity(primary_failure)
+            self._decay(elapsed)
+            return None
+        center, theta = shape.center, shape.theta
+        corrected = camera[:3, :3].T @ (center - camera[:3, 3])
+        xy = corrected[:2] / corrected[2]
+        z_cam = corrected[2] * 0.001
+        uv = cv2.projectPoints(corrected[None], np.zeros(3), np.zeros(3),
+                               self.kin.K, self.kin.dist)[0].ravel()
         if theta_ref_deg is None:
             points = np.array([center, center + np.r_[tool[:2, 0] * 10.0, 0.0]])
             pts_cam = (points - camera[:3, 3]) @ camera[:3, :3]
@@ -464,12 +587,12 @@ class WristBlueTracker:
             delta = image[1] - image[0]
             theta_ref_deg = float(np.rad2deg(np.arctan2(delta[1], delta[0])))
 
-        complete = bool(valid.all() and not partial)
+        complete = not shape.partial
         if complete:
             flow = interaction_xy(*xy, z_cam) @ (Jc @ q_dot_rad_s)
             speed = self._measure_velocity(xy, center, flow, elapsed)
         else:
-            self.invalidate_velocity("occluded" if partial else "invalid_geometry")
+            self.invalidate_velocity(primary_failure)
             self._decay(elapsed)
             speed = None
 
@@ -484,9 +607,10 @@ class WristBlueTracker:
         feedforward = self.velocity.copy() if speed is not None else np.zeros(2)
         observation = WristObservation(
             uv, xy, timestamp_s, theta, wrap_angle_90(theta - theta_ref_deg),
-            complete, partial, area, area_ratio, z_cam, center, base_yaw,
+            complete, shape.partial, shape.area, shape.area_ratio, z_cam, center, shape.yaw,
             feedforward, feedforward * self.kin.focal, speed if speed is not None else 0., speed is not None,
-            self.velocity_status, self.last_gate_source, confidence, touches_gripper, rectified_area_ratio,
+            self.velocity_status, self.last_gate_source, confidence, shape.touches_gripper,
+            shape.rectified_area_ratio, shape.visible_iou, primary_failure,
         )
         if complete:
             self._positions.append(observation)

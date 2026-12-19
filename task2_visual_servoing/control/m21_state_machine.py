@@ -447,9 +447,21 @@ class M21StateMachine:
 
         if self.state == State.IBVS_DESCENT:
             fault = self._descent_fault(q, obs, ext)
+            last = self._last_descent_velocity_s
+            # 腕部完全漏检时，Gemini 可以短暂维持目标锁，不能代替腕部测速或授权下降。
+            # 固定使用最后有效腕部时间和初始锚点，外置连续来帧也不能延长等待。
+            if (obs is None and ext is not None and ext.timestamp_s is not None
+                    and last is not None and now - ext.timestamp_s <= cfg["wrist_max_age_s"]
+                    and now - last <= cfg["lost_s"] and self._descent_external is not None
+                    and np.linalg.norm(ext.center_xyz_base_mm - self._descent_external) <= cfg["push_shift_mm"]
+                    and self._descent_anchor is not None
+                    and np.linalg.norm(tcp[:2] - self._descent_anchor) <= cfg["max_descent_error_mm"]
+                    and tcp[2] >= self.z_top_mm + cfg["pregrasp_clearance_mm"] - .8):
+                self._stable_since = None
+                self.controller.reset()
+                return StateAction(ActionType.HOLD, reason="Gemini tracking, waiting for wrist target")
             # 跟踪器在帧间隔过长或写前取消后重新建锁，首帧无法差分。
             # 仅允许近期连续缓降中的新帧原位等一次，不能用零速替代无效速度。
-            last = self._last_descent_velocity_s
             if (fault == self._NO_VELOCITY and last is not None
                     and obs.timestamp_s > last and now - last <= cfg["lost_s"]):
                 self._last_descent_velocity_s = None
@@ -507,8 +519,10 @@ class M21StateMachine:
                 self._lost_since = now
             if now - self._lost_since >= cfg["lost_s"]:
                 self._last_recovery_xyz = None
-                self._transition(State.LOST_RECOVERY, now, "Wrist target lost")
-            return StateAction(ActionType.HOLD, reason="Wrist target missing")
+                reason = "Re-acquire wrist target via Gemini" if ext is not None else "Wrist target lost"
+                self._transition(State.LOST_RECOVERY, now, reason)
+            return StateAction(ActionType.HOLD, reason="Wrist target missing" if ext is None
+                               else "Gemini tracking, waiting for wrist target")
         self._lost_since = None
         height_error = abs(tcp[2] - self._hover_z())
         error = np.linalg.norm(obs.center_base_mm[:2] - tcp[:2])

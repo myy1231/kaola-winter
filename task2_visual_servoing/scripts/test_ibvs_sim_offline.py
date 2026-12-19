@@ -144,7 +144,7 @@ def run_scenario(scenario: str, *, feedforward: bool = True) -> ScenarioResult:
         camera_q, camera_dq, camera_target, stamp, occluded = delayed
         image = render_top(kin, camera_q, camera_target, cfg["image_size"], ruler=occluded)
         z_top = machine.z_top_mm if machine.z_top_mm is not None else cube[2]
-        obs = tracker.observe(image, stamp, camera_q, camera_dq, z_top)
+        obs = tracker.observe(image, stamp, camera_q, camera_dq, z_top, external=machine._external(t, external))
         if phase == "plunge" and active_action is not None and kin.forward_tcp(camera_q)[2, 3] < z_top + 12:
             # The fingers straddle the block and hide the wrist top during the plunge.
             obs = None

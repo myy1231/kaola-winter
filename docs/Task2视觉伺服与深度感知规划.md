@@ -150,7 +150,15 @@ Task 2 旨在将系统从 Task 1 的 **“静态开环规划 + 悬停精修（Lo
 - **实现**　[腕部跟踪器](../task2_visual_servoing/perception/wrist_tracker.py) 最多保留 8 条、250 ms 内的完整定位。短暂遮挡、漏检、断帧和写前冻结时仅打断差分，第二张连续合格图像才能恢复测速。内部前馈以 85 ms 为时间常数指数衰减，恢复时只继承与新测速同向且不超过新测速的分量。失效时输出前馈为零，删除旧参数 `occluded_ff_scale`。位置过期、时钟异常和整段运动切换仍清空历史。未改关节重力前馈。
 - **夹指遮挡**　用 `run-20261220-003119-BdT7yU` 第四次缓降姿态合成同色夹指、蓝块和 YOLO 掩膜。测试 `test_blue_finger_contact_partial_occlusion_and_fallback_loss` 中，贴边顶面面积比 95.7% 通过，89.6% 触发局部遮挡。YOLO 漏检时圆窗贴夹指的候选被拒绝。新日志字段与判读见手册 3.4 节。原实机日志无法区分这些情况。
 - **离线记录**　Task 2 单测 196/196 通过。运行 `.venv-arm/bin/python -m task2_visual_servoing.scripts.test_ibvs_sim_offline --output /tmp/ibvs.json`。将局部遮挡一律视作丢失导致移动场景外置重定位 2 次、平均跟踪滞后 18.31 mm。保留悬停位置增益比例 0.35 后，重定位 0 次、滞后 5.84 mm（改动前 5.76 mm），推块约 67 ms 回退，4/4 场景通过。上节 5 组起点改为仅中断测速，5/5 进入预抓后下探状态，最大水平误差 2.24 mm。单抓及全流程离线预检、`test_task2_pbvs_sim_offline --scenario full_m21_to_m22_vertical_grasp` 通过。待受监护实机复核静止目标、遮挡和推移保护。
-- **后续**　用户希望对固定蓝块用腕部残余轮廓和外置 Gemini RGB-D 观测联合验证，减少可恢复遮挡导致的中断。
+
+### 2026-12-20 Gemini 引导腕部补检，恢复蓝色夹指遮挡下的定位
+
+- **分工**　按用户要求优先保留腕部已通过的定位。仅在腕部漏检或局部遮挡时，[跟踪器](../task2_visual_servoing/perception/wrist_tracker.py) 才用 Gemini 已校正的 RGB-D 位置确定局部搜索区。用当前腕部可见轮廓拟合 40 mm 正方形，投回图像并扣除夹指屏蔽区。中心与偏航来自腕部本帧，补检成功后仍须满足原有测速、对准和推移检查。只有 Gemini 能定位时缓降最多暂停 250 ms，外置新帧不能延长等待。详见手册 3.4 节。
+- **门限依据**　`run-20261220-003119-BdT7yU` 的 159 条两路位置齐备的缓降记录中，XY 差中位数 5.05 mm、P95 7.41 mm、最大 9.24 mm。另用 12 月 19 日的腕部实拍图和采集前单次 Gemini 参考位置回放，21 张近中景拟合中心与参考相差 14.82–18.97 mm。试用 14 mm 时这些帧均无法补回，故将关联范围定为半个块宽 20 mm。两组数据条件不同，旧图的偏差来源未确认，未用于修订外参。两路帧时间差限 120 ms，顶高差限 8 mm。夹指接触时顶面面积比最低 0.55，其他情况 0.91，要求可见 IoU ≥ 0.86。原推移 7.5 mm、目标速度 25 mm/s、TCP 对准 5 mm 门限不变。
+- **实拍图离线回放**　用 [25 张腕部图](../outputs/task2-yolo-seg-eval/session-20261219-190436/REPORT.md) 的实测关节角、采集前 Gemini 固定位置和合成时间戳、置信度逐帧独立建锁。`best.pt`、`imgsz=640`、`conf=0.45` 下，原有 20 帧完整定位全部保留，补回 08 和 21 两帧夹指遮挡，可完整定位 22/22。强制 YOLO 全漏检时补回 21/22，远处 Home 广角帧未恢复。两种模式均未误锁 2 张负样本和 1 张边缘残块。此回放没有同步双路视频，不能推断真机动态召回率。
+- **合成验证**　运行 `.venv-arm/bin/python -m unittest task2_visual_servoing.tests.test_wrist_rgbd_recovery` 可复现夹指遮挡扫描和实拍图强制漏检回放。以 003119 第四次缓降姿态合成 6×6 个偏移、6 个朝向和同色夹指。216 例中直接保留 28 例，补回 188 例，补回帧最大中心误差 0.08 mm。另测同组姿态下仅有夹指、直尺横挡两组各 216 例，均未补为有效目标。增加 2 px 夹指边界偏差、边缘缺口、外置 XY 各 ±6 mm、顶面高度 ±2 mm、两路帧时间差 75 ms 后，216 例补回，中心误差 P95 0.48 mm。
+- **闭环验证**　沿用上一节 5 组实测起点、15 Hz 重力与摩擦仿真和测速中断时刻，强制每帧 YOLO 漏检。使用合成腕部图与稳定的外置定位，5/5 进入 `FINAL_GRASP`，最大水平误差 2.24 mm。运行 `.venv-arm/bin/python -m unittest discover -s task2_visual_servoing/tests`，204/204 通过。`test_ibvs_sim_offline` 四个场景通过，移动平均滞后 5.85 mm，推块约 67 ms 回退。单抓、全流程离线预检以及 `test_task2_pbvs_sim_offline --scenario full_m21_to_m22_vertical_grasp` 通过，仿真完成叠放并回 Home。
+- **待实机验证**　按手册 2.3 节清场并在监护下依次运行 `task2-so101-save check`、`task2-so101-save pick --track-only`、`task2-so101-save pick`。检查静止蓝块是否稳定对中、进入下探并夹起，对照 `motion.jsonl` 的 `rgbd_recovery` 和 `descent` 检查补回时是否产生速度尖峰或误锁夹指。旧日志没有逐帧原图，尚不能把历史中断归因于夹指遮挡。
 
 ### Task 2 感知与伺服实现避坑要点
 

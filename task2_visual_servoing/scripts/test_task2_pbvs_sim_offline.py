@@ -258,9 +258,11 @@ def _run_m21(cfg: dict, kin: SO101Kinematics, camera: GeminiRenderer, green: Cub
                 rgb, depth, camera.K, camera.dist, camera.T_base_ext, camera.roi,
                 cfg["gemini305"]["blue_hsv"], camera.table_z,
                 workspace_xy_mm=cfg["geometry"]["workspace_xy_mm"])
+            if external is not None:
+                external = replace(external, timestamp_s=t)
         z = pick.z_top_mm if pick.z_top_mm is not None else target[2]
         image = render_top(kin, q, target, cfg["image_size"], yaw_deg=blue_yaw)
-        obs = tracker.observe(image, t, q, qdot, z)
+        obs = tracker.observe(image, t, q, qdot, z, external=pick._external(t, external))
         desired = q
         if active is not None:
             if phase == "plunge" and not pick.final_grasp_observation_ok(t, q, obs, external):
