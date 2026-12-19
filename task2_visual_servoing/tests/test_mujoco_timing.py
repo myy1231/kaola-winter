@@ -1,0 +1,70 @@
+"""仅在含已提交 P0 的离线工作树中运行跨版本对照。"""
+
+import importlib.util
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import unittest
+
+import numpy as np
+
+from task2_visual_servoing.config.loader import load_config
+from task2_visual_servoing.core.kinematics import SO101Kinematics
+from task2_visual_servoing.scripts.compare_mujoco_timing import P0
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+@unittest.skipUnless(importlib.util.find_spec("mujoco"), "optional MuJoCo")
+class TimingTest(unittest.TestCase):
+    def test_rgbd_must_detect_image_and_cannot_reuse_truth(self):
+        from unittest.mock import patch
+        from task2_visual_servoing.sim.sensors import Cameras
+
+        cfg = load_config()
+        kin = SO101Kinematics(cfg)
+        q = kin.topdown_ik(np.array([225., 85., 102.6]), 25., 8., seed=np.array(cfg["home_deg"]))
+        target = np.array([225., 85., 37.6])
+        camera = Cameras(cfg, kin, "mesh", 7, 8.)
+        ext = camera.external(.1, target, q, q)
+        self.assertIsNotNone(ext)
+        self.assertEqual(ext.timestamp_s, .1)
+        self.assertFalse(np.shares_memory(target, ext.center_xyz_base_mm))
+        self.assertGreater(np.linalg.norm(target-ext.center_xyz_base_mm), .01)
+        # 保留真值与反馈、抹去图像，观测必须丢失。
+        background = camera.gem.render(None, None, noise=False)
+        with patch.object(camera.gem, "render", return_value=background):
+            self.assertIsNone(camera.external(.2, target, q, q))
+        self.assertEqual(camera.stats[-1]["remaining"], 0)
+
+    def test_archived_pick_stream_and_faults(self):
+        if not shutil.which("git") or subprocess.run(
+                ["git", "cat-file", "-e", P0], cwd=ROOT, capture_output=True).returncode:
+            self.skipTest("P0 commit unavailable")
+        result = subprocess.run(
+            [sys.executable, "-B", "-E", "-m", "task2_visual_servoing.scripts.compare_mujoco_timing",
+             "--scenario", "write_stall", "--scenario", "push", "--scenario", "restamp", "--mesh"],
+            cwd=ROOT, capture_output=True, text=True, timeout=180)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["parameters"]["revision"], P0)
+        self.assertEqual(len(report["results"]), 9)
+        for pair in report["comparisons"]:
+            self.assertTrue(pair["same_outcome"] and pair["same_trace"] and pair["same_writes"], pair)
+        for row in report["results"]:
+            self.assertIsNotNone(row["entered_s"])
+            if row["scenario"] == "write_stall":
+                self.assertEqual(row["vetoes"], 1)
+                veto, = [r for r in row["writes"] if not r["sent"]]
+                self.assertIsNone(veto["sent_deg"])
+                self.assertIn("expired", veto["veto"])
+                self.assertEqual(row["outcome"], "FINAL_GRASP")
+            elif row["scenario"] == "push":
+                self.assertIn("interrupted", row["outcome"])
+                self.assertIsNotNone(row["first_stop_ms"])
+                self.assertGreaterEqual(row["extra_down_mm"], 0.)
+            else:
+                self.assertIn("frozen_frame", [r["wrist_velocity_status"] for r in row["trace"]])
+                self.assertNotEqual(row["outcome"], "FINAL_GRASP")
