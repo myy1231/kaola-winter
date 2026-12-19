@@ -181,7 +181,7 @@ Task 2 旨在将系统从 Task 1 的 **“静态开环规划 + 悬停精修（Lo
 
 | 优先级 | 工作 | 目标与验收 |
 | --- | --- | --- |
-| P0 | 腕部相机与编码器时间标定 | 借鉴 DeepMind [`solve_latency()`](https://github.com/google-deepmind/robotics-antigravity-plugin/blob/d4a1de712f7be21e3838fe1a67ae9b92c97361bb/plugins/robotics_planning_and_control/skills/charuco-calibration/scripts/charuco_lib.py#L1236-L1314)，用现有固定棋盘格，在监护下采集平滑往复运动的关节反馈和腕部角点轨迹。用速度互相关估计延迟，重复测量并记录相关性和波动，验证补偿后静止目标的定位稳定性。`capture_latency_s=0.025` 仍是待核实的配置值。无需新增硬件或重标 Gemini 空间外参。 |
+| P0 | 腕部相机与编码器时间标定 | **工具已离线落地，待受监护实机采集**。已在 [wrist_latency.py](../task2_visual_servoing/perception/wrist_latency.py) 与 [calibrate_wrist_latency.py](../task2_visual_servoing/scripts/calibrate_wrist_latency.py) 实现复用生产 `WristCameraStream` + `SO101ServoBus` 的时间延迟标定工具（`--dry-run` / `--check-only` / `--replay` / 受监护实机采集）：沿用现有 `8×5`（`24.86 mm` / `2.65 mm`）棋盘格与 `9` 点对称零相位平滑，提供速度幅值互相关（借鉴 DeepMind `solve_latency()`）、FK 投影有符号 2D 速度互相关、像素重投影误差最小化三路交叉求解，以及 `combo`（水平 `F1` + 承重轴 `F2/F3`，两段像素灵敏度均衡且峰值速度 `18.45 deg/s < 0.50 rad/s`）分轴诊断与补偿前后静止目标定位稳定性/伪速度对比。离线验证：`212/212` Task 2 单测（含 [test_wrist_latency.py](../task2_visual_servoing/tests/test_wrist_latency.py) 8 项，覆盖正负延迟符号、30 Hz 抖动/4096-tick 量化/缺帧鲁棒性、180° 翻转对齐与端到端 `--replay`）及 `--dry-run`（合成 `68.0 ms` → `68.06 / 68.13 / 67.98 ms`，`r=0.9981`）全过。`capture_latency_s=0.025` 暂未改写，待按 `--check-only` 摆位预检 → 实机 3 轮采集获得 `PASS` 报告后再更新配置并核查 `pose_history` 深度。 |
 | P0 | 瞬时与多帧测速联合判断 | 瞬时测速用于快速拦截，多帧趋势用于确认是否持续移动。保留 25 mm/s 速度、7.5 mm 推移和 5 mm 对准门限。用本轮日志检查误报，用慢移和快速推块场景分别检查响应时间。 |
 | P0 | 缓降暂停与运动确认 | 仅速度可疑时立即停止下降，保留起始锚点，用新帧复核。确认稳定且其他保护通过后从当前高度恢复。确认移动或超时则中断，按高度保持或回抬。移位、越界、遮挡和时效等原有保护不因等待确认而放宽。 |
 | P1 | 同步诊断记录 | 将腕部原图、帧序号、接收时间戳、关节实测值与采样时间、控制决策关联，能离线重建触发前后的图像与关节配对。 |
