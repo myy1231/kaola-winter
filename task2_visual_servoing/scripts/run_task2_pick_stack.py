@@ -235,6 +235,9 @@ class _LiveArm:
     def cleanup(self) -> None:
         try:
             if not self.completed:
+                soft_brake = getattr(self.arm, "soft_brake", None)
+                if callable(soft_brake):
+                    soft_brake()
                 self.arm.hold_current_pose(self.bounds, preserve_gripper_goal=True)
         finally:
             self.close()

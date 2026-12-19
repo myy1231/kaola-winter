@@ -45,7 +45,7 @@
     "precise_settle_frames": 4,
     "fine_settle_deg": 1.2,
     "transit_settle_deg": 1.8,
-    "gravity_feedforward_limit_deg": 2.0
+    "gravity_feedforward_limit_deg": 3.5
   },
   "gripper_ticks": {
     "open_tick": 2150,

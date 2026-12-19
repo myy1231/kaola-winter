@@ -2209,7 +2209,7 @@ class TestM22(unittest.TestCase):
     def test_motion_config_rejects_unsafe_limits(self):
         baseline = Path(__file__).resolve().parents[1] / "config" / "task2.json"
         values = (("fast_step_deg", 4.), ("fine_step_deg", 1.1), ("control_hz", 60.1),
-                  ("fast_step_deg", 2.01), ("gravity_feedforward_limit_deg", 3.1),
+                  ("fast_step_deg", 2.01), ("gravity_feedforward_limit_deg", 3.6),
                   ("gripper_step", 5.1), ("acceleration", 101), ("acceleration", 9))
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp)/"task2.json"

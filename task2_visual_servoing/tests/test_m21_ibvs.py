@@ -611,9 +611,9 @@ class M21Test(unittest.TestCase):
         with patch("task2_visual_servoing.core.servo_bus.time.sleep"):
             arm.move_smooth_to(target, None, self.kin.bounds, fine=True, z_dir="up")
         last = arm._decode(bus.sync_write.call_args.args[1])
-        self.assertAlmostEqual(target[1] - last[1], 2.0, delta=0.1)
+        self.assertAlmostEqual(target[1] - last[1], 23 * 360 / 4095, delta=0.26)
         measured, _ = arm.motor_snapshot()
-        self.assertLessEqual(np.max(abs(measured[:5] - target)), 1.2)
+        self.assertLessEqual(np.max(abs(measured[:5] - target)), 0.25)
         self.assertIsNone(arm._last_sent_q)
 
     def test_gemini_startup_keeps_ae_awb_enabled_after_warmup(self):

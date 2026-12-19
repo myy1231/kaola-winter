@@ -32,10 +32,12 @@ MAX_ARM_LOAD = 550
 
 
 def minimum_jerk_samples(start: np.ndarray, target: np.ndarray, limits: np.ndarray, *,
-                         via: tuple[np.ndarray, ...] = ()) -> Iterator[np.ndarray]:
+                         via: tuple[np.ndarray, ...] = (),
+                         extra_arm_delta: np.ndarray | None = None) -> Iterator[np.ndarray]:
     """为分段直线路径按 Minimum-Jerk 时间律生成设定点，遵守各轴单步上限。
 
     起点、终点、可选途经点和步长统一使用前五轴 deg、夹爪开度百分比。
+    extra_arm_delta 可传入叠加在同 S 曲线进度上的前五轴前馈增量，防止峰值步长被截断。
     """
     path = np.vstack((start, *via, target))
     spans = np.diff(path, axis=0)
@@ -45,12 +47,26 @@ def minimum_jerk_samples(start: np.ndarray, target: np.ndarray, limits: np.ndarr
     # 按每段在各轴限速下所需的时间分配进度，短段无需等待最长段的时长。
     lengths = np.max(abs(spans) / limits, axis=1)
     ends = np.cumsum(lengths)
-    steps = max(1, int(np.ceil(1.875 * ends[-1])))
+    effective_total = float(ends[-1])
+    if extra_arm_delta is not None:
+        ff = np.asarray(extra_arm_delta, dtype=float)
+        if effective_total <= 1e-12:
+            effective_total = max(effective_total, float(np.max(abs(ff) / limits[:5])))
+        else:
+            for span, length in zip(spans, lengths, strict=True):
+                if length <= 1e-12:
+                    continue
+                combined = span[:5] * (ends[-1] / length) + ff
+                effective_total = max(effective_total, float(np.max(abs(combined) / limits[:5])))
+    steps = max(1, int(np.ceil(1.875 * effective_total)))
     for index in range(1, steps + 1):
         if index == steps:
             yield path[-1].copy()
             return
         u = index / steps
+        if ends[-1] <= 1e-12:
+            yield path[-1].copy()
+            continue
         progress = u ** 3 * (10 + u * (-15 + 6 * u)) * ends[-1]
         segment = int(np.searchsorted(ends, progress, side="right"))
         remaining = (ends[segment] - progress) / lengths[segment]
@@ -257,7 +273,24 @@ class SO101ServoBus:
             raise RuntimeError("Gripper goal and feedback do not confirm a closing preload")
         motors = JOINTS if preserve_gripper_goal else MOTORS
         for motor in motors:
-            if mode[motor] != 0:
+            if not powered[motor]:
+                # 未上力矩的轴同步写入 Task 1 验证过的 STS3215 延迟、PID 与夹爪保护参数，已上力矩轴绝不卸力改 EPROM。
+                self.bus.write("Return_Delay_Time", motor, 0)
+                if getattr(self.bus, "protocol_version", None) == 0:
+                    self.bus.write("Maximum_Acceleration", motor, acceleration)
+                if mode[motor] != 0:
+                    self.bus.write("Operating_Mode", motor, 0)
+                self.bus.write("P_Coefficient", motor, 16)
+                self.bus.write("I_Coefficient", motor, 0)
+                self.bus.write("D_Coefficient", motor, 32)
+                if motor == "gripper":
+                    for register, value in (
+                        ("Max_Torque_Limit", 500),
+                        ("Protection_Current", 250),
+                        ("Overload_Torque", 25),
+                    ):
+                        self.bus.write(register, motor, value)
+            elif mode[motor] != 0:
                 self.bus.write("Operating_Mode", motor, 0)
             self.bus.write("Acceleration", motor, acceleration)
         self._configured_acceleration = int(acceleration)
@@ -556,14 +589,15 @@ class SO101ServoBus:
         # 轨迹名义步长预留一格编码器 tick，为相邻指令的量化误差留空间。
         quantization = max(360 / (self.bus.model_resolution_table[self.bus.motors[m].model] - 1)
                            for m in JOINTS)
-        target = np.r_[q_target_deg, start[-1] if gripper_opening is None else gripper_opening]
+        physical_target_q = np.asarray(q_target_deg, dtype=float)
+        target = np.r_[physical_target_q, start[-1] if gripper_opening is None else gripper_opening]
         count = len(via_deg) + 1
         via = tuple(np.r_[q, start[-1] + i / count * (target[-1] - start[-1])]
                     for i, q in enumerate(via_deg, 1))
 
-        def check_path(origin: np.ndarray) -> None:
+        def check_path(origin: np.ndarray, dest: np.ndarray = target) -> None:
             # 运动前筛掉穿越桌面净空或工作区边界的分段，再按发送周期细分。
-            path = (origin, *via, target)
+            path = (origin, *via, dest)
             for a, b in zip(path, path[1:]):
                 self.kin.check_step_safety(a[:5], b[:5], bounds=bounds,
                                            max_step_deg=max(1.0, float(np.max(abs(b[:5] - a[:5])))))
@@ -572,7 +606,33 @@ class SO101ServoBus:
 
         origin = start
         preload = self._preload_origin(settled, start[:5], bounds)
-        if preload is not None:
+        in_place_gripper = (
+            gripper_opening is not None
+            and not via_deg
+            and z_dir is None
+            and abs(gripper_opening - start[-1]) > 0.5
+            and (np.max(abs(physical_target_q - start[:5])) <= 0.25
+                 or (settled is not None and np.max(abs(physical_target_q - settled[1])) <= 0.25))
+        )
+        hold_arm_bounds: Bounds | None = None
+        if in_place_gripper:
+            # 原地开合爪保持上一条稳定五轴预紧指令不变，只插值 F6，避免开爪瞬间释放重力预紧砸向叠放方块。
+            if preload is not None:
+                candidate_origin = np.r_[preload, start[-1]]
+                candidate_target = np.r_[preload, target[-1]]
+                try:
+                    check_path(candidate_origin, candidate_target)
+                except ValueError:
+                    pass
+                else:
+                    origin = candidate_origin
+                    target = candidate_target
+                    hold_arm_bounds = (np.maximum(bounds[0], preload - 1e-6),
+                                       np.minimum(bounds[1], preload + 1e-6))
+            if hold_arm_bounds is None:
+                target = np.r_[start[:5], target[-1]]
+                check_path(start, target)
+        elif preload is not None:
             # 从上一条已发出的指令续接，保留带载重力预紧，而不是退回下垂的实测位置。
             candidate = np.r_[preload, start[-1]]
             try:
@@ -581,7 +641,7 @@ class SO101ServoBus:
                 pass
             else:
                 origin = candidate
-        stream_bridge = stream_prev is not None and preload is None
+        stream_bridge = stream_prev is not None and preload is None and not in_place_gripper
         if stream_bridge:
             # 流式跟随可能有数度滞后，不能把实测位置直接当作上一条 Goal_Position。
             try:
@@ -609,7 +669,7 @@ class SO101ServoBus:
             except BaseException as error:
                 self._freeze_after_error(bounds, error, preserve_gripper_goal=preserve_gripper_goal)
                 raise
-        elif origin is start:
+        elif origin is start and not in_place_gripper:
             check_path(start)
         limits = np.r_[np.full(5, max_step - quantization), motion["gripper_step"]]
         # 即使短距离回退到实测起点，首条量化指令也必须相对上条流式指令限步。
@@ -617,9 +677,10 @@ class SO101ServoBus:
         dt = 1.0 / motion["control_hz"]
         tolerance = motion["fine_settle_deg" if fine else "transit_settle_deg"]
         correction_limit = motion["gravity_feedforward_limit_deg"]
-        target_q = target[:5]
+        target_q = physical_target_q if in_place_gripper else target[:5]
         # 按整段起止姿态选前馈，途经点和短插值步沿用同一个补偿向量。
-        nominal_ff = self._gravity_goal(target_q, z_dir, correction_limit, start=start[:5]) - target_q
+        nominal_ff = (np.zeros_like(target_q) if in_place_gripper
+                      else self._gravity_goal(target_q, z_dir, correction_limit, start=start[:5]) - target_q)
         if z_dir == "auto" and step_guard is not None and np.any(nominal_ff):
             # 单向回抬通道可能禁止对过补的终点反向微调，须在起步前排除这种前馈。
             try:
@@ -640,7 +701,8 @@ class SO101ServoBus:
                 next_tick = now
 
         try:
-            samples = list(minimum_jerk_samples(origin, target, limits, via=via))
+            ff_arg = nominal_ff if np.any(nominal_ff) else None
+            samples = list(minimum_jerk_samples(origin, target, limits, via=via, extra_arm_delta=ff_arg))
             total_steps = len(samples)
             self._log_motion("smooth_start", label=label, actual=start, origin=origin, target=target,
                              ff=nominal_ff, steps=total_steps)
@@ -671,7 +733,7 @@ class SO101ServoBus:
                     try:
                         sent, ticks = self._quantized_goal(
                             candidate, grip, actual[:5], bounds, sent, max_step,
-                            SMOOTH_RELATIVE_LIMIT_DEG, step_guard=step_guard)
+                            SMOOTH_RELATIVE_LIMIT_DEG, step_guard=step_guard, goal_bounds=hold_arm_bounds)
                         break
                     except ValueError as err:
                         if candidate is corrected and not np.array_equal(corrected, intended):
@@ -710,7 +772,7 @@ class SO101ServoBus:
             trim_stable_frames = 2
             trim_cooldown_until = 0.0
             stable_frames = 0
-            trim_done = False
+            trim_done = in_place_gripper
             unstable_in_tol_frames = 0
             trim_bounds = (np.maximum(bounds[0], target_q - correction_limit),
                            np.minimum(bounds[1], target_q + correction_limit))
@@ -735,7 +797,8 @@ class SO101ServoBus:
                 self._log_motion("smooth_settling", label=label, actual=actual, sent=sent, trim_steps=trim_steps)
                 err = target_q - actual[:5]
                 error = np.max(abs(err))
-                stable = prev_actual is not None and np.max(abs(actual[:5]-prev_actual)) < .15
+                opened = gripper_opening is None or abs(actual[-1] - gripper_opening) <= 2.0
+                stable = prev_actual is not None and np.max(abs(actual[:5]-prev_actual)) <= .20
                 prev_actual = actual[:5].copy()
                 in_cooldown = time.monotonic() < trim_cooldown_until
                 if in_cooldown or not stable:
@@ -743,17 +806,20 @@ class SO101ServoBus:
                 else:
                     stable_frames += 1
                 trim_ready = not in_cooldown and stable_frames >= trim_stable_frames
-                if trim_ready and not trim_done and trim_steps < max_trim_steps and error > trim_deadband:
+                if trim_ready and opened and not trim_done and trim_steps < max_trim_steps and error > trim_deadband:
                     step_delta = np.where(abs(err) > trim_deadband,
                                           np.clip(trim_gain * err, -trim_step_cap, trim_step_cap), 0.0)
-                    low = np.maximum(trim_bounds[0], sent - margin)
-                    high = np.minimum(trim_bounds[1], sent + margin)
-                    corrected = np.clip(sent + step_delta, low, high)
+                    active_mask = step_delta != 0.0
+                    arm_low = np.where(active_mask, trim_bounds[0], np.minimum(trim_bounds[0], sent))
+                    arm_high = np.where(active_mask, trim_bounds[1], np.maximum(trim_bounds[1], sent))
+                    low = np.maximum(arm_low, sent - margin)
+                    high = np.minimum(arm_high, sent + margin)
+                    corrected = np.where(active_mask, np.clip(sent + step_delta, low, high), sent)
                     if np.all(low <= high) and np.max(abs(corrected - sent)) >= quantization / 2:
                         try:
                             next_sent, ticks = self._quantized_goal(
                                 corrected, None, actual[:5], bounds, sent, max_step,
-                                SMOOTH_RELATIVE_LIMIT_DEG, step_guard=step_guard, goal_bounds=trim_bounds)
+                                SMOOTH_RELATIVE_LIMIT_DEG, step_guard=step_guard, goal_bounds=(arm_low, arm_high))
                         except ValueError:
                             # 微调没有安全的量化目标时，保留上一条指令。
                             pass
@@ -771,8 +837,13 @@ class SO101ServoBus:
                                 pace()
                                 continue
                     trim_done = True
-                arrived = error <= tolerance
-                opened = gripper_opening is None or abs(actual[-1] - gripper_opening) <= 2.0
+                if in_place_gripper:
+                    # 原地松爪后卸载回弹可向预紧目标移动，保留预紧不微调，仅确认手臂静稳且在预紧容差内。
+                    in_place_tol = max(tolerance, PRELOAD_GOAL_TOL_DEG)
+                    arrived = (error <= in_place_tol
+                               and np.max(abs(actual[:5] - sent)) <= in_place_tol)
+                else:
+                    arrived = error <= tolerance
                 trim_pending = not trim_done and trim_steps < max_trim_steps and error > trim_deadband
                 if arrived and opened and trim_pending and not stable and not in_cooldown:
                     unstable_in_tol_frames += 1
@@ -849,16 +920,22 @@ class SO101ServoBus:
             self.bus.write("Acceleration", name, acceleration)
         self._brake_applied = False
 
-    def _freeze_after_error(self, bounds: Bounds, error: BaseException, *,
-                            preserve_gripper_goal: bool = False) -> None:
-        self._last_settled_goal = None
-        # 致命错误或取消冻结：尽力先降低加速度柔刹，通信失败不得阻止后续冻结写入。
+    def soft_brake(self) -> None:
+        """尽力将五轴舵机加速度降至急停柔刹值，避免带载或高速中断时反抽抖动。"""
+        if self.robot is None:
+            return
         for name in JOINTS:
             try:
                 self.bus.write("Acceleration", name, EMERGENCY_BRAKE_ACCELERATION)
                 self._brake_applied = True
             except Exception:
                 pass
+
+    def _freeze_after_error(self, bounds: Bounds, error: BaseException, *,
+                            preserve_gripper_goal: bool = False) -> None:
+        self._last_settled_goal = None
+        # 致命错误或取消冻结：尽力先降低加速度柔刹，通信失败不得阻止后续冻结写入。
+        self.soft_brake()
         try:
             self.hold_current_pose(bounds, preserve_gripper_goal=preserve_gripper_goal)
         except Exception as hold_error:

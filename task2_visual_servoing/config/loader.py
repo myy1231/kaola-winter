@@ -19,7 +19,7 @@ def _validate_motion(motion: dict) -> None:
     _number(motion["fast_step_deg"]*motion["control_hz"], "motion fast speed (deg/s)", 1e-9, 80.)
     _number(motion["gripper_step"], "motion.gripper_step", 1e-9, 5.)
     _number(motion["acceleration"], "motion.acceleration", 10., 100.)
-    _number(motion["gravity_feedforward_limit_deg"], "motion.gravity_feedforward_limit_deg", 1e-9, 3.)
+    _number(motion["gravity_feedforward_limit_deg"], "motion.gravity_feedforward_limit_deg", 1e-9, 3.5)
 
 
 def _number(value: Any, name: str, low: float = 0, high: float = math.inf) -> None:

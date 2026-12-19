@@ -629,3 +629,135 @@ class ServoSafetyHardeningTest(EncoderTestCase):
                                 f"line {node.lineno}: loaded move_smooth_to must pass fine=True")
         # FINAL_GRASP 竖直抬升、M2.2 分段携块抬升/转运、触地对准和开爪四处带载运动。
         self.assertGreaterEqual(len(loaded), 4)
+
+    def test_full_up_feedforward_and_three_deg_loaded_sag_are_not_truncated(self):
+        # Task 1 实测远工位带载下垂可达 ~3.0°（up=[1,35,28,-2,-3] 对应 F2=3.08°、F3=2.46°），
+        # Task 2 必须与 Task 1 的 3.5° 限幅对齐，避免静默截断前馈或微补封顶超时。
+        self.assertEqual(self.cfg["motion"]["gravity_feedforward_limit_deg"], 3.5)
+        bus, arm, start = self.encoder(sag=[0, 34, 24, 0, 0])  # ~2.99° F2, ~2.11° F3
+        target = start + [0., -6., -4., 0., 0.]
+        arm.move_smooth_to(target, None, self.bounds, fine=True, z_dir="up")
+        cmds = self.commands(bus, arm)
+        ff_expected = np.array(self.cfg["gravity_feedforward_ticks"]["up"], dtype=float) * bus.degrees_per_tick
+        # 首段移动终点即应完整施加 F2=3.08° 与 F3=2.46° 前馈，且相邻步长不超 fine_step_deg。
+        np.testing.assert_allclose(cmds[self.samples - 1, 1:3], (target - ff_expected)[1:3], atol=bus.degrees_per_tick)
+        self.assertLessEqual(np.max(np.abs(np.diff(cmds, axis=0))), self.cfg["motion"]["fine_step_deg"])
+        np.testing.assert_allclose(arm.motor_snapshot()[0][:5], target, atol=0.25)
+
+    def test_short_move_with_large_feedforward_does_not_clip_ramp(self):
+        bus, arm, start = self.encoder()
+        target = start + [0., -2., 0., 0., 0.]
+        arm.move_smooth_to(target, None, self.bounds, fine=True, z_dir="up")
+        cmds = self.commands(bus, arm)
+        ff = arm._gravity_goal(target, "up", self.cfg["motion"]["gravity_feedforward_limit_deg"], start=start) - target
+        np.testing.assert_allclose(cmds[self.samples - 1], target + ff, atol=bus.degrees_per_tick)
+        self.assertLessEqual(np.max(np.abs(np.diff(cmds, axis=0))), self.cfg["motion"]["fine_step_deg"])
+
+    def test_in_place_gripper_opening_locks_arm_preload_and_skips_trim(self):
+        # 模拟 M2.2 触地到位后带 ~2.0° 重力预紧，随后调用 move_smooth_to(actual[:5], opening) 原地开爪，
+        # 期间即便存在 1 tick 读数抖动和卸载回弹，也不得放松五轴预紧压向叠放方块或触发微补抖动。
+        sag = [0, 23, 14, 0, 0]  # ~2.02° F2, ~1.23° F3
+        bus, arm, start = self.encoder(sag=sag)
+        touchdown = start + [0., -3., -2., 0., 0.]
+        arm.move_smooth_to(touchdown, None, self.bounds, fine=True, preserve_gripper_goal=True)
+        settled_sent, settled_actual = arm._last_settled_goal
+        self.assertGreater(settled_actual[1] - settled_sent[1], 1.5)
+
+        # 模拟 sample() 与 move_smooth_to() 之间 1 tick 编码器抖动，以及开爪后卸载回弹 0.8°。
+        actual_before_open = arm.motor_snapshot()[0][:5]
+        bus.position["shoulder_lift"] += 1
+        bus.writes.clear()
+        orig_write = bus.sync_write
+        unloaded = False
+
+        def open_write(register, values, **kwargs):
+            nonlocal unloaded
+            orig_write(register, values, **kwargs)
+            if register == "Goal_Position" and "gripper" in values and values["gripper"] > 1900 and not unloaded:
+                unloaded = True
+                bus.position["shoulder_lift"] -= 9  # 卸载后向上轻微回弹 ~0.79°
+
+        bus.sync_write = open_write
+        opening = arm.open_gripper_percent()
+        arm.move_smooth_to(actual_before_open, opening, self.bounds, fine=True,
+                           label="M2.2 open_gripper", z_dir=None, preserve_gripper_goal=True)
+        arm_cmds = self.commands(bus, arm)
+        # 全程每一帧五轴指令必须锁死在触地预紧刻度，绝不向实测下垂位回落，也不触发额外微补写入。
+        self.assertEqual(len(arm_cmds), self.samples)
+        for row in arm_cmds:
+            np.testing.assert_allclose(row, settled_sent, atol=1e-6)
+        self.assertIsNotNone(arm._last_settled_goal)
+        np.testing.assert_allclose(arm._last_settled_goal[0], settled_sent, atol=1e-6)
+
+    def test_settling_trim_keeps_inactive_out_of_band_axis_and_tolerates_two_tick_noise(self):
+        # 复现：F2 经前馈已准确到位（sent[1] 超出窄 trim_bounds ±1.0° 但 err[1]≈0，属非活跃轴），
+        # 同时 F3 有 9-tick（0.79°）静差需微补；旧逻辑把 F2 一并夹入 trim_bounds 会拉偏 F2 或阻断 F3 微补。
+        bus, arm, start = self.encoder(sag=[0, 18, 9, 0, 0])  # F2 1.58°, F3 0.79°
+        self.cfg["motion"]["gravity_feedforward_limit_deg"] = 1.0
+        target = start + [0., -3., -2., 0., 0.]
+        with patch.object(arm, "_gravity_goal", return_value=target - np.array([0., 18 * bus.degrees_per_tick, 0., 0., 0.])):
+            arm.move_smooth_to(target, None, self.bounds, fine=True, z_dir="up")
+        final_cmd = self.commands(bus, arm)[-1]
+        # F3 正常微补到位，且非活跃轴 F2 保持原 -1.58° 预紧未被拉回 -1.0°。
+        np.testing.assert_allclose(arm.motor_snapshot()[0][:5], target, atol=0.25)
+        self.assertGreater(target[1] - final_cmd[1], 1.4)
+
+        # 验证 2-tick 静态噪声（±1 tick，步间 2 tick = 0.176° <= 0.20°）仍能触发正常微补而非当作不稳定放弃。
+        self.cfg["motion"]["gravity_feedforward_limit_deg"] = 3.5
+        bus2, arm2, start2 = self.encoder(sag=[0, 12, 0, 0, 0])
+        base_read = bus2.sync_read
+        flip = 0
+
+        def two_tick_noise(register, **kwargs):
+            nonlocal flip
+            ticks = base_read(register, **kwargs)
+            if register == "Present_Position" and self.samples and len(self.goal_writes(bus2)) >= self.samples:
+                flip ^= 1
+                ticks["shoulder_pan"] += 1 if flip else -1
+            return ticks
+
+        with patch.object(bus2, "sync_read", side_effect=two_tick_noise):
+            arm2.move_smooth_to(start2 + [0., -3., 0., 0., 0.], None, self.bounds, fine=True)
+        self.assertGreater(len(self.goal_writes(bus2)), self.samples)
+        np.testing.assert_allclose(arm2.motor_snapshot()[0][1], start2[1] - 3.0, atol=0.25)
+
+    def test_configure_servo_mode_initializes_unpowered_pid_and_gripper_protection_only(self):
+        # 未上力矩启动：补齐 Task 1 的 Return_Delay_Time/PID/Maximum_Acceleration 与夹爪保护寄存器。
+        bus_cold = EncoderBus(self.q, gripper_tick=2150)
+        bus_cold.powered = False
+        bus_cold.protocol_version = 0
+        arm_cold = bus_cold.arm(self.cfg, self.kin)
+        arm_cold.configure_servo_mode(25)
+        writes_cold = bus_cold.writes
+        self.assertIn(("Return_Delay_Time", {"shoulder_pan": 0}), writes_cold)
+        self.assertIn(("Maximum_Acceleration", {"shoulder_lift": 25}), writes_cold)
+        self.assertIn(("P_Coefficient", {"elbow_flex": 16}), writes_cold)
+        self.assertIn(("I_Coefficient", {"wrist_flex": 0}), writes_cold)
+        self.assertIn(("D_Coefficient", {"wrist_roll": 32}), writes_cold)
+        self.assertIn(("Max_Torque_Limit", {"gripper": 500}), writes_cold)
+        self.assertIn(("Protection_Current", {"gripper": 250}), writes_cold)
+        self.assertIn(("Overload_Torque", {"gripper": 25}), writes_cold)
+
+        # 已上力矩启动：严禁改写 EPROM 寄存器，仅刷新 SRAM Acceleration / Torque_Limit / Goal_Position。
+        bus_warm = EncoderBus(self.q, gripper_tick=2150)
+        bus_warm.powered = True
+        bus_warm.protocol_version = 0
+        arm_warm = bus_warm.arm(self.cfg, self.kin)
+        arm_warm.configure_servo_mode(25)
+        warm_regs = {reg for reg, _ in bus_warm.writes}
+        self.assertTrue(warm_regs.isdisjoint({
+            "Return_Delay_Time", "Maximum_Acceleration", "P_Coefficient", "I_Coefficient",
+            "D_Coefficient", "Max_Torque_Limit", "Protection_Current", "Overload_Torque",
+        }))
+
+    def test_live_cleanup_applies_soft_brake_before_hold(self):
+        from task2_visual_servoing.scripts import run_task2_pick_stack as runner
+
+        bus, arm, _ = self.encoder()
+        args = SimpleNamespace(show=False, save_overlay=None)
+        live = runner._LiveArm(arm, self.bounds, args)
+        live.cleanup()
+        braking = [(m, v) for r, d in bus.writes if r == "Acceleration" for m, v in d.items()]
+        self.assertEqual(braking, [(joint, servo_bus.EMERGENCY_BRAKE_ACCELERATION) for joint in JOINTS])
+        first_goal = next(i for i, (r, _) in enumerate(bus.writes) if r == "Goal_Position")
+        self.assertEqual(first_goal, len(JOINTS))
