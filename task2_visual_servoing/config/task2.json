@@ -325,8 +325,50 @@
           593,
           548
         ]
+      ],
+      [
+        [
+          1151,
+          534
+        ],
+        [
+          1185,
+          551
+        ],
+        [
+          1245,
+          662
+        ],
+        [
+          1245,
+          719
+        ],
+        [
+          970,
+          719
+        ],
+        [
+          1040,
+          680
+        ],
+        [
+          1125,
+          542
+        ]
       ]
     ],
+    "yolo_gate": {
+      "enabled": true,
+      "weights": "../../outputs/yolo-seg/training/task1-seg/weights/best.pt",
+      "class_name": "blue_cube",
+      "imgsz": 640,
+      "conf": 0.45,
+      "half": false,
+      "dilate_px": 5,
+      "max_missed_frames": 2,
+      "fallback_radius_px": 110.0,
+      "device": "auto"
+    },
     "hsv": [
       [
         [

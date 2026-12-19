@@ -532,11 +532,16 @@ class TestM22(unittest.TestCase):
         def stack(_cfg, _kin, live, _gemini, completed_pick):
             self.assertIs(completed_pick, devices.pick)
             devices.wrist.close.assert_called_once_with()
+            devices.yolo.close.assert_called_once_with()
             live.completed = True
             return 0
 
+        devices.yolo.device = "cuda:0"
+        devices.yolo.imgsz = 640
+        devices.yolo.conf = 0.45
         with (patch.object(runner, "Gemini305Stream", return_value=devices.gemini),
               patch.object(runner, "WristCameraStream", return_value=devices.wrist),
+              patch.object(runner, "YoloBlueGate", return_value=devices.yolo),
               patch.object(runner, "SO101ServoBus", return_value=devices.arm),
               patch.object(runner, "_run_pick", side_effect=pick),
               patch.object(runner, "_run_stack", side_effect=stack) as run_stack,
@@ -555,8 +560,12 @@ class TestM22(unittest.TestCase):
         devices = Mock()
         devices.arm.read_joint_bounds.return_value = self.kin.bounds
         devices.arm.motor_snapshot.return_value = (np.r_[self.q, 50.], {"gripper": 2150})
+        devices.yolo.device = "cuda:0"
+        devices.yolo.imgsz = 640
+        devices.yolo.conf = 0.45
         with (patch.object(runner, "Gemini305Stream", return_value=devices.gemini),
               patch.object(runner, "WristCameraStream", return_value=devices.wrist),
+              patch.object(runner, "YoloBlueGate", return_value=devices.yolo),
               patch.object(runner, "SO101ServoBus", return_value=devices.arm),
               patch.object(runner, "_run_pick", devices.pick),
               patch.object(runner, "_run_stack") as stack, redirect_stdout(io.StringIO()) as stdout):
@@ -1520,6 +1529,7 @@ class TestM22(unittest.TestCase):
                       patch.object(arm, "connect"), patch.object(arm, "disconnect") as disconnect,
                       patch.object(arm, "read_joint_bounds", return_value=self.kin.bounds),
                       patch.object(runner, "Gemini305Stream"), patch.object(runner, "WristCameraStream"),
+                      patch.object(runner, "YoloBlueGate", return_value=Mock(device="cuda:0", imgsz=640, conf=0.45)),
                       patch.object(runner, "SO101ServoBus", return_value=arm),
                       redirect_stdout(io.StringIO()),
                       self.assertRaisesRegex(RuntimeError, expected_pattern) as raised):

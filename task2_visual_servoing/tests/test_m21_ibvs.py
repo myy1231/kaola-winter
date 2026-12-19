@@ -894,6 +894,82 @@ class M21Test(unittest.TestCase):
         self.assertGreater(min_track_z, 90.0)
         self.assertLess(float(np.linalg.norm(self.kin.forward_tcp(q)[:2, 3] - cube[:2])), 1.5)
 
+    def test_wrist_tracker_yolo_gate_open_jaw_mask_and_workspace_guard(self):
+        from task2_visual_servoing.scripts.run_task2_pick_stack import _arguments
+
+        # 1. 配置加载应展开 yolo_gate 权重路径，CLI 支持 --no-yolo-gate。
+        gate_cfg = self.cfg["wrist_tracker"]["yolo_gate"]
+        self.assertTrue(Path(gate_cfg["weights"]).is_absolute())
+        self.assertEqual(gate_cfg["imgsz"], 640)
+        self.assertAlmostEqual(gate_cfg["conf"], 0.45)
+        self.assertTrue(_arguments(["--no-yolo-gate"]).no_yolo_gate)
+        self.assertFalse(_arguments([]).no_yolo_gate)
+
+        # 2. 张开活动指屏蔽区（右下角）与工作区外蓝块（如底座 X < 160 mm）均被过滤。
+        q = self.pose((230.0, -20.0, 100.0))
+        cube = np.array([230.0, -20.0, 40.0])
+        blank = np.zeros((720, 1280, 3), np.uint8)
+        # 仅在右下角张开活动指区域画蓝色块：应被第 2 层 exclude_polygons 直接屏蔽。
+        cv2.circle(blank, (1145, 635), 45, (235, 110, 20), -1)
+        tracker_hsv = WristBlueTracker(self.cfg, self.kin, yolo_gate=False)
+        self.assertIsNone(tracker_hsv.observe(blank, 0.0, q, np.zeros(5), float(cube[2])))
+
+        # 仅在工作区外（X=120 mm）放蓝色方块：无锁建锁应被第 3 层工作区防呆过滤。
+        outside = np.array([120.0, -20.0, 40.0])
+        img_outside = render_top(self.kin, self.pose((180.0, -20.0, 100.0)), outside, self.cfg["image_size"])
+        self.assertIsNone(tracker_hsv.observe(img_outside, 0.0, self.pose((180.0, -20.0, 100.0)),
+                                              np.zeros(5), float(outside[2])))
+
+        # 仅在图像边缘贴边画半截蓝块：无锁建锁应被拒绝，防止误锁半截目标。
+        img_edge = np.zeros((720, 1280, 3), np.uint8)
+        cv2.rectangle(img_edge, (0, 260), (95, 420), (235, 110, 20), -1)
+        self.assertIsNone(tracker_hsv.observe(img_edge, 0.0, q, np.zeros(5), float(cube[2])))
+
+        # 3. YOLO 语义门控 + HSV 精修 + 偶发漏检短时续跟（无锁不回退）。
+        img_cube = render_top(self.kin, q, cube, self.cfg["image_size"])
+        # 在工作区投影内额外叠加一个巨大的蓝色干扰块（位于目标左上方）测试语义门控隔离能力。
+        img_with_distractor = img_cube.copy()
+        cv2.rectangle(img_with_distractor, (220, 140), (410, 330), (235, 110, 20), -1)
+        true_cube_mask = (img_cube[:, :, 0] > 180).astype(np.uint8) * 255
+        # 模拟低分辨率（retina_masks=False）略微粗糙的 YOLO 掩膜：腐蚀 2 px 后传给门控。
+        rough_yolo = cv2.erode(true_cube_mask, np.ones((5, 5), np.uint8))
+
+        gate_returns = [
+            [],                        # 无锁时 YOLO 为空 -> 必须返回 None，不回退纯 HSV
+            [(0.95, rough_yolo)],      # 首次命中 -> 精准锁住真蓝块并忽略干扰块
+            [],                        # 漏检第 1 帧 -> 局部圆窗兜底续跟
+            [],                        # 漏检第 2 帧 -> 局部圆窗兜底续跟
+            [],                        # 连续第 3 帧漏检 -> 超出 max_missed_frames=2，丢锁返回 None
+            [(0.95, rough_yolo)],      # 恢复命中 -> 重新建锁
+        ]
+        gate_iter = iter(gate_returns)
+        tracker_yolo = WristBlueTracker(self.cfg, self.kin, yolo_gate=lambda _bgr: next(gate_iter))
+
+        self.assertIsNone(tracker_yolo.observe(img_with_distractor, 0.0, q, np.zeros(5), float(cube[2])))
+        self.assertEqual(tracker_yolo.last_gate_source, "none")
+
+        obs1 = tracker_yolo.observe(img_with_distractor, 0.033, q, np.zeros(5), float(cube[2]))
+        self.assertIsNotNone(obs1)
+        self.assertEqual(tracker_yolo.last_gate_source, "yolo")
+        self.assertTrue(obs1.orientation_valid)
+        self.assertLess(float(np.linalg.norm(obs1.center_base_mm - cube)), 0.35)
+
+        obs_fb1 = tracker_yolo.observe(img_with_distractor, 0.066, q, np.zeros(5), float(cube[2]))
+        self.assertIsNotNone(obs_fb1)
+        self.assertEqual(tracker_yolo.last_gate_source, "fallback")
+        self.assertLess(float(np.linalg.norm(obs_fb1.center_base_mm - cube)), 0.35)
+
+        obs_fb2 = tracker_yolo.observe(img_with_distractor, 0.099, q, np.zeros(5), float(cube[2]))
+        self.assertIsNotNone(obs_fb2)
+        self.assertEqual(tracker_yolo.last_gate_source, "fallback")
+
+        self.assertIsNone(tracker_yolo.observe(img_with_distractor, 0.132, q, np.zeros(5), float(cube[2])))
+        self.assertEqual(tracker_yolo.last_gate_source, "none")
+
+        obs_rec = tracker_yolo.observe(img_with_distractor, 0.165, q, np.zeros(5), float(cube[2]))
+        self.assertIsNotNone(obs_rec)
+        self.assertEqual(tracker_yolo.last_gate_source, "yolo")
+
 
 if __name__ == "__main__":
     unittest.main()

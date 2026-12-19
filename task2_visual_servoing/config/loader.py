@@ -63,6 +63,38 @@ def _validate_hsv(ranges: list, name: str) -> None:
                 raise ValueError(f"Invalid {name} channel range")
 
 
+def _validate_wrist_yolo_gate(tracker: dict, default_tracker: dict) -> None:
+    gate = tracker.get("yolo_gate")
+    if gate is None:
+        gate = dict(default_tracker["yolo_gate"])
+        tracker["yolo_gate"] = gate
+    if not isinstance(gate, dict):
+        raise ValueError("Invalid wrist_tracker.yolo_gate")
+    for key, value in default_tracker["yolo_gate"].items():
+        gate.setdefault(key, value)
+    if type(gate["enabled"]) is not bool:
+        raise ValueError("Invalid wrist_tracker.yolo_gate.enabled")
+    if type(gate["half"]) is not bool:
+        raise ValueError("Invalid wrist_tracker.yolo_gate.half")
+    if not isinstance(gate["class_name"], str) or not gate["class_name"].strip():
+        raise ValueError("Invalid wrist_tracker.yolo_gate.class_name")
+    if not isinstance(gate["device"], str) or not gate["device"].strip():
+        raise ValueError("Invalid wrist_tracker.yolo_gate.device")
+    if not isinstance(gate["weights"], str) or not gate["weights"].strip():
+        raise ValueError("Invalid wrist_tracker.yolo_gate.weights")
+    if type(gate["imgsz"]) is not int or not 128 <= gate["imgsz"] <= 2048:
+        raise ValueError("Invalid wrist_tracker.yolo_gate.imgsz")
+    _number(gate["conf"], "wrist_tracker.yolo_gate.conf", 1e-6, 1.0)
+    if type(gate["dilate_px"]) is not int or not 0 <= gate["dilate_px"] <= 40:
+        raise ValueError("Invalid wrist_tracker.yolo_gate.dilate_px")
+    if type(gate["max_missed_frames"]) is not int or not 0 <= gate["max_missed_frames"] <= 10:
+        raise ValueError("Invalid wrist_tracker.yolo_gate.max_missed_frames")
+    _number(gate["fallback_radius_px"], "wrist_tracker.yolo_gate.fallback_radius_px", 10.0, 640.0)
+    weights_path = Path(gate["weights"]).expanduser()
+    gate["weights"] = str(weights_path.resolve() if weights_path.is_absolute()
+                          else (CONFIG_DIR / weights_path).resolve())
+
+
 def _validate_stack(cfg: dict, table_z_mm: float) -> None:
     """校验双闭环数值、候选角顺序和净空门限。"""
     fields = {
@@ -136,6 +168,7 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     geometry, gemini = cfg["geometry"], cfg["gemini305"]
     _validate_motion(cfg["motion"])
     _validate_gripper(cfg.get("gripper_ticks"))
+    _validate_wrist_yolo_gate(cfg["wrist_tracker"], defaults["wrist_tracker"])
     for key in ("green_hsv", "green_min_saturation", "cube_edge_mm", "offline_camera_models"):
         gemini.setdefault(key, defaults["gemini305"][key])
     cfg.setdefault("m22_stack", defaults["m22_stack"])

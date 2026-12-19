@@ -31,7 +31,7 @@ from ..perception.cube_model_rgbd import (
     fit_cube_pose_rgbd, project_cube_silhouette, project_fk_exclusion_mask, verify_stacked_cubes_rgbd,
 )
 from ..perception.gemini305_rgbd import Gemini305Stream, build_workspace_roi_mask, color_mask
-from ..perception.wrist_tracker import WristBlueTracker
+from ..perception.wrist_tracker import WristBlueTracker, YoloBlueGate
 from .run_m21_ibvs_pick import _annotated_overlay, _preflight_highgui, _save_overlay
 
 
@@ -44,6 +44,7 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
         ("dry-run", "Offline IK and clearance preflight"),
         ("track-only", "Track at hover without initiating grasp or release"),
         ("disable-hand-guard", "Disable RGB-D hand intrusion detection (only with --dry-run or --pick-only)"),
+        ("no-yolo-gate", "Disable wrist YOLO-Seg semantic gate and fall back to HSV + polygon + workspace filtering"),
         ("show", "Show live overlay, Esc/Q to stop"),
     ):
         parser.add_argument("--" + key, action="store_true", help=help_text)
@@ -268,9 +269,9 @@ def _sample_q(history: deque, stamp: float) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305Stream,
-              wrist: WristCameraStream) -> M21StateMachine:
+              wrist: WristCameraStream, yolo_gate: YoloBlueGate | None = None) -> M21StateMachine:
     machine = _pick_machine(cfg, kin, live.bounds, live.args.track_only, live.poll)
-    tracker = WristBlueTracker(cfg, kin)
+    tracker = WristBlueTracker(cfg, kin) if yolo_gate is None else WristBlueTracker(cfg, kin, yolo_gate=yolo_gate)
     settings = cfg["state_machine"]
     history = deque(maxlen=14)
     obs = None
@@ -927,12 +928,24 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
         gemini.start()
         print(f"Gemini 裸桌自检 / Bare-table check  {gemini.plane_report}")
         wrist = None
+        yolo_gate = None
         if not args.m22_only:
             wrist = WristCameraStream(cfg["camera"], tuple(cfg["image_size"]), cfg["camera_fourcc"])
             cleanup.callback(wrist.close)
             wrist.start()
+            warmup_frame = None
             for i in range(cfg["camera_warmup_frames"]):
-                wrist.read_latest(5.0 if i == 0 else 2.0)
+                warmup_frame = wrist.read_latest(5.0 if i == 0 else 2.0)
+            gate_cfg = cfg["wrist_tracker"].get("yolo_gate") or {}
+            if not args.no_yolo_gate and gate_cfg.get("enabled", False):
+                # 在连接/使能机械臂前加载并预热 YOLO-Seg，避免闭环首帧出现 CUDA 编译延迟。
+                yolo_gate = YoloBlueGate(gate_cfg)
+                cleanup.callback(yolo_gate.close)
+                warmup_bgr = getattr(warmup_frame, "bgr", None)
+                if isinstance(warmup_bgr, np.ndarray):
+                    yolo_gate.warmup(warmup_bgr)
+                print(f"腕部 YOLO-Seg 门控就绪 / Wrist YOLO-Seg gate ready "
+                      f"(device={yolo_gate.device}, imgsz={yolo_gate.imgsz}, conf={yolo_gate.conf:g})")
         arm = SO101ServoBus(cfg, kin, motion_logger=motion_log)
         arm.connect()
         cleanup.callback(arm.disconnect)
@@ -946,10 +959,12 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
             raise RuntimeError("M2.2 only requires a verified, already-held blue cube")
         arm.configure_servo_mode(cfg["motion"]["acceleration"], preserve_gripper_goal=args.m22_only)
         cleanup.callback(live.cleanup)
-        pick = None if wrist is None else _run_pick(cfg, kin, live, gemini, wrist)
+        pick = None if wrist is None else _run_pick(cfg, kin, live, gemini, wrist, yolo_gate)
         if args.pick_only:
             live.completed = True
             return 0
+        if yolo_gate is not None:
+            yolo_gate.close()
         if wrist is not None:
             wrist.close()
         return _run_stack(cfg, kin, live, gemini, pick)
