@@ -108,6 +108,30 @@ class TimingTest(unittest.TestCase):
         self.assertEqual(review.update(.132, .132, np.zeros(2), 0.), "hold")
         self.assertEqual(review.update(.165, .165, np.zeros(2), 0.), "pass")
 
+    def test_sustained_speed_requires_adjacent_fast_steps(self):
+        review = SpeedReview(self.cfg["state_machine"])
+        review.seed(0., np.zeros(2))
+        # 中间反向低速，第三步与首步同向也不能回抬。
+        for t, x, speed in ((.03, .9, 30.), (.06, .45, 15.), (.09, 1.35, 30.)):
+            self.assertEqual(review.update(t, t, np.array([x, 0.]), speed), "hold")
+        self.assertAlmostEqual(review.trend, 7.5)
+        for t in (.12, .15):
+            verdict = review.update(t, t, np.array([1.35, 0.]), 0.)
+        self.assertEqual(verdict, "pass")
+        self.assertEqual(review.last_reason, "resumed")
+
+    def test_consecutive_speed_uses_latest_direction_and_ignores_cache(self):
+        # 用四帧窗口隔离方向确认分支。反向后连续两步向左，期间缓存不算新帧。
+        cfg = deepcopy(self.cfg["state_machine"])
+        cfg["descent_speed_review"]["window_frames"] = 4
+        review = SpeedReview(cfg)
+        review.seed(0., np.zeros(2))
+        for now, stamp, x in ((.03, .03, .9), (.06, .06, 0.), (.08, .06, 0.)):
+            self.assertEqual(review.update(now, stamp, np.array([x, 0.]), 30.), "hold")
+        self.assertEqual(review.update(.09, .09, np.array([-.9, 0.]), 30.), "retreat")
+        self.assertLess(review.trend, review.limit)
+        self.assertEqual(review.last_reason, "confirmed_sustained_speed")
+
     def test_different_clocks_and_pressure_are_reproducible(self):
         opts = dict(seed=7, latency=.081, jitter=.3, quantize=True, bias_deg=.04)
         def run():
@@ -237,6 +261,35 @@ class TimingTest(unittest.TestCase):
                 path.write_text(json.dumps(broken), encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, "descent_speed_review"):
                     load_config(path)
+
+    def test_pregrasp_waits_for_new_trend_and_full_dwell_after_velocity_loss(self):
+        q = self.kin.topdown_ik(np.array([227., -17., 62.6]), 25., None, seed=np.array(self.cfg["home_deg"]))
+        point = np.r_[self.kin.forward_tcp(q)[:2, 3], 37.6]
+        frame = render_top(self.kin, q, point, self.cfg["image_size"])
+        tracker = WristBlueTracker(self.cfg, self.kin, yolo_gate=False)
+        ext = ExternalCubeEstimate(point, point[2], 1700, .98, .98, (0, 0, 45, 45), 1.)
+        machine = _pick_machine(self.cfg, self.kin, self.kin.bounds, False)
+        machine.state = State.IBVS_DESCENT
+        machine.z_top_mm, machine._descent_z = point[2], 62.6
+        machine._descent_anchor, machine._descent_external = point[:2], point
+        machine._last_descent_velocity_s = .97
+        machine.speed_review.seed(.97, point[:2])
+        # 首张仅重建差分基线。1.06 到 1.20 的间隔超过稳定期，但只有两个有效样本。
+        for t in (1., 1.06, 1.10, 1.14, 1.18, 1.20, 1.24, 1.30, 1.36, 1.38):
+            if t not in (1.10, 1.14, 1.18):
+                obs = tracker.observe(frame, t, q, np.zeros(5), point[2])
+            action = machine.step(t, q, np.zeros(5), obs, replace(ext, timestamp_s=t))
+            if t == 1.:
+                self.assertEqual(action.kind, ActionType.HOLD)
+            elif t < 1.38:
+                self.assertEqual(action.kind, ActionType.STREAM_JOINTS)
+            if t == 1.20:
+                self.assertIsNone(machine.speed_review.trend)
+                self.assertIsNone(machine._stable_since)
+            if t == 1.24:
+                self.assertAlmostEqual(machine._stable_since, t)
+        self.assertEqual(action.kind, ActionType.EXECUTE_GRASP)
+        self.assertAlmostEqual(machine.last_speed_review.trend, 0.)
 
     def test_final_ready_requires_trend_speed_settled(self):
         q = self.kin.topdown_ik(np.array([227., -17., 62.6]), 25., None, seed=np.array(self.cfg["home_deg"]))

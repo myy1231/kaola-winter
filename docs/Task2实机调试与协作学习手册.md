@@ -210,9 +210,9 @@ flowchart TD
 
 ### 2.3 为什么降到一半会弹回悬停？（`IBVS_DESCENT` 与滞回门限）
 
-2026-12-20 更新。进入 `IBVS_DESCENT` 后，手臂以上限 `24 mm/s` 缓降，单次最多推进 `0.8 mm`（默认 30 Hz），实际反馈较慢时不追赶丢失的步数。XY 误差接近 `3 mm` 时逐渐减速至暂停推进，优先对中。到达顶面上方 `25 mm` 后，程序检查高度、对中、瞬时目标速度、关节速度和俯角容差。三帧趋势可用时也会检查趋势速度。
+2026-12-20 更新。进入 `IBVS_DESCENT` 后，手臂以上限 `24 mm/s` 缓降，单次最多推进 `0.8 mm`（默认 30 Hz），实际反馈较慢时不追赶丢失的步数。XY 误差接近 `3 mm` 时逐渐减速至暂停推进，优先对中。到达顶面上方 `25 mm` 后，程序检查高度、对中、瞬时目标速度、关节速度和俯角容差。默认启用联合复核时，瞬时速度和三帧趋势速度都必须有效且不超过 `10 mm/s`。上述条件连续满足 `0.13 s` 才授权 `FINAL_GRASP`。
 
-**已知问题（2026-12-20，`452a3df`）**　断帧后尚未恢复三帧趋势时，程序仍可能授权下探。看到 `speed_trend_mm_s=null` 时不能按零速度解读。换态也会清空趋势，应结合前序样本、帧时间和 `state.reason` 排查。见[复现条件](Task2腕部时序与缓降对照.md#p0-review)。
+**断帧后检查下探授权**　`speed_trend_mm_s=null` 表示缺少趋势。恢复瞬时测速后可继续对中和缓降，预抓稳定计时须等趋势重建后重新开始。重复使用缓存帧不能补齐拟合窗口。默认配置下，进入 `FINAL_GRASP` 当帧应能查到达标的趋势值。旧版 `452a3df` 的缺陷及新旧对照见[时序记录](Task2腕部时序与缓降对照.md#p0-review)。
 
 [状态机的 `_descent_fault`](../task2_visual_servoing/control/m21_state_machine.py) 逐帧检查以下情况，终端和 `motion.jsonl` 的 `state.reason` 会显示最先触发的一项。
 
@@ -227,9 +227,10 @@ flowchart TD
 
 **区分超速、暂停复核、冻结与测速缺失**　腕部相机与编码器时间标定已完成并更新至 `0.056 s`；瞬时+三帧联合测速与缓降暂停复核（`state_machine.descent_speed_review`）及双层画面冻结防护现已默认启用（详见[腕部时序与缓降对照](Task2腕部时序与缓降对照.md)）：
 - 仅速度初次超 `25.0 mm/s` 且其他硬保护（`7.5 mm` 推移、`5.0 mm` 对准、`6.0°` 偏航、遮挡、时效与边界）均通过时，状态机立刻输出 `HOLD  Confirming wrist speed` 原位停止下行并保留下降起始锚点；
-- 在后续独立新帧中，若瞬时与三帧拟合趋势同时回落至 `<= 10.0 mm/s`，则从当前实测高度恢复缓降（不追赶暂停前欠下的下降行程）；若三帧趋势 `> 25.0 mm/s`（且瞬时 `> 10.0 mm/s`）、复核期间再次超 `25.0 mm/s` 且与首次触发步方向相近（夹角余弦大于 0.3，即使中间有反向低速帧也可触发）或超过 `0.25 s` 未稳定，则以 `wrist speed confirmed ...` 或 `wrist speed review expired ...` 中断并按高度保持或回抬；
+- 在后续独立新帧中，瞬时与三帧趋势都回落到 `10 mm/s` 以内时，从当前实测高度恢复缓降。
+- 复核时有两种情况会确认运动。一种是趋势 `> 25 mm/s` 且瞬时 `> 10 mm/s`。另一种是相邻两次新观测的瞬时速度均 `> 25 mm/s` 且位移方向相近（夹角余弦大于 0.3）。任一未超速步都会打断方向判定的连续性。确认运动或达到 `0.25 s` 仍未稳定时，中断缓降并按高度保持或回抬。
 - 画面冻结防护分两层：① `WristCameraStream` 默认过滤逐像素完全重复的驱动/ffmpeg 补帧（不刷新时间戳，计数记入 `motion.jsonl` 的 `wrist_duplicates`）；② `WristBlueTracker` 在相机 3D 位移 `>= 1.5 mm` 或旋转 `>= 0.5°` 且全帧内容零变化时拦截并记 `wrist_velocity_status="frozen_frame"`。
-- 排错时在 `motion.jsonl` 中按 `sample_id` 对照 `descent` 的 `speed_mm_s`、`wrist_dt_s`、`wrist_duplicates`、`wrist_velocity_status` 与 `pick_decision` 的 `speed_trend_mm_s`、`speed_review`。当前换态时会先重置复核器，确认回退或超时当帧可能只记录 `idle`。核对同一轮 `state.reason` 中的 `wrist speed confirmed` 或 `wrist speed review expired`。`wrist velocity unavailable` 仍表示无法测速，按下文处理。
+- 排错时在 `motion.jsonl` 中按 `sample_id` 对照 `descent` 的 `speed_mm_s`、`wrist_dt_s`、`wrist_duplicates`、`wrist_velocity_status` 与 `pick_decision` 的 `speed_trend_mm_s`、`speed_review`。换态当帧保留复核状态和趋势。`speed_review_verdict` 为复核结论，`speed_review_reason` 说明原因。`confirmed_motion` 表示趋势与瞬时速度联合确认，`confirmed_sustained_speed` 表示相邻两步同向超速，`review_timeout` 表示超时。实际动作按 `action` 判断。旧日志缺少这两项时结合 `state.reason` 排查。`wrist velocity unavailable` 仍表示无法测速，按下文处理。
 
 **腕部测速短暂中断**　当前帧须在 `130 ms` 内，写前再次检查。两帧能否测速由帧时间戳之差决定，允许间隔为 `0 < dt ≤ 150 ms`。上一帧在读取关节反馈时已超过 `130 ms`，仍可能与新帧构成有效的测速样本。上一帧只供差分和跟踪使用，不能单独作为过期的控制输入。
 

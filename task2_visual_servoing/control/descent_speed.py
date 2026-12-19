@@ -3,8 +3,19 @@
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import dataclass
 
 import numpy as np
+
+
+@dataclass(frozen=True)
+class SpeedReviewResult:
+    """当前控制周期的复核结果，独立于换态时清空的测速窗口。"""
+
+    status: str = "idle"
+    trend: float | None = None
+    verdict: str | None = None
+    reason: str | None = None
 
 
 class SpeedReview:
@@ -26,11 +37,11 @@ class SpeedReview:
         self.last_instant: float | None = None
         self.last_verdict: str = "idle"
         self.last_reason: str = ""
-        self._trigger_step: np.ndarray | None = None
+        self._last_fast_step: np.ndarray | None = None
 
     def reset(self) -> None:
         self.samples.clear()
-        self.pending_since = self.trend = self.last_instant = self._trigger_step = None
+        self.pending_since = self.trend = self.last_instant = self._last_fast_step = None
         self.last_verdict = "idle"
         self.last_reason = ""
 
@@ -75,6 +86,9 @@ class SpeedReview:
             return "pending"
         return "idle"
 
+    def snapshot(self) -> SpeedReviewResult:
+        return SpeedReviewResult(self.status_name(), self.trend, self.last_verdict, self.last_reason)
+
     def update(self, now: float, stamp: float, xy: np.ndarray, speed: float | None) -> str:
         """返回 pass、hold 或 retreat。调用方须先检查位置、时效、速度有效性等硬保护。"""
         if self.pending_since is not None and now - self.pending_since >= self.timeout:
@@ -99,7 +113,9 @@ class SpeedReview:
             return "hold"
 
         self.last_instant = float(speed)
-        step_vec = None if prev_xy is None else xy_arr - prev_xy
+        # 只比较相邻新帧的超速位移。缓存帧不推进，中间任一未超速步都打断连续性。
+        previous_fast_step = self._last_fast_step
+        self._last_fast_step = xy_arr - prev_xy if speed > self.limit and prev_xy is not None else None
         self.fit(stamp, xy_arr)
 
         if self.pending_since is None:
@@ -109,7 +125,6 @@ class SpeedReview:
                 return "pass"
             # 初次超限先保持。瞬时值和拟合值共享最新样本，不能作为两份证据。
             self.pending_since = now
-            self._trigger_step = step_vec
             self.last_verdict = "hold"
             self.last_reason = "speed_spike_hold"
             return "hold"
@@ -119,13 +134,12 @@ class SpeedReview:
             self.last_verdict = "retreat"
             self.last_reason = "confirmed_motion"
             return "retreat"
-        if speed > self.limit and self._same_direction(self._trigger_step, step_vec):
+        if self._same_direction(previous_fast_step, self._last_fast_step):
             self.last_verdict = "retreat"
             self.last_reason = "confirmed_sustained_speed"
             return "retreat"
         if speed <= self.resume_speed and self.trend is not None and self.trend <= self.resume_speed:
             self.pending_since = None
-            self._trigger_step = None
             self.last_verdict = "pass"
             self.last_reason = "resumed"
             return "pass"

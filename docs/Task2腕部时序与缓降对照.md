@@ -66,7 +66,7 @@ log=outputs/task2-so101-runs/run-20261220-012226-1ZiUjF/motion.jsonl
 
 **保留联合方案作离线候选（历史阶段）。** 实测时序下慢移至首次停止已达 174 ms，确认回退时真实水平误差可达 6.998 mm，观测对应过去的姿态。冻结重打时间戳仍可绕过时效判定，固定 30 Hz 时冻结期间甚至写了 11 次。
 
-## 2026-12-20 冻结双层防护、联合测速暂停确认正式启用与耗时模拟
+## 2026-12-20 冻结双层防护、联合测速暂停确认正式启用与耗时模拟（`452a3df`）
 
 针对上述两项上线阻塞，完成以下加固并正式在默认配置 `task2_visual_servoing/config/task2.json` 中启用 `state_machine.descent_speed_review`（离线已全量验证，待受监护实机复测）：
 
@@ -97,10 +97,28 @@ log=outputs/task2-so101-runs/run-20261220-012226-1ZiUjF/motion.jsonl
 
 **固定棋盘格独立复算**　沿用 `session-20261220-021457` 三轮和 56 ms 补偿。用 `analyze_trial` 的 `static_board_pose.T_base_board` 和原始 `valid_mask` 调用 `evaluate_static_stability`，这次包含静止段，以免运动筛选在复核中截断序列。得到 847 个有编码器插值支持的位置，轮内共 844 次测速。每轮用第一个位置初始化 [SpeedReview](../task2_visual_servoing/control/descent_speed.py)，按相邻基座 XY 位移除以接收间隔计算瞬时速度，`now=stamp=t_vis`，遇 `retreat` 用当帧重新初始化。21 次暂停中 20 次恢复，1 次误判持续移动。第 1 轮相邻两步分别间隔 20.84 和 29.79 ms，第二步瞬时 23.31 mm/s、趋势 27.96 mm/s，满足 `confirmed_motion`。此处只回放测速决策，机械臂按原采集轨迹运动，不随暂停改变。上文 676 次仅统计运动段。两者均不能推算蓝块抓取成功率。
 
-**离线复现的待修项**　使用默认 `_pick_machine` 和 [状态机](../task2_visual_servoing/control/m21_state_machine.py) 的 `step()`，按 `tests/test_ibvs_timing.py` 构造已对中缓降，俯角 25°、目标顶高 37.6 mm、外置目标持续有效、关节速度为零。
+**旧版本离线复现（[修复见下文](#p0-fixes)）**　使用默认 `_pick_machine` 和 [状态机](../task2_visual_servoing/control/m21_state_machine.py) 的 `step()`，按 `tests/test_ibvs_timing.py` 构造已对中缓降，俯角 25°、目标顶高 37.6 mm、外置目标持续有效、关节速度为零。
 
 1. **缺少趋势仍授权下探。** TCP 设为 `[227, -17, 62.6] mm`，上次有效测速在 0.97 s。用 `render_top` 合成静止目标并依次在 1.00、1.06、1.20 s 提供新图，首张重建测速，1.10、1.14、1.18 s 沿用 1.06 s 观测。首张无速度导致复核窗口重置，后两张间隔 140 ms，满足 150 ms 差分上限且超过 130 ms 稳定期。`trend_ok` 放行 `None`，1.20 s 返回 `EXECUTE_GRASP`。应验证启用复核时，在趋势有效且稳定前不能授权。
 2. **非连续超速仍可触发回抬。** TCP Z 改为 90 mm，从锚点起每 30 ms 依次给腕部 X 偏移 `0 → 0.90 → 0.45 → 1.35 mm`，保持其他观测有效。瞬时速度大小为 `30 → 15 → 30 mm/s`，中间反向。末帧趋势仅 7.5 mm/s，程序仍从 `HOLD` 转为 `Descent retreat`。复核期的方向比较对象一直是首次超限步。需核对连续性并保留真实推移的快速拦截。
 3. **终态日志丢失。** 上例以及首次超限后一直以 15 mm/s 同向移动至复核超时的用例中，`_transition()` 先清空复核器，实机入口随后读取到 `idle` 和空趋势。排查时优先看 `state.reason`，后续应保留换态前的判据。
 
-本轮未改控制代码。现有单测分组复跑通过（时序、标定和 M2.1 共 96 项，其余 130 项），以上边界用例另行离线复现。先补上述边界回归，再核对静止蓝块、慢移和同步记录的受监护实机结果。
+当时仅做复核，未改控制代码。原单测分组复跑通过（时序、标定和 M2.1 共 96 项，其余 130 项），以上边界用例另行离线复现。
+
+<a id="p0-fixes"></a>
+
+## 2026-12-20 三项边界修复与离线回归
+
+基于 `7711a4d` 的复现记录，沿用 56 ms 补偿与原门限。用 [时序测试](../task2_visual_servoing/tests/test_ibvs_timing.py) 和 [M2.1 测试](../task2_visual_servoing/tests/test_m21_ibvs.py) 复现旧行为后验证修复。
+
+1. 启用复核时，预抓处的趋势必须为有限值且不超过 `settle_speed_mm_s`，缺失则清零稳定计时。上例 1.20 s 只有两个样本，仍对中。1.24 s 趋势重建才开始计时，1.36 s 仍不下探，1.38 s 才授权。显式关闭复核的离线对照保持原行为。
+2. 每次新帧只记住当前瞬时超速位移。未超速即打断连续性，重复时间戳不推进，反向超速用新方向重新比较。上例 `30 → 15 → 30 mm/s` 保持，接着两帧静止后恢复。另用四帧窗口隔离方向判据，反向后连续两步向左超速仍会确认。趋势与瞬时联合确认、250 ms 超时和位置保护独立生效。
+3. `M21StateMachine.last_speed_review` 保存当次 `step()` 的不可变结果。实机入口 `pick_decision` 保留 `speed_review` 和 `speed_trend_mm_s`，新增 `speed_review_verdict`（`pass/hold/retreat`）与 `speed_review_reason`。本周期未复核则新增字段为 `null`。超时先于拟合判定，故 `expired` 的趋势取自超时前最后一个窗口。用模拟设备调用 `_run_pick`，确认运动和超时换态当帧分别记录 `confirmed`（30 mm/s）与 `expired`（15 mm/s），下一周期均回到 `idle`、空趋势。复核结论 `retreat` 表示中断缓降，实际保持还是回抬取决于高度。
+
+**方向判据补充检查**　离线临时设窗口为 7 帧，用 4 步序列隔离方向判据。起点为零，每步 30 ms，从 `(±30,0)、(0,±30)、(20,20)、(±15,0)、(25,0)、(0,0)` 共 9 个 XY 速度（mm/s）任选一个。未退出时额外插入一次同时间戳的缓存观测。6,561 组结果与相邻两步都大于 25 mm/s 且夹角余弦大于 0.3 的条件一致，1,807 组确认、4,498 组保持、256 组通过。默认仍为三帧。
+
+**验证范围**　按上面的 `012226` 命令加 `--compute-ms 25 --write-ms 8` 重跑 10 场景 × 3 策略，结果与修复前保存的 JSON 一致。这批场景的输出指标未反映上述差异，新旧行为由单独的边界回归测试区分。5 个历史超速点均先暂停。单帧偏移保持 118.7 ms 后恢复，慢移与快推分别在 199.0 和 82.1 ms 首次停止下行。
+
+按上一节全程棋盘格方法重算，844 次测速中 21 次暂停，20 次恢复。第 1 轮仍有 1 次 `confirmed_motion` 误判，走的是独立的趋势与瞬时联合判据。未放宽保护阈值。实机仍需核对静止蓝块、慢移保护与同步日志。
+
+**回归命令**　在仓库根目录用 `.venv-arm/bin/python -m unittest discover -s task2_visual_servoing/tests -t .` 通过 230/230 项。用同一解释器运行 `-m task2_visual_servoing.scripts.test_ibvs_sim_offline`（4/4）和 `-m task2_visual_servoing.scripts.test_task2_pbvs_sim_offline --scenario full_m21_to_m22_vertical_grasp`（完成叠放并回 Home），各自用 `--output` 写入独立临时文件。`-m task2_visual_servoing.scripts.run_task2_pick_stack --dry-run` 和追加 `--pick-only` 的预检均通过。未操作实机。

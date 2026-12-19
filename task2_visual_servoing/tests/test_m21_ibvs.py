@@ -958,7 +958,9 @@ class M21Test(unittest.TestCase):
                 self.assertIsNone(machine.controller._cmd_ref_q)
                 self.assertEqual(machine.step(.22, q, np.zeros(5), replace(obs, timestamp_s=.22), ext).kind,
                                  ActionType.STREAM_JOINTS)
-                self.assertEqual(machine._stable_since, .22)
+                # 瞬时测速恢复可继续对中，但三帧窗口尚未重建，不能累计下探稳定期。
+                self.assertIsNone(machine.speed_review.trend)
+                self.assertIsNone(machine._stable_since)
                 for t, expected in ((.28, ActionType.HOLD), (.34, ActionType.SMOOTH_MOVE)):
                     action = machine.step(t, q, np.zeros(5), replace(cold, timestamp_s=t), replace(ext, timestamp_s=t))
                     self.assertEqual(action.kind, expected)
@@ -980,6 +982,60 @@ class M21Test(unittest.TestCase):
             self.assertEqual(records[-1]["failed"], 0)
             with self.assertRaises(FileExistsError):
                 _WristFrames(directory, records.append)
+
+    def test_pick_decision_retains_speed_review_only_for_transition_sample(self):
+        from task2_visual_servoing.scripts import run_task2_pick_stack as runner
+
+        q = self.kin.topdown_ik(np.array([227., -17., 102.6]), 25., None, seed=np.array(self.cfg["home_deg"]))
+        point = np.r_[self.kin.forward_tcp(q)[:2, 3], 37.6]
+        obs = replace(self.observe(q, point), orientation_valid=True, velocity_valid=True)
+        cube = ExternalCubeEstimate(point, point[2], 1300, .9, .9, (0, 0, 35, 35), 1.)
+        for status, reason, speeds in (("confirmed", "confirmed_motion", [30., 30.]),
+                                       ("expired", "review_timeout", [30.] + [15.] * 5)):
+            with self.subTest(status=status):
+                machine = runner._pick_machine(self.cfg, self.kin, self.kin.bounds, False)
+                machine.state = State.IBVS_DESCENT
+                machine.z_top_mm, machine._descent_z = point[2], 102.6
+                machine._descent_anchor, machine._descent_external = point[:2], point
+                machine.speed_review.seed(1.02, point[:2])
+                clock = SimpleNamespace(now=1., sleep=lambda _: None)
+                clock.monotonic = lambda: clock.now
+                arm, wrist, gemini, tracker, records = MagicMock(), MagicMock(), MagicMock(), MagicMock(), []
+                arm.motor_snapshot.return_value = np.r_[q, 45.], {}
+                tracker.velocity_status = "valid"
+                live = SimpleNamespace(arm=arm, bounds=self.kin.bounds, poll=lambda: False,
+                                       args=runner._arguments(["--pick-only"]), motion_log=records.append)
+                # 第一步 30 ms，其后 50 ms，超时时位移 4.65 mm，避免先触发 5 mm 对准保护。
+                # 换态后再走一个跟踪周期，验证终态不会污染下一次决策。
+                def read(_):
+                    i = wrist.read_latest.call_count
+                    if i > len(speeds) + 1:
+                        raise StopIteration
+                    clock.now = 1. + .05 * i
+                    tracker.observe.return_value = replace(
+                        obs, timestamp_s=clock.now, target_speed_mm_s=(speeds + [0.])[i-1],
+                        center_base_mm=point + [.03 * speeds[0] + .05 * sum(speeds[1:i]), 0., 0.])
+                    gemini.get_latest_cube.return_value = replace(cube, timestamp_s=clock.now)
+                    return SimpleNamespace(bgr=None, timestamp_s=clock.now, seq=i)
+
+                wrist.read_latest.side_effect = read
+                with (patch.object(runner, "time", clock), patch.object(runner, "_pick_machine", return_value=machine),
+                      patch.object(runner, "WristBlueTracker", return_value=tracker), redirect_stdout(io.StringIO()),
+                      self.assertRaises(StopIteration)):
+                    runner._run_pick(self.cfg, self.kin, live, gemini, wrist)
+                decisions = [r for r in records if r["event"] == "pick_decision"]
+                self.assertEqual(decisions[0]["speed_review"], "pending")
+                terminal = decisions[-2]
+                self.assertEqual(terminal["state"], "IBVS_TRACK")
+                self.assertEqual(terminal["sample_id"], len(speeds))
+                self.assertEqual(terminal["speed_review"], status)
+                self.assertEqual(terminal["speed_trend_mm_s"], speeds[-1])
+                self.assertEqual(terminal["speed_review_reason"], reason)
+                self.assertEqual(terminal["speed_review_verdict"], "retreat")
+                self.assertEqual(decisions[-1]["speed_review"], "idle")
+                self.assertIsNone(decisions[-1]["speed_trend_mm_s"])
+                self.assertIsNone(decisions[-1]["speed_review_reason"])
+                json.dumps(records, allow_nan=False)
 
     def test_pick_descent_wrist_timing_and_write_veto(self):
         from task2_visual_servoing.scripts import run_task2_pick_stack as runner
@@ -1267,10 +1323,12 @@ class M21Test(unittest.TestCase):
         ext = ExternalCubeEstimate(point, 60, 1300, 0.9, 0.9, (0, 0, 35, 35), 0.0)
         self.assertEqual(machine._hover_z(), 125.0)
         action = None
-        for now in [0.0, 0.05, 0.10, 0.15, 0.20]:
+        # 第三帧才有趋势，从 0.10 s 开始累计 0.13 s 稳定期。
+        for now in [0.0, 0.05, 0.10, 0.15, 0.20, 0.25]:
             action = machine.step(now, q, np.zeros(5), replace(obs, timestamp_s=now),
                                   replace(ext, timestamp_s=now))
             if action.kind is ActionType.EXECUTE_GRASP:
+                self.assertEqual(now, 0.25)
                 break
             self.assertGreaterEqual(self.kin.forward_tcp(action.q_deg)[2, 3], 85.0 - 1e-6)
         self.assertEqual(action.kind, ActionType.EXECUTE_GRASP)

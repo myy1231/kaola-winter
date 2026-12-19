@@ -19,7 +19,7 @@ import cv2
 import numpy as np
 
 from ..config.loader import load_config
-from ..control.descent_speed import SpeedReview
+from ..control.descent_speed import SpeedReviewResult
 from ..control.ibvs_controller import StackedIBVSController
 from ..control.m21_state_machine import ActionType as PickAction, M21StateMachine
 from ..control.m21_state_machine import State as PickState
@@ -465,13 +465,15 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             })
         action = machine.step(now, pose[:5], qdot, wrist_obs, ext)
         if log is not None:
-            raw_review = getattr(machine, "speed_review", None)
-            review = raw_review if isinstance(raw_review, SpeedReview) else None
+            raw_review = getattr(machine, "last_speed_review", None)
+            review = raw_review if isinstance(raw_review, SpeedReviewResult) else None
             log({"event": "pick_decision", "phase": "M2.1", "sample_id": sample_id,
                  "decision_s": time.monotonic(), "state": machine.state.name,
                  "action": action.kind.name, "reason": action.reason,
                  "speed_trend_mm_s": None if review is None or review.trend is None else round(review.trend, 2),
-                 "speed_review": None if review is None else review.status_name()})
+                 "speed_review": None if review is None else review.status,
+                 "speed_review_verdict": None if review is None else review.verdict,
+                 "speed_review_reason": None if review is None else review.reason})
         if machine.state != previous_state:
             _report_state(live, "M2.1", machine)
             previous_state = machine.state

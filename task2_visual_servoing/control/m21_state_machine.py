@@ -12,7 +12,7 @@ from ..core.kinematics import SO101Kinematics
 from ..core.servo_bus import ARM_STEP_CEILING_DEG
 from ..perception.gemini305_rgbd import ExternalCubeEstimate
 from ..perception.wrist_tracker import WristObservation
-from .descent_speed import SpeedReview
+from .descent_speed import SpeedReview, SpeedReviewResult
 from .ibvs_controller import StackedIBVSController
 
 
@@ -85,6 +85,7 @@ class M21StateMachine:
         self.speed_review: SpeedReview | None = (
             SpeedReview(self.cfg) if review_cfg.get("enabled", True) else None
         )
+        self.last_speed_review: SpeedReviewResult | None = None
         self._descent_anchor = None
         self._descent_external = None
         self._descent_z = None
@@ -372,6 +373,7 @@ class M21StateMachine:
         和 rad/s。两路观测可缺失，平滑运动或抓取须回报完成后才发下一条动作。
         """
         now = now_s
+        self.last_speed_review = SpeedReviewResult() if self.speed_review is not None else None
         if self.state == State.DONE:
             return StateAction(ActionType.DONE)
         if self.state == State.ABORTED:
@@ -463,6 +465,8 @@ class M21StateMachine:
                 if fault is None:
                     pending = review.pending_since is not None
                     verdict = review.update(now, obs.timestamp_s, obs.center_base_mm[:2], obs.target_speed_mm_s)
+                    # 本轮可能切回跟踪或进入最终下探，换态清窗前保留实际判据。
+                    self.last_speed_review = review.snapshot()
                     if verdict == "hold":
                         self._stable_since = None
                         self.controller.reset()
@@ -520,7 +524,9 @@ class M21StateMachine:
             self._descent_z = max(pregrasp_z, max(self._descent_z, tcp[2]) - speed * dt)
             ff = -min(speed, self.controller.cfg["lambda_z"] * max(tcp[2] - pregrasp_z, 0.0)) * 0.001
             # 切入盲区前须在预抓高度对准，且目标（瞬时与趋势）和机械臂都已稳定。
-            trend_ok = review is None or review.trend is None or review.trend <= cfg["settle_speed_mm_s"]
+            trend_ok = review is None or (
+                review.trend is not None and np.isfinite(review.trend) and review.trend <= cfg["settle_speed_mm_s"]
+            )
             final_ready = (abs(tcp[2] - pregrasp_z) <= 0.8 and error <= cfg["settle_xy_mm"]
                            and obs.velocity_valid and obs.target_speed_mm_s <= cfg["settle_speed_mm_s"]
                            and trend_ok
