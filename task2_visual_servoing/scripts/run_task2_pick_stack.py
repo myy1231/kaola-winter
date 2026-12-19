@@ -300,7 +300,23 @@ def _sample_q(history: deque, stamp: float) -> tuple[np.ndarray, np.ndarray]:
 
 def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305Stream,
               wrist: WristCameraStream, yolo_gate: YoloBlueGate | None = None) -> M21StateMachine:
-    machine = _pick_machine(cfg, kin, live.bounds, live.args.track_only, live.poll)
+    last_plan_sample = -np.inf
+
+    def poll_planning() -> None:
+        nonlocal last_plan_sample
+        # 多段下探和抬升 IK 可能耗时超过 FK 遮罩有效期。只读实测反馈更新监听器，
+        # 仍由下探守卫复核最新目标和实测通道，禁止以规划角或旧缓存续期。
+        live.poll()
+        now = time.monotonic()
+        if now - last_plan_sample >= cfg["gemini305"]["robot_pose_max_age_s"] / 3:
+            try:
+                live.arm.motor_snapshot()
+            except ValueError as error:
+                # 规划器把 ValueError 视作 IK 不可达并尝试下一个俯角，反馈异常必须停止。
+                raise RuntimeError("Invalid arm feedback during grasp planning") from error
+            last_plan_sample = now
+
+    machine = _pick_machine(cfg, kin, live.bounds, live.args.track_only, poll_planning)
     tracker = WristBlueTracker(cfg, kin) if yolo_gate is None else WristBlueTracker(cfg, kin, yolo_gate=yolo_gate)
     settings = cfg["state_machine"]
     history = deque(maxlen=14)
@@ -341,6 +357,19 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
         cycle = time.monotonic()
         live.poll()
         now, pose, qdot, wrist_obs, ext = observe(period * .65)
+        if machine.state == PickState.IBVS_DESCENT and getattr(live, "motion_log", None) is not None:
+            # 记录决策所用的原始观测，包含被时效或置信度门限拒绝的帧。
+            live.motion_log({
+                "event": "descent", "phase": "M2.1",
+                "tcp_mm": kin.forward_tcp(pose[:5])[:3, 3].round(3).tolist(),
+                "wrist_mm": None if wrist_obs is None else wrist_obs.center_base_mm.round(3).tolist(),
+                "wrist_age_s": None if wrist_obs is None else round(now - wrist_obs.timestamp_s, 4),
+                "speed_mm_s": None if wrist_obs is None or not wrist_obs.velocity_valid
+                else round(wrist_obs.target_speed_mm_s, 2),
+                "gemini_mm": None if ext is None else ext.center_xyz_base_mm.round(3).tolist(),
+                "gemini_age_s": None if ext is None or ext.timestamp_s is None else round(now - ext.timestamp_s, 4),
+                "confidence": None if ext is None else round(ext.confidence, 3),
+            })
         action = machine.step(now, pose[:5], qdot, wrist_obs, ext)
         if machine.state != previous_state:
             _report_state(live, "M2.1", machine)
@@ -348,25 +377,33 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
         if action.kind != PickAction.HOLD:
             last_hold_reason = None
         if action.kind == PickAction.STREAM_JOINTS:
+            stream_fault = ""
+
             def stream_observation_expired() -> bool:
+                nonlocal stream_fault
                 t = time.monotonic()
                 if wrist_obs is None or not 0 <= t-wrist_obs.timestamp_s <= settings["wrist_max_age_s"]:
+                    stream_fault = "wrist observation expired before stream write"
                     return True
                 if machine.state != PickState.IBVS_DESCENT or gemini is None:
                     return False
                 if (ext is None or ext.timestamp_s is None
                         or not 0 <= t-ext.timestamp_s <= settings["external_max_age_s"]):
+                    stream_fault = "Gemini observation expired before stream write"
                     return True
                 latest = gemini.get_latest_cube()
                 if latest is None:
+                    stream_fault = "Gemini target lost before stream write"
                     return True
                 if latest is not ext:
                     source = machine._external(t, latest)
                     if source is None or source.timestamp_s is None:
+                        stream_fault = "Gemini estimate invalid before stream write"
                         return True
                     anchor = getattr(machine, "_descent_external", None)
                     if (isinstance(anchor, np.ndarray)
                             and np.linalg.norm(source.center_xyz_base_mm - anchor) > settings["push_shift_mm"]):
+                        stream_fault = "Gemini XYZ shift over limit before stream write"
                         return True
                 return False
 
@@ -379,11 +416,13 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                                               z_dir="hold",
                                               max_step_deg=action.max_step_deg,
                                               before_write_cancel=stream_observation_expired)
-                except MotionCanceled:
+                except MotionCanceled as error:
+                    stream_fault = stream_fault or str(error)
                     holding_stationary = True
                 else:
                     holding_stationary = False
             if holding_stationary:
+                _report_hold(live, "M2.1", machine.state.name, stream_fault)
                 tracker.reset()
                 history.clear()
                 obs = None

@@ -150,7 +150,22 @@ class StackedIBVSController:
                     -cfg["lambda_tilt"] * (tilt - np.deg2rad(tilt_des_deg)), yaw_dot]
         # 阻尼限制近奇异姿态的速度放大，各轴再等比限速以保留求解方向。
         weighted = J.T * self.weight
-        velocity = np.linalg.solve(weighted @ J + cfg["damping"] ** 2 * np.eye(5), weighted @ rhs)
+        regularizer = cfg["damping"] ** 2 * np.eye(5)
+        velocity = np.linalg.solve(weighted @ J + regularizer, weighted @ rhs)
+        if descent and self._cmd_ref_q is not None:
+            # 远伸时 F2 常已顶到抗重力预紧上限。单独裁掉 F2 会让肘腕仍按
+            # 肩部可继续上抬的假设运动，导致 TCP 横漂。固定 F2 后重解其余四轴。
+            room_deg = max(0., self._cmd_ref_q[1] - q_deg[1] + IBVS_REF_LEAD_LIMIT_DEG)
+            shoulder_min = -np.deg2rad(room_deg) / dt
+            if velocity[1] < shoulder_min:
+                velocity[1] = shoulder_min
+                free = [0, 2, 3, 4]
+                # 仍以 25° 为目标，限位时优先保持对中和高度，容差外恢复完整俯角权重。
+                if abs(np.rad2deg(tilt) - tilt_des_deg) < self.kin.tilt_tol_deg:
+                    weighted[:, 3] *= 0.25
+                residual = rhs - J[:, 1] * shoulder_min
+                velocity[free] = np.linalg.solve(
+                    weighted[free] @ J[:, free] + regularizer[np.ix_(free, free)], weighted[free] @ residual)
         speed = np.deg2rad(cfg["descent_speed_deg_s"] if descent else cfg["track_speed_deg_s"])
         velocity *= min(1.0, speed / max(np.max(abs(velocity)), 1e-12))
         accel_step = np.deg2rad(cfg["max_accel_deg_s2"]) * dt

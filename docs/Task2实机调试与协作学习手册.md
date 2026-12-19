@@ -210,14 +210,22 @@ flowchart TD
 
 ### 2.3 为什么降到一半会弹回悬停？（`IBVS_DESCENT` 与滞回门限）
 
-进入 `IBVS_DESCENT` 后，手臂以 `24 mm/s` 边下降边继续 IBVS 微调，直到离方块顶面 `pregrasp_clearance_mm = 25 mm`。期间每帧都在检查 `grasp_observation_ok`（[m21_state_machine.py](../task2_visual_servoing/control/m21_state_machine.py#L138-L157)）：
+2026-12-20 更新。进入 `IBVS_DESCENT` 后，手臂以上限 `24 mm/s` 缓降，单次最多推进 `0.8 mm`（默认 30 Hz），实际反馈较慢时不追赶丢失的步数。XY 误差接近 `3 mm` 时逐渐减速至暂停推进，优先对中。到达顶面上方 `25 mm` 后，须同时满足高度、对中、目标速度、关节速度和俯角容差才进入下探。
+
+[状态机的 `_descent_fault`](../task2_visual_servoing/control/m21_state_machine.py) 逐帧检查以下情况，终端和 `motion.jsonl` 的 `state.reason` 会显示最先触发的一项。
+
 - 方块相对开始下降时的锚点移动超过 **`push_shift_mm = 7.5 mm`**（无论是腕部还是 Gemini 看到的）；
 - 跟随误差扩大超过 **`max_descent_error_mm = 5.0 mm`**；
 - 检测到方块瞬时速度 **`> 25.0 mm/s`**（有人突然来推块）；
 - 腕部视角触发了 `partial_occlusion`（例如快接近顶面时，活动指边缘开始蹭进方块轮廓，且面积比掉到 `min_area_ratio_near_gripper = 0.91` 以下）；
 - 偏航误差恶化超过 **`6.0°`**。
+- 腕部速度或方向无效、目标距边界不足 `8 mm`，或必要观测缺失、过期、置信度过低。
 
-注意这里体现了控制系统经典的 **滞回设计（Hysteresis）**：**进入门限严**（XY `< 2 mm`、偏航 `< 3°`、速度 `< 10 mm/s`），**打断门限宽**（XY `> 5 mm`、移位 `> 7.5 mm`、偏航 `> 6°`、速度 `> 25 mm/s`），目的是既能对人手突发捣乱瞬间缩手，又不至于因为 1 mm 噪声反复起落。
+这里用滞回避免小扰动导致反复起落。进入缓降要求对准误差不超过 `2 mm`、偏航不超过 `3°`、速度不超过 `10 mm/s`，缓降时分别超过 `5 mm`、`6°`、`25 mm/s` 才触发对应的中断。
+
+**排查静止蓝块反复回退**　看到 `TCP XY error` 时对比 `motion.jsonl` 的 `descent` 记录中 `tcp_mm`、`wrist_mm` 和 `gemini_mm`。若两路目标稳定而 TCP 偏离，优先检查关节反馈和预紧。若提示 `wrist velocity unavailable` 或 `Gemini estimate missing, stale or invalid`，检查观测间隔、帧龄、速度和置信度。写前取消还会单独打印 `HOLD` 原因。保持原有移位与遮挡门限。
+
+**受监护复测**　保持人手和杂物远离工作区，按顺序运行 `task2-so101-save check`、`task2-so101-save pick --track-only` 和 `task2-so101-save pick`。前两步确认自检通过且悬停稳定，再用静止蓝块检查能否进入 `FINAL_GRASP` 并完成夹取。缓降中断时，低于悬停目标超过 `2 mm` 会先平滑回抬，其余情况保持。跟踪时跌破悬停下限也会触发回抬，回抬后仍低于下限则终止。若持续掉高或偏离工作区，立即按 `Ctrl+C` 停止并保留日志。
 
 ### 2.4 最后 25 mm 盲区下探（`FINAL_GRASP`）发生了什么？
 
@@ -373,7 +381,7 @@ STS3215 是位置控制舵机，没有力矩前馈环，靠自身 PID 扛重力�
 | 2 | **慢速拖块跟得慢，或停下后冲过头再晃回来（过冲）** | 录一小段手机视频 + 关掉前馈对比 | ① 过冲：`capture_latency_s` 偏小或 `lambda_max` 过大；② 跟得慢：`k_ff` 小或 `track_speed_deg_s` 顶满 | 先把 `k_ff=0` 看纯反馈是否过冲；校准 `capture_latency_s`；微调 `lambda_max` 与 `k_ff` |
 | 3 | **绿十字和黄点一直差 10–30 px 不动了** | 终端是否报状态 / 是否靠近边缘 | ① 触发了 `boundary_braking`（工作区边缘）；② 到达 `wrist_roll_safe_deg` 或 `damping` 过大；③ 舵机死区摩擦 | 核对工作区坐标与 `F5` 角度；提高 `lambda_min` |
 | 4 | **对得很准但死活不进入 `IBVS_DESCENT`** | Overlay 十字颜色（黄还是橙？） | 9 项静止条件之一未过（最常见：十字变橙触发 `partial_occlusion`、偏航 `> 3°`、或 `target_speed_mm_s` 抖动 `> 10`） | 让我输出 9 项条件的实时逐项布尔日志，一帧定位卡点 |
-| 5 | **降到一半突然缩回悬停** | 终端打印的跳转 reason | `grasp_observation_ok` 失败（常见：降近后活动指进画触发 `touches_gripper` 遮挡，或 `push_shift_mm / max_descent_error_mm` 偏紧） | 核对下降中 Overlay 截图，视情况调整 `pregrasp_clearance_mm` 或 `exclude_polygons` |
+| 5 | **降到一半突然缩回悬停** | 终端打印的跳转 reason | 夹爪横漂、目标移位、遮挡或观测失效 | 按第 2.3 节对比 `descent` 中 TCP 与两路目标的轨迹 |
 | 6 | **绿黄重合，但下探闭爪总偏固定指/活动指一侧** | 侧前方手机慢动作视频 | ① 下探前就偏：`open_tcp_offset_delta_mm` 或 `T_tool_cam`；② 闭爪后被推偏：夹爪推距正常但初始偏置不够 | 微调 `open_tcp_offset_delta_mm[0]`（1 mm 步进） |
 | 7 | **下探浅了/深了（差 3–8 mm）** | 对比实测垫块高 vs 程序 `z_top_mm` | ① Gemini 深度塌陷（查纹理/曝光）；② `grasp_depth_mm` 需微调；③ `F2/F3` 下行重力静差 | 先跑只读工具 `check_green_cube_rgbd --save ...` 对比测高与卡尺实测值，立刻分清是深度问题还是机械问题 |
 | 8 | **启动就报 `bare-table self-check failed`** | 终端打印的 `normal_error_deg` / `offset_error_mm` | ① 桌面上放了大物体挡住采样点；② 支架碰歪了；③ 桌面反光严重 | 清空工作区后用 `task2-so101-save check` 复测。若持续超限，停止运动测试，用棋盘格复核机位，必要时重标 |

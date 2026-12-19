@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 import io
 import json
@@ -771,6 +771,7 @@ class M21Test(unittest.TestCase):
         self.assertEqual(move.kind, ActionType.SMOOTH_MOVE)
         machine.complete_action(0.2, move, True)
         self.assertEqual(machine.state, State.IBVS_TRACK)
+        q = move.q_deg  # 模拟已到达悬停，起始位置比悬停低 25 mm。
         obs = replace(self.observe(q, top), velocity_valid=True)
         for index in range(30):
             now = 0.3 + index / 30
@@ -794,8 +795,158 @@ class M21Test(unittest.TestCase):
         self.assertTrue(machine.grasp_observation_ok(0.0, q, replace(obs, velocity_valid=True), ext))
         action = machine.step(0.0, q, np.zeros(5), obs, ext)
         self.assertEqual(machine.state, State.IBVS_TRACK)
-        self.assertEqual(action.kind, ActionType.STREAM_JOINTS)
-        self.assertGreater(self.kin.forward_tcp(action.q_deg)[2, 3], self.kin.forward_tcp(q)[2, 3])
+        self.assertIn("velocity unavailable", machine.last_transition_reason)
+        self.assertEqual(action.kind, ActionType.SMOOTH_MOVE)
+        np.testing.assert_allclose(self.kin.forward_tcp(action.q_deg)[:3, 3], [230., -20., 125.], atol=1e-4)
+
+    def test_descent_fault_identifies_drift_push_and_loss(self):
+        machine = M21StateMachine(self.cfg, self.kin, StackedIBVSController(self.cfg, self.kin))
+        q = np.array([-48.48, 17.71, -20.75, 72.84, -112.92])
+        point = np.array([273.28, 191.01, 37.])
+        machine._descent_anchor = point[:2]
+        machine._descent_external = point.copy()
+        ext = ExternalCubeEstimate(point, 37., 1300, .9, .9, (0, 0, 35, 35), 0.)
+        obs = replace(self.observe(q, point), center_base_mm=point, velocity_valid=True, partial_occlusion=False,
+                      orientation_valid=True)
+        for wrist, gemini, reason in (
+            (obs, ext, "TCP XY error 5.39 mm"),
+            (replace(obs, center_base_mm=point + [8, 0, 0]), ext, "wrist XY shift"),
+            (obs, replace(ext, center_xyz_base_mm=point + [0, 0, 8]), "Gemini XYZ shift"),
+            (obs, replace(ext, timestamp_s=-.3), "Gemini estimate"),
+            (replace(obs, partial_occlusion=True), ext, "occluded"),
+            (None, ext, "wrist target missing"),
+        ):
+            with self.subTest(reason=reason):
+                machine.state = State.IBVS_DESCENT
+                machine.z_top_mm = 37.
+                action = machine.step(0., q, np.zeros(5), wrist, gemini)
+                self.assertIn(reason, machine.last_transition_reason)
+                self.assertEqual(action.kind, ActionType.SMOOTH_MOVE)
+                self.assertIsNone(action.target_source)
+                np.testing.assert_allclose(self.kin.forward_tcp(action.q_deg)[:3, 3],
+                                           np.r_[self.kin.forward_tcp(q)[:2, 3], 102.], atol=1e-4)
+                machine.complete_action(0., action, True)
+
+    def test_low_tracking_feedback_forces_retreat_before_more_stream_writes(self):
+        machine = M21StateMachine(self.cfg, self.kin, StackedIBVSController(self.cfg, self.kin),
+                                  track_only=True, fixed_top_z_mm=37.)
+        machine.state = State.IBVS_TRACK
+        # 00:07 实录第四次中断后约 1.7 s，反馈已跌破悬停下限。
+        q = np.array([-48.57, 18.42, -21.27, 78.29, -112.31])
+        action = machine.step(0., q, np.zeros(5), self.observe(q, [273., 191., 37.]), None)
+        self.assertEqual(action.kind, ActionType.SMOOTH_MOVE)
+        self.assertTrue(action.fine)
+        np.testing.assert_allclose(self.kin.forward_tcp(action.q_deg)[:3, 3],
+                                   np.r_[self.kin.forward_tcp(q)[:2, 3], 102.], atol=1e-4)
+
+        machine.complete_action(0.5, action, True)
+        self.assertEqual(machine.step(0.6, q, np.zeros(5), None, None).kind, ActionType.ABORT)
+
+    def test_pick_logs_descent_and_refreshes_measured_pose_during_long_ik(self):
+        from task2_visual_servoing.scripts import run_task2_pick_stack as runner
+        from task2_visual_servoing.scripts.test_task2_pbvs_sim_offline import EncoderBus
+
+        clock = SimpleNamespace(now=1.)
+        clock.monotonic = lambda: clock.now
+        bus = EncoderBus(self.pose(), 2150)
+        arm = bus.arm(self.cfg, self.kin)
+        gemini = Gemini305Stream(self.cfg)
+        gemini.enable_robot_exclusion(self.kin)
+        arm.set_pose_listener(gemini.update_robot_pose)
+        records = []
+        live = SimpleNamespace(arm=arm, bounds=self.kin.bounds, args=runner._arguments(["--pick-only"]),
+                               poll=lambda: False, motion_log=records.append)
+        wrist = MagicMock()
+        wrist.read_latest.side_effect = TimeoutError()
+        factory = runner._pick_machine
+
+        def planning_machine(*args):
+            machine = factory(*args)
+            machine.state = State.IBVS_DESCENT
+
+            def slow_plan(*_):
+                generation = gemini._exclusion_generation
+                for _ in range(15):
+                    clock.now += .1
+                    machine._poll()
+                    self.assertLess(clock.now - gemini._pose_history[-1][0], .5)
+                self.assertEqual(generation, gemini._exclusion_generation)
+                return StateAction(ActionType.DONE)
+
+            machine.step = slow_plan
+            return machine
+
+        with (patch.object(runner, "time", clock), patch("task2_visual_servoing.core.servo_bus.time", clock),
+              patch.object(runner, "_pick_machine", side_effect=planning_machine), redirect_stdout(io.StringIO())):
+            runner._run_pick(self.cfg, self.kin, live, gemini, wrist)
+        self.assertFalse(bus.writes)
+        self.assertEqual(records[0]["event"], "descent")
+        self.assertIsNone(records[0]["wrist_mm"])
+        self.assertIsNone(records[0]["gemini_mm"])
+        self.assertEqual(len(records[0]["tcp_mm"]), 3)
+
+    def test_far_static_descent_with_shoulder_preload_and_slow_feedback(self):
+        from task2_visual_servoing.scripts.run_task2_pick_stack import _pick_machine
+        from task2_visual_servoing.scripts.test_task2_pbvs_sim_offline import EncoderBus
+
+        # run-20261220-000752-Jjb4Kj 四次切换前的反馈、参考与量化指令。后续画面、
+        # 静摩擦及滞后均为合成，用于隔离控制器在 15 Hz 和肩关节预紧饱和下的行为。
+        starts = (
+            ([-48.48, 17.89, -25.67, 78.9, -112.92], [-48.4, 15.7, -25.79, 78.99, -112.82],
+             [-48.4, 13.93, -27.16, 78.99, -112.84]),
+            ([-48.48, 18.42, -26.81, 79.69, -112.04], [-48.29, 16.22, -26.54, 79.49, -112.44],
+             [-48.31, 14.46, -27.87, 79.52, -112.4]),
+            ([-48.48, 17.89, -25.49, 79.08, -112.22], [-49.06, 15.69, -24.21, 77.97, -112.26],
+             [-49.1, 13.93, -25.58, 77.93, -112.22]),
+            ([-48.57, 17.89, -25.58, 79.25, -112.4], [-47.79, 15.69, -24.66, 78.37, -112.74],
+             [-47.78, 13.93, -26.02, 78.37, -112.75]),
+        )
+        dt = 1 / 15
+        gravity = np.array([0., 2.2, 1.47, .23, 0.])
+        friction = np.array([.86, 1.8, 1.45, .79, .55])
+        lag = 1. - np.exp(-dt / np.array([.05, .09, .08, .06, .06]))
+        for actual, reference, sent in starts:
+            with self.subTest(actual=actual):
+                q, dq = np.array(actual), np.zeros(5)
+                cube = np.r_[self.kin.forward_tcp(q)[:2, 3], 36.5]
+                rotation = self.kin.forward_tool(q)
+                yaw = np.degrees(np.arctan2(-rotation[0, 1], rotation[1, 1])) % 90.
+                tracker = WristBlueTracker(self.cfg, self.kin, yolo_gate=False)
+                arm = EncoderBus(q, 2150).arm(self.cfg, self.kin)
+                arm._last_sent_q = np.array(sent)
+                machine = _pick_machine(self.cfg, self.kin, self.kin.bounds, False)
+                machine.state = State.IBVS_TRACK
+                machine._started = machine._entered = machine._stable_since = 0.
+                machine._last_step = 1. - dt
+                machine.z_top_mm = cube[2]
+                machine.controller._cmd_ref_q = np.array(reference)
+                for step in range(120):
+                    t = 1. + step * dt
+                    image = render_top(self.kin, q, cube, self.cfg["image_size"], yaw_deg=yaw)
+                    if not step:
+                        tracker.observe(image, t - dt, q, dq, cube[2])
+                    obs = tracker.observe(image, t, q, dq, cube[2])
+                    ext = ExternalCubeEstimate(cube, cube[2], 1700, .98, .98, (320, 240, 45, 45), t)
+                    action = machine.step(t, q, dq, obs, ext)
+                    tcp = self.kin.forward_tcp(q)[:3, 3]
+                    self.assertLess(np.linalg.norm(tcp[:2] - cube[:2]), 3.)
+                    if action.kind == ActionType.EXECUTE_GRASP:
+                        self.assertLessEqual(np.linalg.norm(tcp[:2] - cube[:2]), 2.)
+                        self.assertAlmostEqual(tcp[2] - cube[2], 25., delta=.8)
+                        break
+                    self.assertEqual(machine.state, State.IBVS_DESCENT, machine.last_transition_reason)
+                    self.assertEqual(action.kind, ActionType.STREAM_JOINTS)
+                    if not step:
+                        self.assertLessEqual(max(abs(action.q_deg - reference)), action.max_step_deg + 1e-6)
+                    goal = arm.send_stream_goal(action.q_deg, arm.open_gripper_percent(), self.kin.bounds,
+                                                actual_pose=np.r_[q, arm.open_gripper_percent()], z_dir="hold",
+                                                max_step_deg=action.max_step_deg)
+                    drive = goal - q + gravity
+                    delta = np.clip(lag * np.sign(drive) * np.maximum(0., abs(drive) - friction), -11 * dt, 11 * dt)
+                    dq = np.deg2rad(delta) / dt
+                    q += delta
+                else:
+                    self.fail("Static target never reached pregrasp")
 
     def test_pregrasp_settles_above_cube_then_final_plunge_uses_gemini_through_occlusion(self):
         controller = StackedIBVSController(self.cfg, self.kin)

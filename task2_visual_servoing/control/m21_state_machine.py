@@ -84,6 +84,7 @@ class M21StateMachine:
         self._grasp_tries = 0
         self._pending = None
         self._search_done = False
+        self._verify_retreat = False
         self._last_recovery_xyz = None
         self._abort_reason = ""
         self.last_transition_reason = "startup"
@@ -101,12 +102,14 @@ class M21StateMachine:
             self.poll_fn()
 
     def _transition(self, state: State, now: float, reason: str) -> None:
-        """换态后重新计时并清除控制器的速度历史。"""
+        """连续流式缓降保留悬停预紧，其他换态清除控制器历史。"""
+        continuous = self.state == State.IBVS_TRACK and state == State.IBVS_DESCENT
         self.state = state
         self._entered = now
         self.last_transition_reason = reason
         self._stable_since = self._lost_since = None
-        self.controller.reset()
+        if not continuous:
+            self.controller.reset()
 
     def _issue(self, action: StateAction) -> StateAction:
         self._pending = action
@@ -173,6 +176,12 @@ class M21StateMachine:
         return self.kin.topdown_ik(xyz, self.cfg["tilt_deg"], None,
                                   bounds=self.controller.bounds, seed=q)
 
+    def _retreat_to_hover(self, tcp: np.ndarray, q: np.ndarray, reason: str) -> StateAction:
+        """在实测 XY 原位回抬，禁止低位继续流式追踪或依赖已丢失的腕部目标。"""
+        goal = self._ik(np.r_[tcp[:2], self._hover_z()], q)
+        self._verify_retreat = True
+        return self._issue(StateAction(ActionType.SMOOTH_MOVE, goal, fine=True, reason=reason))
+
     def _settled(self, condition: bool, now: float, duration: float) -> bool:
         """条件须连续成立 duration 秒，任一帧失败即重新计时。"""
         if not condition:
@@ -189,25 +198,45 @@ class M21StateMachine:
         输入当前单调时刻（s）、五轴反馈（deg）及两路可空观测。使用 base 系
         位移与对准误差（mm）、速度（mm/s）和偏航（deg），通过时返回 True。
         """
-        obs = self._wrist(now, obs)
-        ext = self._external(now, ext)
-        if obs is None or not obs.velocity_valid or obs.partial_occlusion or not obs.orientation_valid:
-            return False
+        return self._descent_fault(q, self._wrist(now, obs), self._external(now, ext)) is None
+
+    def _descent_fault(self, q: np.ndarray, obs: WristObservation | None,
+                       ext: ExternalCubeEstimate | None) -> str | None:
+        """使用已通过时效检查的两路观测，返回首个打断原因供终端和运动日志共用。"""
+        cfg = self.cfg
+        if obs is None:
+            return "wrist target missing or stale"
+        if obs.partial_occlusion:
+            return "wrist target partially occluded"
+        if not obs.orientation_valid:
+            return "wrist orientation invalid"
+        if not obs.velocity_valid:
+            return "wrist velocity unavailable"
         if self.require_external and ext is None:
-            return False
-        # 比较各自的下降起始锚点，识别慢推累积位移，避免把两相机的固定偏差当作推块。
+            return "Gemini estimate missing, stale or invalid"
+        if self._descent_anchor is None:
+            return "wrist anchor missing"
+        # 两路各自相对下降起点测移位，不能把两相机的固定偏差算作推块。
         if ext is not None and self._descent_external is not None:
-            if np.linalg.norm(ext.center_xyz_base_mm - self._descent_external) > self.cfg["push_shift_mm"]:
-                return False
-        tcp = self.kin.forward_tcp(q)[:3, 3]
-        target = obs.center_base_mm
-        # 滞回门限给缓降留出更宽的对准、偏航和速度容差，避免小扰动反复触发升降。
-        return (self._descent_anchor is not None
-                and np.linalg.norm(target[:2] - self._descent_anchor) <= self.cfg["push_shift_mm"]
-                and np.linalg.norm(target[:2] - tcp[:2]) <= self.cfg["max_descent_error_mm"]
-                and self.kin.workspace_signed_margin_mm(target[:2]) >= self.cfg["min_grasp_margin_mm"]
-                and obs.target_speed_mm_s <= self.cfg["push_speed_mm_s"]
-                and abs(self.controller.roll_error(q, obs)) <= 6.0)
+            shift = np.linalg.norm(ext.center_xyz_base_mm - self._descent_external)
+            if not shift <= cfg["push_shift_mm"]:
+                return f"Gemini XYZ shift {shift:.2f} mm (limit {cfg['push_shift_mm']:g})"
+        target = obs.center_base_mm[:2]
+        shift = np.linalg.norm(target - self._descent_anchor)
+        if not shift <= cfg["push_shift_mm"]:
+            return f"wrist XY shift {shift:.2f} mm (limit {cfg['push_shift_mm']:g})"
+        error = np.linalg.norm(target - self.kin.forward_tcp(q)[:2, 3])
+        if not error <= cfg["max_descent_error_mm"]:
+            return f"TCP XY error {error:.2f} mm (limit {cfg['max_descent_error_mm']:g}, wrist shift {shift:.2f})"
+        margin = self.kin.workspace_signed_margin_mm(target)
+        if not margin >= cfg["min_grasp_margin_mm"]:
+            return f"workspace margin {margin:.2f} mm (minimum {cfg['min_grasp_margin_mm']:g})"
+        if not obs.target_speed_mm_s <= cfg["push_speed_mm_s"]:
+            return f"wrist speed {obs.target_speed_mm_s:.2f} mm/s (limit {cfg['push_speed_mm_s']:g})"
+        roll = abs(self.controller.roll_error(q, obs))
+        if not roll <= 6.0:
+            return f"yaw error {roll:.2f} deg (limit 6)"
+        return None
 
     def final_grasp_observation_ok(self, now: float, q: np.ndarray, obs: WristObservation | None,
                                    ext: ExternalCubeEstimate | None) -> bool:
@@ -409,27 +438,28 @@ class M21StateMachine:
             return StateAction(ActionType.HOLD, reason="Waiting for a fresh recovery target")
 
         if self.state == State.IBVS_DESCENT:
-            if not self.grasp_observation_ok(now, q, obs, ext):
-                self._transition(State.IBVS_TRACK, now, "Descent interrupted by target motion, occlusion or loss")
-                if obs is not None:
-                    # 净空较小时先回抬，暂停主动横追，降低擦碰风险。
-                    return self._stream(q, obs, self._hover_z(), dt, xy_enabled=False,
-                                        min_tcp_z_mm=self._hover_floor_z())
-                retreat = self._ik(np.r_[tcp[:2], self._hover_z()], q)
-                return self._issue(StateAction(ActionType.SMOOTH_MOVE, retreat, reason="Descent retreat"))
+            fault = self._descent_fault(q, obs, ext)
+            if fault is not None:
+                self._transition(State.IBVS_TRACK, now, f"Descent interrupted: {fault}")
+                if tcp[2] < self._hover_z() - 2.0:
+                    return self._retreat_to_hover(tcp, q, "Descent retreat")
+                return StateAction(ActionType.HOLD, reason=fault)
 
             final_z = self.z_top_mm - cfg["grasp_depth_mm"]
             pregrasp_z = self.z_top_mm + cfg["pregrasp_clearance_mm"]
-            dz = cfg["descent_speed_mm_s"] * dt
-            self._descent_z = max(pregrasp_z, self._descent_z - dz)
-            ff = -cfg["descent_speed_mm_s"] * 0.001 if self._descent_z > pregrasp_z else 0.0
-            # 越靠近预抓平面，越收紧下行速度前馈。控制器同时检查候选步的高度下限。
-            ff = max(ff, -self.controller.cfg["lambda_z"] * max(tcp[2] - pregrasp_z, 0.0) * 0.001)
             error = np.linalg.norm(obs.center_base_mm[:2] - tcp[:2])
+            # 单次最多推进一个标称周期。实测滞后时不累积欠下的下降行程，
+            # 横向误差达到中断线的 60% 时先对中，同时撤掉下行前馈。
+            ratio = max(0., 1. - (error / (0.6 * cfg["max_descent_error_mm"])) ** 2)
+            speed = cfg["descent_speed_mm_s"] * min(1., self.nominal_dt / dt) * ratio
+            self._descent_z = max(pregrasp_z, max(self._descent_z, tcp[2]) - speed * dt)
+            ff = -min(speed, self.controller.cfg["lambda_z"] * max(tcp[2] - pregrasp_z, 0.0)) * 0.001
             # 切入盲区前须在预抓高度对准，且目标和机械臂都已稳定。
             final_ready = (abs(tcp[2] - pregrasp_z) <= 0.8 and error <= cfg["settle_xy_mm"]
                            and obs.velocity_valid and obs.target_speed_mm_s <= cfg["settle_speed_mm_s"]
-                           and np.linalg.norm(q_dot) < 0.1)
+                           and np.linalg.norm(q_dot) < 0.1
+                           and abs(np.rad2deg(self.kin.tilt_and_jacobian(q)[0]) - cfg["tilt_deg"])
+                           <= self.kin.tilt_tol_deg)
             if self._settled(final_ready, now, cfg["final_settle_s"]):
                 if self.grasp_tilt_deg is None:
                     plunge = self._plan_plunge(tcp, final_z, q)
@@ -443,6 +473,14 @@ class M21StateMachine:
                                                fine=True, via_deg=plunge[:-1], lift_via_deg=self._lift_path[:-1]))
             return self._stream(q, obs, self._descent_z, dt, descent=True, z_ff=ff,
                                 min_tcp_z_mm=pregrasp_z)
+
+        # 指令净空不能保证实测净空。重力或关节饱和导致的持续掉高必须退出流式控制。
+        if tcp[2] < self._hover_floor_z():
+            if self._verify_retreat:
+                return self._abort(now, f"TCP Z {tcp[2]:.2f} mm still below hover floor after retreat")
+            self._stable_since = None
+            return self._retreat_to_hover(tcp, q, "Below hover floor")
+        self._verify_retreat = False
 
         if obs is None:
             self.controller.reset()

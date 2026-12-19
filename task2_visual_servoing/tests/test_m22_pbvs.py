@@ -1712,6 +1712,8 @@ class TestM22(unittest.TestCase):
         arm, wrist, gemini, records = Mock(), Mock(), Mock(), []
         arm.motor_snapshot.return_value = np.r_[self.q, 45.], {}
         wrist.read_latest.side_effect = TimeoutError()
+        gemini.get_latest_cube.return_value = ExternalCubeEstimate(
+            self.green.center_xyz_base_mm, self.green.top_z_mm, 1300, .9, .9, (0, 0, 35, 35), 0.)
         machine = Mock(state=PickState.IBVS_DESCENT, z_top_mm=self.green.top_z_mm)
         machine.step.side_effect = [PickStateAction(PickAction.HOLD, reason=reason)
                                     for reason in ("stale", "stale", "lost", "lost")] + [
@@ -1721,6 +1723,10 @@ class TestM22(unittest.TestCase):
         with (patch.object(runner, "time", self._clock()), patch.object(runner, "_pick_machine", return_value=machine),
               redirect_stdout(io.StringIO()) as out):
             runner._run_pick(self.cfg, self.kin, live, gemini, wrist)
+        self.assertEqual(records[0]["event"], "descent")
+        self.assertEqual(records[0]["gemini_mm"], self.green.center_xyz_base_mm.round(3).tolist())
+        self.assertIsNone(records[0]["wrist_mm"])
+        json.dumps(records[0], allow_nan=False)
         self.assertEqual([row["reason"] for row in records if row["event"] == "hold"], ["stale", "lost"])
         self.assertEqual(out.getvalue().count("M2.1 HOLD  "), 2)
         arm.hold_current_pose.assert_called_once_with(self.kin.bounds)
