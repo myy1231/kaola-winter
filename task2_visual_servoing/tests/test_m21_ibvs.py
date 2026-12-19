@@ -964,6 +964,23 @@ class M21Test(unittest.TestCase):
                     self.assertEqual(action.kind, expected)
                 self.assertEqual(machine.state, State.IBVS_TRACK)
 
+    def test_raw_wrist_frames_are_lossless_and_never_overwritten(self):
+        from task2_visual_servoing.scripts.run_task2_pick_stack import _WristFrames
+
+        with TemporaryDirectory() as temp:
+            records = []
+            directory = Path(temp) / "frames"
+            writer = _WristFrames(directory, records.append)
+            image = np.arange(36, dtype=np.uint8).reshape(3, 4, 3)
+            try:
+                path = writer.submit(SimpleNamespace(seq=18, bgr=image))
+            finally:
+                writer.close()
+            np.testing.assert_array_equal(cv2.imread(path), image)
+            self.assertEqual(records[-1]["failed"], 0)
+            with self.assertRaises(FileExistsError):
+                _WristFrames(directory, records.append)
+
     def test_pick_descent_wrist_timing_and_write_veto(self):
         from task2_visual_servoing.scripts import run_task2_pick_stack as runner
 
@@ -1000,7 +1017,7 @@ class M21Test(unittest.TestCase):
                     veto = replace(cube_now, center_xyz_base_mm=point + [8., 0., 0.])
                     changed = case == "veto" and clock.now == 1.
                     gemini.get_latest_cube.side_effect = (cube_now, veto if changed else cube_now)
-                    return SimpleNamespace(bgr=image, timestamp_s=stamp)
+                    return SimpleNamespace(bgr=image, timestamp_s=stamp, seq=wrist.read_latest.call_count)
 
                 wrist.read_latest.side_effect = read
                 step = machine.step
@@ -1019,6 +1036,15 @@ class M21Test(unittest.TestCase):
                 frames = [r for r in records if r["event"] == "descent"]
                 self.assertEqual(arm.send_stream_goal.call_count, {"jitter": 3, "gap": 2, "veto": 1, "rgbd": 3}[case])
                 self.assertEqual(arm.hold_current_pose.call_count, int(case in ("veto", "gap")))
+                decisions = [r for r in records if r["event"] == "pick_decision"]
+                self.assertEqual([r["sample_id"] for r in frames], [r["sample_id"] for r in decisions])
+                self.assertEqual(frames[1]["frame_seq"], 2)
+                self.assertAlmostEqual(frames[1]["joint_s"], second[0])
+                self.assertAlmostEqual(frames[1]["exposure_est_s"],
+                                       second[1] - self.cfg["wrist_tracker"]["capture_latency_s"])
+                np.testing.assert_allclose(frames[1]["q_image_deg"], q)
+                self.assertEqual([r["sample_id"] for r in records if r["event"] == "pick_stream" and not r["sent"]],
+                                 [1] if case == "veto" else [])
                 if case == "rgbd":
                     recovered = [r for r in records if r["event"] == "rgbd_recovery"]
                     self.assertEqual(len(recovered), 4)

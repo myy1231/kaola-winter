@@ -5,7 +5,7 @@
 2. `--check-only`：只读预检（不动机械臂），检查棋盘格检出、像素边距与全程视野；
 3. `--replay <dir>`：纯离线复算已采集会话，重新输出统计报告与诊断图；
 4. 实机受监护采集：按安全平滑往复轨迹重复采集多轮，归位后离线求解延迟并验证
-   补偿前（默认 25 ms）与补偿后静止目标定位稳定性及伪速度压降效果。
+   当前配置与补偿后静止目标定位稳定性及伪速度压降效果。
 """
 
 from __future__ import annotations
@@ -291,7 +291,7 @@ def _save_diagnostic_plot(out_path: Path, trial_results: list[dict], summary: di
     cal_ms = summary.get("recommended_latency_ms")
     cur_ms = summary.get("current_latency_ms", 25.0)
 
-    # Panel 1: 归一化速度幅值对比（补偿前 25 ms vs 标定延迟）。
+    # Panel 1: 归一化速度幅值对比（当前配置 vs 标定延迟）。
     ax = axes[0]
     t_grid = np.asarray(vel.get("grid_t_s", []), dtype=float)
     ref_spd = np.asarray(vel.get("reference_speed", []), dtype=float)
@@ -336,7 +336,7 @@ def _save_diagnostic_plot(out_path: Path, trial_results: list[dict], summary: di
     h2, l2 = ax2.get_legend_handles_labels()
     ax.legend(h1 + h2, l1 + l2, loc="lower left", fontsize=8.0)
 
-    # Panel 3: 静止棋盘格反投影伪速度对比（25 ms vs 标定值，附 25 mm/s M2.1 门限）。
+    # Panel 3: 静止棋盘格反投影伪速度对比（当前配置 vs 标定值，附 25 mm/s M2.1 门限）。
     ax = axes[2]
     stab_cur = rep["stability"].get("current")
     stab_cal = rep["stability"].get(cal_key)
@@ -390,7 +390,7 @@ def _format_report_md(meta: dict, trial_results: list[dict], summary: dict) -> s
     lines.extend([
         "## 各轮结果明细",
         "",
-        "| 轮次 | 有效帧 | Vel-XCorr (ms / r) | Proj-2D (ms / r) | Reproj (ms / RMSE px) | 25ms 静物 XY std / 伪速 P95 / >25帧 | 标定后静物 XY std / 伪速 P95 / >25帧 |",
+        f"| 轮次 | 有效帧 | Vel-XCorr (ms / r) | Proj-2D (ms / r) | Reproj (ms / RMSE px) | {summary['current_latency_ms']:.1f} ms 静物 XY std / 伪速 P95 / >25帧 | 标定后静物 XY std / 伪速 P95 / >25帧 |",
         "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ])
     rec_src = summary.get("recommended_source") or "velocity_xcorr"
@@ -490,7 +490,7 @@ def _print_summary(summary: dict, out_dir: Path | None = None) -> None:
     cur = summary["stability_comparison"]["current"]
     cal = summary["stability_comparison"]["calibrated"]
     if cur.get("speed_p95_mm_s") is not None and cal.get("speed_p95_mm_s") is not None:
-        print(f"静物定位稳定性 (25ms -> 标定值): "
+        print(f"静物定位稳定性 ({summary['current_latency_ms']:.1f} ms -> 标定值): "
               f"XY_std {cur['xy_std_mm']:.2f} -> {cal['xy_std_mm']:.2f} mm | "
               f"伪速P95 {cur['speed_p95_mm_s']:.1f} -> {cal['speed_p95_mm_s']:.1f} mm/s | "
               f">25mm/s帧数 {cur['total_exceed_25_count']} -> {cal['total_exceed_25_count']}")

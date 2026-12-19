@@ -9,6 +9,7 @@ from contextlib import ExitStack
 from dataclasses import asdict, dataclass, replace
 import json
 from pathlib import Path
+from queue import Full, Queue
 import signal
 import sys
 from threading import Condition, Thread
@@ -49,11 +50,15 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
     ):
         parser.add_argument("--" + key, action="store_true", help=help_text)
     parser.add_argument("--save-overlay", type=Path, metavar="PNG")
+    parser.add_argument("--wrist-frames", type=Path, metavar="NEW_DIR",
+                        help="Save raw M2.1 frames asynchronously as PNG alongside --motion-log timestamps")
     parser.add_argument("--motion-log", type=Path, metavar="JSONL")
     parser.add_argument("--report-json", type=Path, metavar="JSON")
     parser.add_argument("--sdk-path")
     parser.add_argument("--config", type=Path)
     args = parser.parse_args(argv)
+    if args.wrist_frames is not None and (args.motion_log is None or args.m22_only or args.dry_run):
+        parser.error("--wrist-frames requires --motion-log and a live M2.1 run")
     if args.disable_hand_guard and not (args.dry_run or args.pick_only):
         parser.error("--disable-hand-guard is only allowed with --dry-run or --pick-only")
     if args.save_overlay is not None and args.save_overlay.suffix.lower() != ".png":
@@ -138,6 +143,43 @@ def _format_exception_chain(error: BaseException) -> str:
             parts.append("; ".join(notes))
         current = current.__cause__ if current.__cause__ is not None else current.__context__
     return " | prior error: ".join(parts)
+
+
+class _WristFrames:
+    """仅后台编码原图。队列满时放弃图像并保留对应的同步记录。"""
+
+    def __init__(self, directory: Path, log: Callable[[dict], None]):
+        directory.mkdir(parents=True, exist_ok=False)
+        self.directory = directory
+        self.log = log
+        self.queue = Queue(maxsize=8)
+        self.failed = 0
+        self.worker = Thread(target=self._write, name="wrist-png", daemon=True)
+        self.worker.start()
+
+    def submit(self, frame) -> str | None:
+        path = self.directory / f"{frame.seq:08d}.png"
+        try:
+            self.queue.put_nowait((path, frame.bgr))
+        except Full:
+            return None
+        return str(path)
+
+    def _write(self) -> None:
+        while (item := self.queue.get()) is not None:
+            path, bgr = item
+            try:
+                if not cv2.imwrite(str(path), bgr):
+                    raise OSError("imwrite failed")
+            except (OSError, cv2.error) as error:
+                self.failed += 1
+                if self.failed == 1:
+                    print(f"Wrist image write failed: {path} {error}", file=sys.stderr)
+
+    def close(self) -> None:
+        self.queue.put(None)
+        self.worker.join()
+        self.log({"event": "wrist_frames_closed", "failed": self.failed})
 
 
 class _MotionLog:
@@ -328,8 +370,13 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
     previous_state = None
     last_hold_reason: str | None = None
 
+    sample_id = 0
+    timing = {}
+    frames = getattr(live, "wrist_frames", None)
+    log = getattr(live, "motion_log", None)
+
     def observe(timeout: float = .01, *, show: bool = True) -> tuple:
-        nonlocal obs, recovery_source
+        nonlocal obs, recovery_source, sample_id, timing
         try:
             frame = wrist.read_latest(timeout)
         except TimeoutError:
@@ -338,6 +385,8 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
         pose, _ = live.arm.motor_snapshot()
         now = time.monotonic()
         history.append(((before+now)*.5, pose[:5].copy()))
+        sample_id += 1
+        stamp = q_image = dq_image = None
         _, qdot = _sample_q(history, now)
         ext = gemini.get_latest_cube()
         top = machine.z_top_mm if machine.z_top_mm is not None else (
@@ -364,6 +413,21 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
         elif frame is not None or (obs is not None and not 0 <= now-obs.timestamp_s <= settings["wrist_max_age_s"]):
             tracker.invalidate_velocity("unusable_frame")
             obs = None
+        if log is not None:
+            raw = frames.submit(frame) if frames is not None and frame is not None else None
+            timing = {
+                "sample_id": sample_id, "read_start_s": before, "read_end_s": now,
+                "joint_s": history[-1][0], "joint_deg": pose[:5].tolist(),
+                "history_start_s": history[0][0], "frame_seq": getattr(frame, "seq", None),
+                "receive_s": getattr(frame, "timestamp_s", None), "exposure_est_s": stamp,
+                "q_image_deg": None if q_image is None else q_image.tolist(),
+                "dq_image_rad_s": None if dq_image is None else dq_image.tolist(),
+                "obs_s": None if obs is None else obs.timestamp_s,
+                "gemini_s": None if ext is None else ext.timestamp_s,
+                "raw_png": raw, "queue_full": frames is not None and frame is not None and raw is None,
+            }
+            if not show:
+                log({"event": "pick_guard", "phase": "M2.1", **timing})
         if show and frame is not None and (live.args.show or live.args.save_overlay):
             live.overlay(_annotated_overlay(frame.bgr, frame.fps, kin, pose[:5], top, obs,
                                             machine.state.name), "M2.1 Wrist")
@@ -374,10 +438,11 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
         live.poll()
         previous_stamp = None if obs is None else obs.timestamp_s
         now, pose, qdot, wrist_obs, ext = observe(period * .65)
-        if machine.state == PickState.IBVS_DESCENT and getattr(live, "motion_log", None) is not None:
+        if log is not None:
+            event = "descent" if machine.state == PickState.IBVS_DESCENT else "pick_sample"
             # 记录决策所用的原始观测，包含被时效或置信度门限拒绝的帧。
             live.motion_log({
-                "event": "descent", "phase": "M2.1",
+                "event": event, "phase": "M2.1", "state": machine.state.name, **timing,
                 "tcp_mm": kin.forward_tcp(pose[:5])[:3, 3].round(3).tolist(),
                 "wrist_mm": None if wrist_obs is None else wrist_obs.center_base_mm.round(3).tolist(),
                 "wrist_age_s": None if wrist_obs is None else round(now - wrist_obs.timestamp_s, 4),
@@ -396,6 +461,10 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 "confidence": None if ext is None else round(ext.confidence, 3),
             })
         action = machine.step(now, pose[:5], qdot, wrist_obs, ext)
+        if log is not None:
+            log({"event": "pick_decision", "phase": "M2.1", "sample_id": sample_id,
+                 "decision_s": time.monotonic(), "state": machine.state.name,
+                 "action": action.kind.name, "reason": action.reason})
         if machine.state != previous_state:
             _report_state(live, "M2.1", machine)
             previous_state = machine.state
@@ -450,6 +519,9 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                     holding_stationary = True
                 else:
                     holding_stationary = False
+            if log is not None:
+                log({"event": "pick_stream", "phase": "M2.1", "sample_id": sample_id,
+                     "completed_s": time.monotonic(), "sent": not holding_stationary, "veto": stream_fault})
             if holding_stationary:
                 _report_hold(live, "M2.1", machine.state.name, stream_fault)
                 # 冻结后不能沿用写前观测、关节插值或差分起点，保留位置仅供新帧匹配。
@@ -1102,6 +1174,10 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
         args.save_overlay.parent.mkdir(parents=True, exist_ok=True)
     with ExitStack() as cleanup:
         motion_log = cleanup.enter_context(_MotionLog(args.motion_log)) if args.motion_log is not None else None
+        frames = None
+        if getattr(args, "wrist_frames", None) is not None:
+            frames = _WristFrames(args.wrist_frames, motion_log)
+            cleanup.callback(frames.close)
         if args.show:
             cleanup.callback(cv2.destroyAllWindows)
         gemini = Gemini305Stream(cfg, args.sdk_path)
@@ -1132,6 +1208,7 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
         cleanup.callback(arm.disconnect)
         bounds = arm.read_joint_bounds()
         live = _LiveArm(arm, bounds, args, motion_log)
+        live.wrist_frames = frames
         cleanup.callback(live.close)
         actual, ticks = arm.motor_snapshot()
         if wrist is not None:
