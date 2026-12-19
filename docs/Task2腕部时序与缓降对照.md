@@ -1,12 +1,49 @@
 # Task 2 腕部时序与缓降对照
 
+<a id="pick-recording"></a>
+
+## 2026-12-20 同步诊断与静臂只读周期
+
+- 本树 `d23297f` 上的新增只读入口，机位按 12 月 11 日封板配置。03:14:45 `check` 裸桌法向差 0.917°，绿块未定位，见 `run-20261220-031445-UTvhab/green_check.png`。随后 5 次只读启动中，03:16:12、03:17:20、03:17:26 法向差分别 1.135°、1.004°、1.047°，均按原 1° 限制拒绝。另两次为 0.971°、0.992°。未调整机位、标定或门限，未确认偏差来源。实机运动前需复核支架、底座标记及棋盘格，重新通过桌面检查。
+- 目录均在 `outputs/task2-so101-runs/`。首版 `run-20261220-031624-42bVGJ` 及 `run-20261220-031653-CV1hZW` 分别关闭和开启腕部 PNG + Gemini NPZ。实机静臂、YOLO CUDA、56 ms、1280×720 / 848×530、目标 30 Hz，均带异步叠加图。两轮各 180 个样本均有关节反馈和双路目标，首两帧曝光估计早于历史起点。后者两路各 180 份文件核验通过，无队满或写入失败。179 个相邻周期 P50/P95 分别 48.556/68.496 与 59.987/82.469 ms。分开启动的单组差异不能全部归因于存图。取实拍腕部图在本机输出目录各写 20 次，默认 PNG 和 BMP 单张耗时中位数约 21.64 和 1.03 ms，双路模式因此改用无损 BMP。
+
+### 同一次开流对照与复现
+
+```bash
+scripts/task2-so101-save observe 360 --compare-frames
+.venv-arm/bin/python -m task2_visual_servoing.scripts.check_pick_recording \
+  outputs/task2-so101-runs/run-20261220-032023-I3cQlM
+```
+
+第一条只读运行并自动生成 `pairing.json`，第二条可单独复查已有目录。03:20:23 裸桌法向差 0.955°，03:21:20 重复实验因 1.211° 超限被拦截。连同首版合计 7 次采样启动中 3 次完成、4 次自检拦截。前面的独立 `check` 另计。
+
+同一次开流按关、开、开、关各 90 个周期，四段中位数依次为 48.850、52.212、52.957、45.023 ms。用相邻 `cycle_s` 之差剔除 3 个跨段间隔。帧龄取 `observe_end.completed_s` 减各路接收时刻，腕部不另加 56 ms。
+
+| 双路存图 | 周期间隔数 | 周期 P50 / P95 / 最大（ms） | 腕部帧龄 P95（ms） | Gemini 目标帧龄 P95（ms） |
+|---|---:|---:|---:|---:|
+| 关 | 178 | 46.740 / 70.869 / 87.537 | 83.961 | 110.577 |
+| 开 | 178 | 52.877 / 67.355 / 113.588 | 88.345 | 111.535 |
+
+- 中位周期增加 6.137 ms（约 13.1%），P95 未增加，峰值上升。只完成一次同流对照，尚不足以确定开销分布。两组均未达到 33.33 ms 目标。只读观测结束时有效帧均在 130 / 250 ms 内，未执行状态机决策、写前复核或串口运动写入，不能据此判断运动时是否满足时效。
+- 360 次腕部采样全部可复算插值，首 2 次夹到历史起点。第 1 个周期没有新鲜 Gemini 帧，其余 359 个周期均有双路目标。腕部帧号跨过 194 帧，单槽取最新帧时未消费这些帧。存图阶段腕部和 Gemini 各 180 份，约 1.15 GB，零队满、零写入失败。配对只保证控制线程消费的帧可追溯，不等同于硬件同步曝光或相机全帧录像。
+- 两个存图段（03:16:53 PNG、03:20:23 BMP）各 180 对原图离线重算。按 `offline_camera_models["848x530"]`、封板外参、工作区 ROI 和 NPZ 中的校正深度与实际遮罩调用 `detect_blue_cube_from_rgbd`，用重算顶高及 `_external` 筛选的外置结果、腕部原图、`receive_s`、`q_image_deg`、`dq_image_rad_s` 按序调用 `WristBlueTracker.observe`（YOLO 启用，每段重新建锁）。两路各 360/360 个中心与日志逐轴最大差均小于 0.0005 mm，即日志舍入范围。该结果验证回放一致性，未测物理定位精度。
+
+### 入口与字段
+
+- `observe N` 通过主入口 `--pick-only --observe-samples N` 采集，不配置舵机、不进入运动或异常冻结写入。对照参数 `--compare-frames` 只用于该模式，N 为不小于 8 的 4 的倍数。使用默认日志路径时，保存脚本退出设备后自动核验。原图默认关闭，短时排查可给 `observe` 或 M2.1 入口加 `--sync-frames`；旧参数 `--wrist-frames NEW_DIR` 单独保存 PNG。诊断输出使用新目录和新日志。
+- [主入口](../task2_visual_servoing/scripts/run_task2_pick_stack.py) 写 `pick_recording` 配置头。单调秒 `cycle_s` 为主循环开始，`joint_s` 为读反馈中点。有新腕部帧即记录估计曝光与插值，即使无有效顶高也可核对时序，是否实际定位看 `obs_s` 和 `wrist_mm`。只读用 `observe_end` 代替决策，正常闭环保留 `pick_decision` / `pick_stream`。平滑移动守卫 `pick_guard` 不要求独立决策。
+- 双路模式 `raw_bmp` 和 `gemini_npz` 分别指向无损腕部图和同次外置检测的 `bgr`、`depth_mm`（float32，已校正，禁止重复补偿）、`robot_mask`、`timestamp_s`。外置检测结果和帧由 `get_latest_detection()` 同锁返回，时间为接收时刻 `gemini_frame_s`。蓝块未检出时仍可保留遮罩，`gemini_s` 为空。相同外置帧复用文件。两路各自最多排队 8 帧。
+- [核验器](../task2_visual_servoing/scripts/check_pick_recording.py) 核对 `sample_id`、历史插值、文件解码、帧号和时间戳、队满与关闭统计、流式动作写入结果。缺文件、缺决策、队满、写入失败或运行报错会非零退出。旧日志缺少配置头时拒绝判定。配对检查与周期达标分开评估。下一步先复核机位、自检与未存图时的视觉耗时，再受监护对照悬停及缓降时的决策、实际写入和写前时效。
+
+**回归**　在仓库根目录执行 `.venv-arm/bin/python -m unittest discover -s task2_visual_servoing/tests -t .`，238/238 通过，含 [8 项同步记录测试](../task2_visual_servoing/tests/test_pick_recording.py)。两种 `scripts/task2-so101 dry-run`（含与不含 `--pick-only`）和两个启动脚本的 `bash -n` 均通过。用上述 03:20:23 日志替代采集端复查保存脚本，自动生成的报告除本轮目录名外与独立核验结果一致。
+
 ## 2026-12-20 棋盘格与同步诊断
 
 - 实机采集已由现有会话 `outputs/wrist-latency-calib/session-20261220-021457` 完成。三轮 8×5 棋盘格、24.86 mm、腕部 1280×720、combo 轨迹。用下方命令在独立目录复算，避免覆盖采集报告。
 - 本轮离线复核通过。速度相关建议值 57.77 ms。采集时 25 ms、复算时工作树配置 56 ms、建议值三组对应的静物 XY 标准差中位数为 1.21 / 0.66 / 0.72 mm，伪速度 P95 中位数为 28.6 / 21.2 / 21.4 mm/s，超过 25 mm/s 共 47 / 20 / 21 帧。每轮建议值按工具各轮估计计算。报告和终端按当前配置标注对照组。棋盘格结果不能代替蓝块闭环验收。
 - 实机入口带 `--motion-log` 时记录控制线程消费的观测。按 `sample_id` 关联 `pick_sample` 或 `descent`、`pick_decision` 及流式动作的 `pick_stream`。后者记录写入返回或拦截时刻，实际下发角见相邻 `stream.sent`。平滑运动中额外的腕部复核记为 `pick_guard`。各 `*_s` 时间点使用同一单调时钟，外层 `t` 为日志启动后的相对秒数。
 - 从 `frame_seq`、`receive_s`、`exposure_est_s`、`joint_s`、`joint_deg`、`history_start_s`、`q_image_deg` 核对曝光估计与关节历史。无新帧时接收信息为空，`obs_s` 可仍指向上一帧。曝光估计早于历史起点时插值会夹到端点。
-- 受监护按[手册](Task2实机调试与协作学习手册.md)先做只读检查与悬停验证。需要原图时在主入口参数中同时提供 `--motion-log <本轮目录>/motion.jsonl --wrist-frames <本轮目录>/wrist`，图像目录须尚不存在。后台最多排队 8 帧。核对 `raw_png` 文件存在、`queue_full` 和退出时 `wrist_frames_closed.failed`，缺图不能当作相机断帧。原图默认关闭，需预留磁盘空间并对照有无存图的控制周期。待实机检查日志配对、耗时、静止块误报和移动保护。
+- 受监护按[手册](Task2实机调试与协作学习手册.md)先做只读检查与悬停验证。需要原图时在主入口参数中同时提供 `--motion-log <本轮目录>/motion.jsonl --wrist-frames <本轮目录>/wrist`，图像目录须尚不存在。后台最多排队 8 帧。核对 `raw_png` 文件存在、`queue_full` 和退出时 `wrist_frames_closed.failed`，缺图不能当作相机断帧。原图默认关闭，需预留磁盘空间并对照有无存图的控制周期。静臂配对及耗时见上文，运动闭环的静止块误报和移动保护待测。
 
 ```bash
 .venv-arm/bin/python -m task2_visual_servoing.scripts.calibrate_wrist_latency \

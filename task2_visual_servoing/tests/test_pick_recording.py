@@ -1,0 +1,161 @@
+"""只读采集和诊断记录，测试时不打开设备。"""
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+from ..scripts import run_task2_pick_stack as runner
+from ..scripts.check_pick_recording import audit
+from ..core.wrist_stream import WristFrame
+from ..perception.gemini305_rgbd import DetectionFrame, Gemini305Stream
+
+
+class RecordingTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = runner.load_config()
+        self.kin = runner.SO101Kinematics(self.cfg)
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.log = self.root / "motion.jsonl"
+
+    def observe(self, failure=False, compare=False):
+        args = runner._arguments(["--pick-only", "--observe-samples", "8" if compare else "2", "--no-yolo-gate",
+                                  "--compare-frames" if compare else "--sync-frames", "--motion-log", str(self.log)])
+        arm = Mock()
+        arm.read_joint_bounds.return_value = self.kin.bounds
+        arm.motor_snapshot.return_value = (np.r_[self.cfg["home_deg"], 45.], {"gripper": 2150})
+        now = time.monotonic()
+        bgr = np.ones((4, 6, 3), np.uint8)
+        wrist = Mock()
+        wrist.read_latest.side_effect = ([None] * self.cfg["camera_warmup_frames"] +
+                                         [WristFrame(bgr, now, 1, 30.), RuntimeError("disconnect")
+                                          if failure else TimeoutError()])
+        if compare:
+            wrist.read_latest.side_effect = ([None] * self.cfg["camera_warmup_frames"] +
+                                             [WristFrame(bgr, now - 0.01 + i * 0.001, i, 30.) for i in range(8)])
+        gemini = Mock()
+        frame = DetectionFrame(bgr, np.full((4, 6), 321.4, np.float32), bgr[:, :, 0], now)
+        gemini.get_latest_detection.return_value = (None, frame)
+        with (patch.object(runner, "Gemini305Stream", return_value=gemini),
+              patch.object(runner, "WristCameraStream", return_value=wrist),
+              patch.object(runner, "SO101ServoBus", return_value=arm),
+              patch.object(runner.M21StateMachine, "step") as step):
+            if failure:
+                with self.assertRaisesRegex(RuntimeError, "disconnect"):
+                    runner._run_live(self.cfg, self.kin, args)
+            else:
+                self.assertEqual(runner._run_live(self.cfg, self.kin, args), 0)
+            step.assert_not_called()
+        allowed = {"connect", "disconnect", "read_joint_bounds", "motor_snapshot",
+                   "set_pose_listener", "check_servo_health", "open_gripper_percent"}
+        self.assertFalse({call[0] for call in arm.method_calls} - allowed)
+        arm.disconnect.assert_called_once()
+        rows = [json.loads(line) for line in self.log.read_text().splitlines()]
+        rows[0].update(image_size=[6, 4], profile=[6, 4, 30])
+        self.save(rows)
+        return rows
+
+    def save(self, rows):
+        self.log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    def test_observe_and_reuse_missing_target_frame(self):
+        rows = self.observe()
+        samples = [row for row in rows if row["event"] == "pick_sample"]
+        self.assertEqual(len(samples), 2)
+        self.assertIsNone(samples[1]["raw_bmp"])
+        self.assertTrue(audit(self.root)["paired"])
+        self.assertEqual(samples[0]["gemini_npz"], samples[1]["gemini_npz"])
+        with np.load(samples[0]["gemini_npz"]) as data:
+            self.assertEqual(float(data["timestamp_s"]), samples[0]["gemini_frame_s"])
+            np.testing.assert_array_equal(data["robot_mask"], 1)
+            np.testing.assert_allclose(data["depth_mm"], 321.4)
+
+    def test_observe_failure_never_brakes_or_commands(self):
+        self.assertEqual(self.observe(True)[-1]["event"], "error")
+
+    def test_compare_checks_only_enabled_cycles_and_excludes_boundaries(self):
+        rows = self.observe(compare=True)
+        samples = [row for row in rows if row["event"] == "pick_sample"]
+        self.assertEqual([row["sample_id"] for row in samples if row["raw_bmp"]], [3, 4, 5, 6])
+        report = audit(self.root)
+        self.assertTrue(report["paired"], report)
+        self.assertEqual(report["comparison"]["n_off"], 2)
+        self.assertEqual(report["comparison"]["n_on"], 2)
+        self.assertEqual(report["files"], {"wrist": 4, "gemini": 1})
+
+    def test_audit_detects_missing_files_interpolation_and_duplicates(self):
+        rows = self.observe()
+        first = next(r for r in rows if r["event"] == "pick_sample")
+        Path(first["raw_bmp"]).unlink()
+        first["q_image_deg"][0] += 1
+        first["gemini_s"] = first["gemini_frame_s"] + 0.1
+        first["queue_full"] = True
+        rows.append(next(r for r in rows if r["event"] == "observe_end"))
+        self.save(rows)
+        report = audit(self.root)
+        self.assertFalse(report["paired"])
+        self.assertEqual(set(report["issues"]), {"wrist_bad_file", "interpolation", "gemini_mismatch",
+                                                 "queue_full", "duplicate_event"})
+
+    def test_control_requires_one_write_result_per_stream_only(self):
+        rows = self.observe()
+        rows[0]["observe_samples"] = None
+        for r in rows:
+            if r["event"] == "observe_end":
+                r.update(event="pick_decision", decision_s=r["completed_s"],
+                         action="STREAM_JOINTS" if r["sample_id"] == 1 else "HOLD")
+        self.save(rows)
+        self.assertEqual(audit(self.log)["issues"], {"stream": 1})
+        rows.append(dict(event="pick_stream", sample_id=1, completed_s=time.monotonic(), sent=False))
+        self.save(rows)
+        self.assertTrue(audit(self.log)["paired"])
+
+    def test_detection_frame_tracks_processed_frame_and_invalidates_on_pose_gap(self):
+        stream = Gemini305Stream(self.cfg)
+        stamp = time.monotonic()
+        stream.enable_robot_exclusion(self.kin)
+        stream.update_robot_pose(stamp, self.cfg["home_deg"])
+        bgr = np.zeros((4, 6, 3), np.uint8)
+        depth = np.zeros((4, 6), np.float32)
+        mask = np.ones((4, 6), np.uint8)
+        stream.K = stream.dist = stream.roi = None
+
+        def read():
+            stream._stop.set()
+            return bgr, depth, stamp
+
+        with (patch.object(stream, "_read_frame", side_effect=read),
+              patch.object(stream, "_robot_exclusion_mask", return_value=(True, mask)),
+              patch("task2_visual_servoing.perception.gemini305_rgbd.detect_blue_cube_from_rgbd", return_value=None)):
+            stream._capture()
+        stream._latest_frame = (bgr.copy(), depth.copy(), stamp + .02)
+        cube, frame = stream.get_latest_detection()
+        self.assertIsNone(cube)
+        self.assertIs(frame.bgr, bgr)
+        self.assertIs(frame.robot_mask, mask)
+        self.assertEqual(frame.timestamp_s, stamp)
+        stream.update_robot_pose(stamp + 1., self.cfg["home_deg"])
+        self.assertEqual(stream.get_latest_detection(), (None, None))
+
+    def test_compare_cannot_launch_a_motion_run(self):
+        import io
+        from contextlib import redirect_stderr
+        for flags in ([], ["--observe-samples", "0"], ["--observe-samples", "9"],
+                      ["--observe-samples", "8", "--track-only"], ["--observe-samples", "8", "--dry-run"]):
+            with self.subTest(flags=flags), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                runner._arguments(["--pick-only", "--compare-frames", "--motion-log", str(self.log), *flags])
+
+    def test_save_failure_does_not_block_and_is_reported(self):
+        import io
+        from contextlib import redirect_stderr
+        with patch.object(runner.cv2, "imwrite", return_value=False), redirect_stderr(io.StringIO()):
+            self.observe()
+        report = audit(self.log)
+        self.assertFalse(report["paired"])
+        self.assertEqual(report["issues"]["wrist_writer"], 1)
+        self.assertEqual(report["issues"]["wrist_bad_file"], 1)

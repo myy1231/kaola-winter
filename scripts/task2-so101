@@ -13,6 +13,7 @@ task2-so101 [子命令] [选项] — 启动 Task 2 视觉伺服与 RGB-D 叠放�
 
 常用子命令（可与任意原脚本选项组合）：
   (无参数)        运行完整 Task 2：M2.1 追抓蓝块 + M2.2 对齐叠放绿块 + 回 Home
+  observe N       仅读取 N 个周期，须提供 --motion-log，推荐用 task2-so101-save observe N
   pick [选项]     仅运行 M2.1 追抓蓝块并抬起（等价 --pick-only）
   stack [选项]    仅运行 M2.2 叠放已夹持蓝块（等价 --m22-only）
   check [选项]    只读桌面绿/蓝块 RGB-D 体检（不动机械臂）
@@ -37,6 +38,14 @@ case "$1" in
   -h|--help)
     usage
     exec "$python_bin" -m task2_visual_servoing.scripts.run_task2_pick_stack --help
+    ;;
+  observe)
+    shift
+    if [[ ! ${1:-} =~ ^[1-9][0-9]*$ ]]; then
+      echo "observe 需要正整数采样周期数" >&2
+      exit 2
+    fi
+    exec "$python_bin" -u -m task2_visual_servoing.scripts.run_task2_pick_stack --pick-only --observe-samples "$@"
     ;;
   pick)
     shift

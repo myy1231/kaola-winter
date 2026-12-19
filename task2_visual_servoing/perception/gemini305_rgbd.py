@@ -31,6 +31,16 @@ class ExternalCubeEstimate:
 
 
 @dataclass(frozen=True)
+class DetectionFrame:
+    """M2.1 检测实际使用的不可改写数组引用。未检出时也保留原帧。"""
+
+    bgr: np.ndarray
+    depth_mm: np.ndarray
+    robot_mask: np.ndarray
+    timestamp_s: float
+
+
+@dataclass(frozen=True)
 class PlaneCheck:
     """Gemini RGB camera 系平面自检报告，法向夹角用 deg，偏移和残差用 mm。"""
 
@@ -426,7 +436,7 @@ class Gemini305Stream:
         self.device = None
         self.worker = None
         self._stop = Event()
-        self._latest = None
+        self._latest = self._detection_frame = None
         self._latest_frame = None
         self.latest_depth_scale_mm: float | None = None
         self._error = None
@@ -454,7 +464,7 @@ class Gemini305Stream:
             self._exclusion_latency_s = latency_s
             self._exclusion_generation += 1
             self._pose_epoch_s = -np.inf
-            self._latest = None
+            self._latest = self._detection_frame = None
 
     def disable_robot_exclusion(self) -> None:
         """离开抓取阶段时清空关节历史，叠放阶段独立按持物包络投影。"""
@@ -466,7 +476,7 @@ class Gemini305Stream:
             self._pose_history.clear()
             self._exclusion_generation += 1
             self._pose_epoch_s = -np.inf
-            self._latest = None
+            self._latest = self._detection_frame = None
 
     def update_robot_pose(self, timestamp_s: float, q_deg: np.ndarray) -> None:
         """记录单调时钟下的五轴实测角度，忽略无效或乱序反馈。"""
@@ -479,7 +489,7 @@ class Gemini305Stream:
             # 即使断档期间无人读取，也不能让恢复前的缓存或在途结果重新生效。
             if (self._exclusion_kin is not None and self._pose_history
                     and timestamp_s - self._pose_history[-1][0] > self._exclusion_max_age_s):
-                self._latest = None
+                self._latest = self._detection_frame = None
                 self._exclusion_generation += 1
                 self._pose_epoch_s = timestamp_s
             self._pose_history.append((timestamp_s, q))
@@ -567,7 +577,7 @@ class Gemini305Stream:
         try:
             ob = _load_sdk(self.sdk_path)
             self._stop.clear()
-            self._latest = self._latest_frame = self._error = self.plane_report = None
+            self._latest = self._detection_frame = self._latest_frame = self._error = self.plane_report = None
             # 提前解析属性 ID，确保选定设备后即使初始化失败也能恢复 AE/AWB。
             self._auto_ids = tuple(getattr(ob.OBPropertyID, "OB_PROP_" + p) for p in self.AUTO)
             self.latest_depth_scale_mm = None
@@ -742,7 +752,7 @@ class Gemini305Stream:
                 if not ready:
                     with self._pose_lock:
                         if generation == self._exclusion_generation:
-                            self._latest = None
+                            self._latest = self._detection_frame = None
                     continue
                 cube = detect_blue_cube_from_rgbd(
                     rgb, depth, self.K, self.dist, self.T_base_ext, self.roi,
@@ -756,13 +766,15 @@ class Gemini305Stream:
                     # 采集或检测期间可能切换遮挡状态或跨过位姿断档，禁止旧纪元结果回写。
                     if generation != self._exclusion_generation or timestamp < self._pose_epoch_s:
                         continue
+                    if robot_mask is not None:
+                        self._detection_frame = DetectionFrame(rgb, depth, robot_mask, timestamp)
                     if cube is not None:
                         self._latest = replace(cube, timestamp_s=timestamp)
                     elif self._exclusion_kin is not None:
                         # 下探时当前帧已无法定位蓝块，不让控制端继续使用遮挡前的中心。
                         self._latest = None
         except Exception as error:
-            self._latest = None
+            self._latest = self._detection_frame = None
             self._latest_frame = None
             self._error = error
 
@@ -776,20 +788,25 @@ class Gemini305Stream:
         return None
 
     def get_latest_cube(self) -> ExternalCubeEstimate | None:
-        """读取时复核蓝块和遮挡位姿的时效，避免两帧之间沿用过期反馈。"""
+        return self.get_latest_detection()[0]
+
+    def get_latest_detection(self) -> tuple[ExternalCubeEstimate | None, DetectionFrame | None]:
+        """同锁读取蓝块与实际检测帧。禁止用可能已先行刷新的 _latest_frame 补配。"""
         if self._error is not None:
             raise RuntimeError("Gemini capture failed") from self._error
         now = time.monotonic()
         with self._pose_lock:
             if self._exclusion_kin is not None:
                 if not self._pose_history or abs(now - self._pose_history[-1][0]) > self._exclusion_max_age_s:
-                    self._latest = None
+                    self._latest = self._detection_frame = None
                     self._exclusion_generation += 1
-                    return None
-            cube = self._latest
+                    return None, None
+            cube, frame = self._latest, self._detection_frame
+        if frame is not None and not 0 <= now - frame.timestamp_s <= self._max_age_s:
+            frame = None
         if cube is not None and 0 <= now - cube.timestamp_s <= self._max_age_s:
-            return cube
-        return None
+            return cube, frame
+        return None, frame
 
     def close(self) -> None:
         """停止后台线程和管线，退出时尝试恢复彩色与深度 AE 及彩色 AWB。"""
@@ -823,4 +840,4 @@ class Gemini305Stream:
                         self._auto_ids = ()
                         self._context = None
                         self.disable_robot_exclusion()
-                        self._latest = self._latest_frame = None
+                        self._latest = self._detection_frame = self._latest_frame = None
