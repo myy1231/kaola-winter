@@ -12,6 +12,7 @@ from ..core.kinematics import SO101Kinematics
 from ..core.servo_bus import ARM_STEP_CEILING_DEG
 from ..perception.gemini305_rgbd import ExternalCubeEstimate
 from ..perception.wrist_tracker import WristObservation
+from .descent_speed import SpeedReview
 from .ibvs_controller import StackedIBVSController
 
 
@@ -79,6 +80,8 @@ class M21StateMachine:
         self.z_top_mm = fixed_top_z_mm
         self._started = self._last_step = self._entered = None
         self._stable_since = self._lost_since = None
+        # 默认沿用瞬时超速中断。仅离线对照显式注入暂停复核策略。
+        self.speed_review: SpeedReview | None = None
         self._descent_anchor = None
         self._descent_external = None
         self._descent_z = None
@@ -107,6 +110,8 @@ class M21StateMachine:
     def _transition(self, state: State, now: float, reason: str) -> None:
         """连续流式缓降保留悬停预紧，其他换态清除控制器历史。"""
         continuous = self.state == State.IBVS_TRACK and state == State.IBVS_DESCENT
+        if self.speed_review is not None:
+            self.speed_review.reset()
         self.state = state
         self._entered = now
         self.last_transition_reason = reason
@@ -208,7 +213,7 @@ class M21StateMachine:
         return self._descent_fault(q, self._wrist(now, obs), self._external(now, ext)) is None
 
     def _descent_fault(self, q: np.ndarray, obs: WristObservation | None,
-                       ext: ExternalCubeEstimate | None) -> str | None:
+                       ext: ExternalCubeEstimate | None, *, check_speed: bool = True) -> str | None:
         """使用已通过时效检查的两路观测，返回首个打断原因供终端和运动日志共用。"""
         cfg = self.cfg
         if obs is None:
@@ -242,7 +247,9 @@ class M21StateMachine:
         # 仅在其他保护全部通过后，才允许区分测速重建和真实异常。
         if not obs.velocity_valid:
             return self._NO_VELOCITY
-        if not obs.target_speed_mm_s <= cfg["push_speed_mm_s"]:
+        if not np.isfinite(obs.target_speed_mm_s):
+            return "invalid wrist speed"
+        if check_speed and obs.target_speed_mm_s > cfg["push_speed_mm_s"]:
             return f"wrist speed {obs.target_speed_mm_s:.2f} mm/s (limit {cfg['push_speed_mm_s']:g})"
         return None
 
@@ -446,8 +453,27 @@ class M21StateMachine:
             return StateAction(ActionType.HOLD, reason="Waiting for a fresh recovery target")
 
         if self.state == State.IBVS_DESCENT:
-            fault = self._descent_fault(q, obs, ext)
+            review = self.speed_review
+            fault = self._descent_fault(q, obs, ext, check_speed=review is None)
             last = self._last_descent_velocity_s
+            if review is not None:
+                if fault is None:
+                    pending = review.pending_since is not None
+                    verdict = review.update(now, obs.timestamp_s, obs.center_base_mm[:2], obs.target_speed_mm_s)
+                    if verdict == "hold":
+                        self._stable_since = None
+                        self.controller.reset()
+                        return StateAction(ActionType.HOLD, reason="Confirming wrist speed")
+                    if verdict == "retreat":
+                        fault = "wrist speed confirmed or review expired"
+                    elif pending:
+                        # 不追赶暂停前的下降参考，也不改变起始移位锚点。
+                        self._descent_z = tcp[2]
+                elif review.pending_since is not None:
+                    # 复核中失去连续观测时禁止再延长等待或恢复下降。
+                    last = None
+                else:
+                    review.reset()
             # 腕部完全漏检时，Gemini 可以短暂维持目标锁，不能代替腕部测速或授权下降。
             # 固定使用最后有效腕部时间和初始锚点，外置连续来帧也不能延长等待。
             if (obs is None and ext is not None and ext.timestamp_s is not None

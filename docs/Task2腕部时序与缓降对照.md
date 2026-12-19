@@ -12,3 +12,48 @@
 .venv-arm/bin/python -m task2_visual_servoing.scripts.calibrate_wrist_latency \
   --replay outputs/wrist-latency-calib/session-20261220-021457 --out-dir "$(mktemp -d)"
 ```
+
+## 2026-12-20 三种缓降策略的离线对照
+
+[时序入口](../task2_visual_servoing/scripts/compare_ibvs_timing.py)从已对准的 `IBVS_DESCENT` 开始，到首次中断、超时或授权 `FINAL_GRASP` 为止。三组共用主入口 `_pick_machine()` 和 `_sample_q()`、腕部跟踪器、实机标定和同一扰动序列。实机仍采用瞬时超速中断。候选策略只由离线脚本注入。
+
+- `instant` 沿用相邻两帧的基座 XY 位移除以接收间隔。
+- `trend` 在有三个连续样本时用 XY 对时间的最小二乘斜率模长代替两帧速度，窗口不足时用瞬时速度。
+- `review` 由 [SpeedReview](../task2_visual_servoing/control/descent_speed.py) 处理。任一速度超过 25 mm/s 立即保持。瞬时和趋势共用最新样本，同帧同时超限也要等下一张独立图像。复核时趋势仍超过 25 mm/s 且瞬时超过 10 mm/s 则中断，两者均不超过 10 mm/s 才恢复，其余情况保持，达到 250 ms 中断。重复时间戳不提供新证据。暂停清除控制参考与稳定计时，恢复从实测高度推进，保留位移锚点。遮挡、失效、7.5 mm 移位、5 mm 对准、偏航与边界保护仍优先。
+
+### 复现
+
+在仓库根目录运行。输出文件必须是新文件。不传 `--log` 使用固定 30 Hz 和 2 ms 帧龄。
+
+```bash
+out=$(mktemp -d)
+log=outputs/task2-so101-runs/run-20261220-012226-1ZiUjF/motion.jsonl
+.venv-arm/bin/python -m task2_visual_servoing.scripts.compare_ibvs_timing --output "$out/fixed.json"
+.venv-arm/bin/python -m task2_visual_servoing.scripts.compare_ibvs_timing --log "$log" --output "$out/measured.json"
+.venv-arm/bin/python -m task2_visual_servoing.scripts.compare_ibvs_timing --log "$log" \
+  --quantize --jitter-px 1 --compensation-ms 25 --scenario static --scenario slow --scenario push \
+  --output "$out/stress.json"
+.venv-arm/bin/python -m unittest task2_visual_servoing.tests.test_ibvs_timing
+```
+
+原日志单独复算 110 个三帧窗口，最高 21.11 mm/s。5 个历史超速点均得到 `hold`。每段在中断后缺少连续观测，无法据此推断能否恢复。闭环另取 125 个有效接收间隔及帧龄，按先后拼接、循环复用。各策略从相同状态重新运动并按曝光真值重画，不能将结果当作历史实机轨迹。
+
+一阶关节响应时间常数 38 ms。接收时间减 `--latency-ms` 确定渲染时刻，减配置值或 `--compensation-ms` 回查最近 14 组编码器读数。两者默认均为 56 ms。本轮以 5 ms 计算、3 ms 写入、种子 7 做确定性对照。可用 `--compute-ms`、`--write-ms`、`--bias-deg` 改变耗时及肩轴读数偏置。超时保留旧指令，单槽缓存合并旧帧。检查写前时效、外置位移、相对上次指令的步长以及相对反馈的跟随误差。记录写前拦截及写入生效时已过期的数量。合成图用 HSV，Gemini 为 30 Hz 理想几何观测，未覆盖真实 YOLO、总线、夹爪接触和回抬执行耗时。
+
+### 结果与决策
+
+固定和实测两种时序各 10 场景 × 3 策略，另加 9 组压力对照。下表为实测时序，扰动从虚拟时间 0.65 s 开始。响应按首次保持或中断命令的模拟生效时刻计算。额外下降是从推移开始到退出缓降期间各指令生效时采样的最大下移量。回退列指状态机退出缓降的指令时刻，不代表已经完成回抬。
+
+| 情况 | 两帧瞬时 | 三帧趋势 | 暂停复核 |
+| --- | --- | --- | --- |
+| 静止、远伸静止 | 均授权下探 | 同左 | 同左，最大 XY 误差分别 0.222、0.120 mm |
+| 单帧横向偏移 11 px | 45.57 mm/s 触发中断 | 继续下探 | 保持 118.7 ms 后恢复并授权下探 |
+| 单帧漏检、60 ms 断帧 | 均保持后恢复 | 同左 | 均保持 116.9 ms 后恢复 |
+| 120 ms 断帧、360 ms 时间戳冻结 | 均中断 | 同左 | 同左 |
+| 30 mm/s 慢移，停下行 / 回退 / 额外下降 | 174.0 / 174.0 ms / 1.724 mm | 238.6 / 238.6 ms / 2.123 mm | 174.0 / 238.6 ms / 1.724 mm |
+| 350 mm/s 快推，最多 35 mm | Gemini 写前拦截，57.1 / 119.9 ms / 0.339 mm | 同左 | 同左 |
+| 画面冻结 360 ms 但时间戳持续更新 | 冻结期间仍写 6 次 | 同左 | 同左 |
+
+固定 30 Hz 下，11 px 偏移使两帧和三帧同时超限，单独使用任一方案都会中断。联合方案等待独立新帧，100 ms 后恢复。慢移首次停止分别为 93.33 / 126.67 / 93.33 ms。压力组模拟 4096 tick 编码器、1 px 抖动与旧 25 ms 补偿，联合方案慢移首次停止延至 238.6 ms，299.4 ms 因 Gemini 移位回退，额外下降 2.22 mm。各项均为单次可复现对照，不代表成功率。
+
+**保留联合方案作离线候选。** 实测时序下慢移至首次停止已达 174 ms，确认回退时真实水平误差可达 6.998 mm，观测对应过去的姿态。冻结重打时间戳仍可绕过时效判定，固定 30 Hz 时冻结期间甚至写了 11 次。下一步用同步原图对照相邻画面、帧号和机械臂自运动，验证冻结检测及误报，再结合实测处理与写入时间评估慢移保护。受监护实机仅验证当前已启用版本，先查日志完整性与静止块缓降，再复核真实移动时首次停止和回退。没有完成实机闭环验收。

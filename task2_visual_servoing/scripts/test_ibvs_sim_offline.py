@@ -42,7 +42,8 @@ class ScenarioResult:
 
 
 def render_top(kin: SO101Kinematics, q_deg: np.ndarray, target: np.ndarray, size: tuple,
-               *, yaw_deg: float = 0.0, ruler: bool = False) -> np.ndarray:
+               *, yaw_deg: float = 0.0, ruler: bool = False,
+               jitter_px: tuple[float, float] = (0., 0.)) -> np.ndarray:
     """Rasterize the textured top face through the calibrated wrist camera."""
     camera = kin.forward_camera(q_deg)
     theta = np.deg2rad(yaw_deg)
@@ -57,6 +58,7 @@ def render_top(kin: SO101Kinematics, q_deg: np.ndarray, target: np.ndarray, size
     if np.any(cam[:, 2] <= 0):
         return image
     uv = cv2.projectPoints(cam, np.zeros(3), np.zeros(3), kin.K, kin.dist)[0][:, 0]
+    uv += jitter_px
     if not np.isfinite(uv).all() or np.max(abs(uv)) > 1e5:
         return image
     cv2.fillPoly(image, [np.rint(uv).astype(np.int32)], (220, 63, 18))
