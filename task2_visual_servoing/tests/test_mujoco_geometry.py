@@ -188,3 +188,55 @@ class JawCalibrationTest(unittest.TestCase):
             self.assertLess(item["nominal_mm"]["moving_finger"], -5.)
             self.assertLess(abs(item["candidate_mm"]["moving_finger"]), 1.)
             self.assertAlmostEqual(item["candidate_mm"]["fixed_finger"], item["nominal_mm"]["fixed_finger"])
+
+    def test_inconsistent_zero_rechecks_and_restores_cube(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from task2_visual_servoing.scripts.check_mujoco_trajectory import _cube_distance_mm
+
+        data = SimpleNamespace(geom_xpos=np.array([[.2, .1, .03]]))
+        saved = data.geom_xpos.copy()
+
+        def distance(model, state, cube, finger, limit, points):
+            points[:] = [0, 0, 0, .015, 0, 0]
+            if np.array_equal(state.geom_xpos, saved):
+                return 0.
+            return .015
+
+        with patch.object(mj, "mj_geomDistance", side_effect=distance):
+            self.assertAlmostEqual(_cube_distance_mm(None, data, 0, 1), 15.)
+        np.testing.assert_array_equal(data.geom_xpos, saved)
+
+        def inconsistent(*args):
+            distance(*args)
+            return 0.
+
+        with patch.object(mj, "mj_geomDistance", side_effect=inconsistent):
+            with self.assertRaises(ValueError):
+                _cube_distance_mm(None, data, 0, 1)
+        np.testing.assert_array_equal(data.geom_xpos, saved)
+
+    def test_loaded_feedback_bounds_and_pose_invariance(self):
+        from task2_visual_servoing.scripts.check_loaded_jaw import jaw_angles, place_cube
+        from task2_visual_servoing.sim.scene import Layout, load_scene
+
+        fit = dict(train_tick_bounds=[1811, 2146], slope_deg_per_tick=.088, angle_at_1800_deg=20.82,
+                   rows=[dict(tick=1811, nominal_deg=15.), dict(tick=2146, nominal_deg=40.)])
+        self.assertAlmostEqual(jaw_angles(fit, 1813)[1], 21.964)
+        for tick in (1804, 2147, np.nan):
+            with self.assertRaises(ValueError):
+                jaw_angles(fit, tick)
+
+        cfg = load_config()
+        kin = SO101Kinematics(cfg)
+        model, data = load_scene(cfg, kin, "1280x800", Layout())
+        # 固定指最近球面在工具 X = -0.55 mm。40 mm 方块右面在 -6 mm。
+        for roll in np.linspace(-145, -45, 21):
+            q = np.array(cfg["home_deg"])
+            q[4] = roll
+            set_arm(model, data, kin, q, 0.)
+            tool = kin.forward_tool(q)
+            center = tool[:3, 3] + tool[:3, :3] @ [-26., 0., 0.]
+            result = place_cube(model, data, center, tool[:3, :3], 22.)
+            self.assertAlmostEqual(result["fixed_finger"], 5.45, places=3)
+            self.assertLess(result["moving_finger"], -3.)

@@ -26,6 +26,35 @@ def finger_kind(model, geom):
     return None
 
 
+def _cube_distance_mm(model, data, cube, finger):
+    """3.3.7 偶发返回零但两见证点相隔数毫米。对矛盾结果做微扰复核。"""
+    points = np.empty(6)
+
+    def query():
+        distance = mj.mj_geomDistance(model, data, cube, finger, .1, points) * 1000
+        if distance == 0 and np.linalg.norm(points[:3] - points[3:]) > 1e-6:
+            return None
+        return distance
+
+    result = query()
+    if result is not None:
+        return result
+    # mj_geomDistance 直接读取 geom_xpos（米），各轴仅平移 1–3 nm，不推进物理时钟。
+    center = data.geom_xpos[cube].copy()
+    valid = []
+    try:
+        for step in (1, -1, 2, -2, 3, -3):
+            data.geom_xpos[cube] = center + step * 1e-9
+            value = query()
+            if value is not None:
+                valid.append(value)
+    finally:
+        data.geom_xpos[cube] = center
+    if len(valid) < 2 or np.ptp(valid) > .01:
+        raise ValueError(f"Inconsistent distance between cube and geom {finger}: {valid}")
+    return float(np.median(valid))
+
+
 def finger_distances_mm(model, data):
     """按当前姿态求两指到蓝块的最小有符号距离，负值表示穿透。"""
     cube = model.geom("blue_cube_geom").id
@@ -36,7 +65,7 @@ def finger_distances_mm(model, data):
         if kind and geom.group[0] in (3, 4):
             finger_geoms[kind].append(i)
     return {
-        name: min(mj.mj_geomDistance(model, data, cube, i, .1, None)*1000 for i in ids)
+        name: min(_cube_distance_mm(model, data, cube, i) for i in ids)
         for name, ids in finger_geoms.items()
     }
 
