@@ -219,11 +219,15 @@ flowchart TD
 - 检测到方块瞬时速度 **`> 25.0 mm/s`**（有人突然来推块）；
 - 腕部视角触发了 `partial_occlusion`（例如快接近顶面时，活动指边缘开始蹭进方块轮廓，且面积比掉到 `min_area_ratio_near_gripper = 0.91` 以下）；
 - 偏航误差恶化超过 **`6.0°`**。
-- 腕部速度或方向无效、目标距边界不足 `8 mm`，或必要观测缺失、过期、置信度过低。
+- 腕部方向无效、目标距边界不足 `8 mm`，或必要观测缺失、过期、置信度过低。
+
+**腕部测速短暂中断**　当前帧须在 `130 ms` 内，写前再次检查。两帧能否测速由帧时间戳之差决定，允许间隔为 `0 < dt ≤ 150 ms`。上一帧在读取关节反馈时已超过 `130 ms`，仍可能与新帧构成有效的测速样本。上一帧只供差分和跟踪使用，不能单独作为过期的控制输入。
+
+断帧或写前取消后，跟踪器重建的首帧可能没有速度。仅当上次有效测速距今不超过 `250 ms`、腕部帧更新且其余检查全部通过，程序才会在 `IBVS_DESCENT` 原位保持一个控制周期，打印 `HOLD  Waiting for next wrist frame to measure velocity`。期间不发下降指令，预抓稳定计时清零。下一周期测速仍无效、任一相机移位超限或其他检查失败，立即中断缓降。单次写前拦截仍会冻结手臂。
 
 这里用滞回避免小扰动导致反复起落。进入缓降要求对准误差不超过 `2 mm`、偏航不超过 `3°`、速度不超过 `10 mm/s`，缓降时分别超过 `5 mm`、`6°`、`25 mm/s` 才触发对应的中断。
 
-**排查静止蓝块反复回退**　看到 `TCP XY error` 时对比 `motion.jsonl` 的 `descent` 记录中 `tcp_mm`、`wrist_mm` 和 `gemini_mm`。若两路目标稳定而 TCP 偏离，优先检查关节反馈和预紧。若提示 `wrist velocity unavailable` 或 `Gemini estimate missing, stale or invalid`，检查观测间隔、帧龄、速度和置信度。写前取消还会单独打印 `HOLD` 原因。保持原有移位与遮挡门限。
+**排查静止蓝块反复回退**　看到 `TCP XY error` 时对比 `motion.jsonl` 的 `descent` 记录中 `tcp_mm`、`wrist_mm` 和 `gemini_mm`。若两路目标稳定而 TCP 偏离，优先检查关节反馈和预紧。看到 `wrist velocity unavailable` 时对比当前帧龄 `wrist_age_s`、前帧龄 `wrist_prev_age_s` 和帧间隔 `wrist_dt_s`。间隔为 `0` 表示未更新，缺少前帧或当前帧时为 `null`。`speed_mm_s=null` 表示无法测速。写前取消会单独打印 `HOLD` 原因，Gemini 移位超限时显示实际偏移和门限。
 
 **受监护复测**　保持人手和杂物远离工作区，按顺序运行 `task2-so101-save check`、`task2-so101-save pick --track-only` 和 `task2-so101-save pick`。前两步确认自检通过且悬停稳定，再用静止蓝块检查能否进入 `FINAL_GRASP` 并完成夹取。缓降中断时，低于悬停目标超过 `2 mm` 会先平滑回抬，其余情况保持。跟踪时跌破悬停下限也会触发回抬，回抬后仍低于下限则终止。若持续掉高或偏离工作区，立即按 `Ctrl+C` 停止并保留日志。
 

@@ -58,6 +58,8 @@ class StateAction:
 class M21StateMachine:
     """协调腕部精追和 Gemini 测高，按门限从悬停过渡到受保护的盲区下探。"""
 
+    _NO_VELOCITY = "wrist velocity unavailable"
+
     def __init__(self, cfg: dict, kin: SO101Kinematics, controller: StackedIBVSController,
                  track_only: bool = False, fixed_top_z_mm: float | None = None,
                  *, require_external: bool | None = None, grasp_tilt_deg: float | None = None,
@@ -80,6 +82,7 @@ class M21StateMachine:
         self._descent_anchor = None
         self._descent_external = None
         self._descent_z = None
+        self._last_descent_velocity_s = None
         self._plunge_xy = None
         self._grasp_tries = 0
         self._pending = None
@@ -210,8 +213,6 @@ class M21StateMachine:
             return "wrist target partially occluded"
         if not obs.orientation_valid:
             return "wrist orientation invalid"
-        if not obs.velocity_valid:
-            return "wrist velocity unavailable"
         if self.require_external and ext is None:
             return "Gemini estimate missing, stale or invalid"
         if self._descent_anchor is None:
@@ -231,11 +232,14 @@ class M21StateMachine:
         margin = self.kin.workspace_signed_margin_mm(target)
         if not margin >= cfg["min_grasp_margin_mm"]:
             return f"workspace margin {margin:.2f} mm (minimum {cfg['min_grasp_margin_mm']:g})"
-        if not obs.target_speed_mm_s <= cfg["push_speed_mm_s"]:
-            return f"wrist speed {obs.target_speed_mm_s:.2f} mm/s (limit {cfg['push_speed_mm_s']:g})"
         roll = abs(self.controller.roll_error(q, obs))
         if not roll <= 6.0:
             return f"yaw error {roll:.2f} deg (limit 6)"
+        # 仅在其他保护全部通过后，才允许区分测速重建和真实异常。
+        if not obs.velocity_valid:
+            return self._NO_VELOCITY
+        if not obs.target_speed_mm_s <= cfg["push_speed_mm_s"]:
+            return f"wrist speed {obs.target_speed_mm_s:.2f} mm/s (limit {cfg['push_speed_mm_s']:g})"
         return None
 
     def final_grasp_observation_ok(self, now: float, q: np.ndarray, obs: WristObservation | None,
@@ -439,12 +443,22 @@ class M21StateMachine:
 
         if self.state == State.IBVS_DESCENT:
             fault = self._descent_fault(q, obs, ext)
+            # 跟踪器在帧间隔过长或写前取消后重新建锁，首帧无法差分。
+            # 仅允许近期连续缓降中的新帧原位等一次，不能用零速替代无效速度。
+            last = self._last_descent_velocity_s
+            if (fault == self._NO_VELOCITY and last is not None
+                    and obs.timestamp_s > last and now - last <= cfg["lost_s"]):
+                self._last_descent_velocity_s = None
+                self._stable_since = None
+                self.controller.reset()
+                return StateAction(ActionType.HOLD, reason="Waiting for next wrist frame to measure velocity")
             if fault is not None:
                 self._transition(State.IBVS_TRACK, now, f"Descent interrupted: {fault}")
                 if tcp[2] < self._hover_z() - 2.0:
                     return self._retreat_to_hover(tcp, q, "Descent retreat")
                 return StateAction(ActionType.HOLD, reason=fault)
 
+            self._last_descent_velocity_s = obs.timestamp_s
             final_z = self.z_top_mm - cfg["grasp_depth_mm"]
             pregrasp_z = self.z_top_mm + cfg["pregrasp_clearance_mm"]
             error = np.linalg.norm(obs.center_base_mm[:2] - tcp[:2])
@@ -508,6 +522,7 @@ class M21StateMachine:
             # 保存两路起始位置，供下降中检测被推或滑动。
             self._descent_anchor = obs.center_base_mm[:2].copy()
             self._descent_external = None if ext is None else ext.center_xyz_base_mm.copy()
+            self._last_descent_velocity_s = obs.timestamp_s
             self._descent_z = self._hover_z()
             self._transition(State.IBVS_DESCENT, now, "Wrist target settled")
         return self._stream(q, obs, self._hover_z(), dt,

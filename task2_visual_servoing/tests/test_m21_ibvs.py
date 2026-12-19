@@ -799,6 +799,107 @@ class M21Test(unittest.TestCase):
         self.assertEqual(action.kind, ActionType.SMOOTH_MOVE)
         np.testing.assert_allclose(self.kin.forward_tcp(action.q_deg)[:3, 3], [230., -20., 125.], atol=1e-4)
 
+    def test_descent_velocity_recovery_never_masks_faults_or_counts_as_settled(self):
+        point = np.array([230., -20., 60.])
+        q = self.kin.topdown_ik(np.array([230., -20., 85.]), 25., 0., seed=self.pose())
+        obs = replace(self.observe(q, point), velocity_valid=True)
+        cold = replace(obs, velocity_valid=False)
+        ext = ExternalCubeEstimate(point, 60., 1300, .9, .9, (0, 0, 35, 35), 0.)
+        shifted = replace(ext, center_xyz_base_mm=point + [0., 0., 8.], top_z_base_mm=68.)
+        for stamp, wrist, external, reason in (
+            (.16, cold, shifted, "Gemini XYZ shift"),
+            (.16, cold, None, "Gemini estimate"),
+            (.16, replace(cold, partial_occlusion=True), ext, "occluded"),
+            (.16, replace(cold, center_base_mm=point + [6., 0., 0.]), ext, "TCP XY error"),
+            (.26, cold, ext, "velocity unavailable"),
+            (.16, cold, ext, None),
+        ):
+            with self.subTest(reason=reason):
+                machine = M21StateMachine(self.cfg, self.kin, StackedIBVSController(self.cfg, self.kin))
+                machine.state = State.IBVS_DESCENT
+                machine.z_top_mm, machine._descent_z = 60., 85.
+                machine._descent_anchor, machine._descent_external = point[:2], point
+                self.assertEqual(machine.step(0., q, np.zeros(5), obs, ext).kind, ActionType.STREAM_JOINTS)
+                action = machine.step(stamp, q, np.zeros(5), replace(wrist, timestamp_s=stamp),
+                                      None if external is None else replace(external, timestamp_s=stamp))
+                if reason:
+                    self.assertIn(reason, machine.last_transition_reason)
+                    self.assertEqual(action.kind, ActionType.SMOOTH_MOVE)
+                    continue
+                self.assertEqual(action.kind, ActionType.HOLD)
+                self.assertIsNone(machine._stable_since)
+                self.assertIsNone(machine.controller._cmd_ref_q)
+                self.assertEqual(machine.step(.22, q, np.zeros(5), replace(obs, timestamp_s=.22), ext).kind,
+                                 ActionType.STREAM_JOINTS)
+                self.assertEqual(machine._stable_since, .22)
+                for t, expected in ((.28, ActionType.HOLD), (.34, ActionType.SMOOTH_MOVE)):
+                    action = machine.step(t, q, np.zeros(5), replace(cold, timestamp_s=t), replace(ext, timestamp_s=t))
+                    self.assertEqual(action.kind, expected)
+                self.assertEqual(machine.state, State.IBVS_TRACK)
+
+    def test_pick_descent_wrist_timing_and_write_veto(self):
+        from task2_visual_servoing.scripts import run_task2_pick_stack as runner
+
+        # 模拟 003119 的上一帧超过控制时效、新帧仍可差分，以及写前 Gemini 瞬时越限。
+        q = np.array([-40.92, 7.34, 6.24, 58.15, -107.21])
+        point = np.r_[self.kin.forward_tcp(q)[:2, 3], 35.741]
+        tool = self.kin.forward_tool(q)
+        yaw = np.degrees(np.arctan2(-tool[0, 1], tool[1, 1])) % 90.
+        image = render_top(self.kin, q, point, self.cfg["image_size"], yaw_deg=yaw)
+        for case in ("jitter", "gap", "veto"):
+            with self.subTest(case=case):
+                clock = SimpleNamespace(now=1., sleep=lambda _: None)
+                clock.monotonic = lambda: clock.now
+                tracker = WristBlueTracker(self.cfg, self.kin)
+                tracker.observe(image, .90, q, np.zeros(5), point[2])
+                machine = runner._pick_machine(self.cfg, self.kin, self.kin.bounds, False)
+                machine.state = State.IBVS_DESCENT
+                machine.z_top_mm, machine._descent_z = point[2], self.kin.forward_tcp(q)[2, 3]
+                machine._descent_anchor, machine._descent_external = point[:2], point
+                arm, wrist, gemini, records = MagicMock(), MagicMock(), MagicMock(), []
+                arm.motor_snapshot.return_value = np.r_[q, 45.], {}
+                live = SimpleNamespace(arm=arm, bounds=self.kin.bounds, poll=lambda: False,
+                                       args=runner._arguments(["--pick-only"]), motion_log=records.append)
+                second = (1.17, 1.14) if case == "gap" else (1.11, 1.08)
+                times = iter([(1., .965), second, (1.22, 1.20), (1.29, 1.26)])
+                cube = ExternalCubeEstimate(point, point[2], 1300, .9, .9, (0, 0, 35, 35), 1.)
+
+                def read(_):
+                    clock.now, stamp = next(times)
+                    cube_now = replace(cube, timestamp_s=clock.now)
+                    veto = replace(cube_now, center_xyz_base_mm=point + [8., 0., 0.])
+                    changed = case == "veto" and clock.now == 1.
+                    gemini.get_latest_cube.side_effect = (cube_now, veto if changed else cube_now)
+                    return SimpleNamespace(bgr=image, timestamp_s=stamp)
+
+                wrist.read_latest.side_effect = read
+                step = machine.step
+
+                def bounded_step(*args):
+                    if wrist.read_latest.call_count == 4:
+                        return StateAction(ActionType.DONE)
+                    action = step(*args)
+                    self.assertEqual(machine.state, State.IBVS_DESCENT, machine.last_transition_reason)
+                    return action
+
+                with (patch.object(runner, "time", clock), patch.object(runner, "_pick_machine", return_value=machine),
+                      patch.object(runner, "WristBlueTracker", return_value=tracker),
+                      patch.object(machine, "step", side_effect=bounded_step), redirect_stdout(io.StringIO())):
+                    runner._run_pick(self.cfg, self.kin, live, gemini, wrist)
+                frames = [r for r in records if r["event"] == "descent"]
+                self.assertEqual(arm.send_stream_goal.call_count, {"jitter": 3, "gap": 2, "veto": 1}[case])
+                self.assertEqual(arm.hold_current_pose.call_count, int(case != "jitter"))
+                if case == "jitter":
+                    self.assertEqual(frames[1]["wrist_prev_age_s"], .145)
+                    self.assertEqual(frames[1]["wrist_dt_s"], .115)
+                    self.assertEqual(frames[1]["speed_mm_s"], 0.)
+                else:
+                    self.assertIsNone(frames[1]["speed_mm_s"])
+                    self.assertEqual(frames[2]["speed_mm_s"], 0.)
+                    if case == "veto":
+                        holds = [r["reason"] for r in records if r["event"] == "hold"]
+                        self.assertIn("Gemini XYZ shift 8.00 mm", holds[0])
+
     def test_descent_fault_identifies_drift_push_and_loss(self):
         machine = M21StateMachine(self.cfg, self.kin, StackedIBVSController(self.cfg, self.kin))
         q = np.array([-48.48, 17.71, -20.75, 72.84, -112.92])
