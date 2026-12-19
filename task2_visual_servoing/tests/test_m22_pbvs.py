@@ -668,7 +668,8 @@ class TestM22(unittest.TestCase):
                 return 65.
 
             def send_stream_goal(self, q_deg, _grip, bounds, *, actual_pose, step_guard,
-                                 max_step_deg, before_write_cancel, preserve_gripper_goal):
+                                 max_step_deg, before_write_cancel, preserve_gripper_goal, z_dir=None):
+                self_outer.assertEqual(z_dir, "hold")
                 self_outer.assertFalse(before_write_cancel())
                 self_outer.assertTrue(preserve_gripper_goal)
                 self_outer.assertLessEqual(max(abs(q_deg-actual_pose[:5])), max_step_deg+1e-8)

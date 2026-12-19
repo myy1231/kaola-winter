@@ -512,7 +512,9 @@ def fit_cube_pose_rgbd(rgb_bgr: np.ndarray, depth_corr_mm: np.ndarray, K: np.nda
                 if np.median(residual) > 2.5:
                     continue
                 depth_top = None
-        confidence = float(iou * min(1., ratio / .65) * min(1., visible / .7) / (1. + rmse / 6.))
+        # 持物模式下夹爪与腕部相机支架在斜视下会合法遮挡 55%–75% 轮廓，按持物可见尺度归一化置信度。
+        visible_ref = .45 if (expected_tilt_R is not None and ignore_mask is not None) else .7
+        confidence = float(iou * min(1., ratio / .65) * min(1., visible / visible_ref) / (1. + rmse / 6.))
         estimate = CubePoseEstimate(xyz, yaw, iou, rmse, confidence, timestamp_s, visible, rotation,
                                     None if check_visible_sides else depth_top, surface_median, estimate_tilt)
         if best is None or estimate.confidence > best.confidence:
@@ -572,8 +574,11 @@ def detect_held_blue_cube_rgbd(rgb_bgr: np.ndarray, depth_corr_mm: np.ndarray, K
         cube_edge_mm=cube_edge_mm, ignore_mask=ignore_mask, prior_xyz_mm=prior,
         search_radius_mm=45., expected_tilt_R=expected_tilt_R, reference_yaw_deg=yaw,
         refine_z=True, min_saturation=165, tracking_hint=tracking_hint, estimate_tilt=estimate_tilt, **fit_options)
-    if (cube is None or np.linalg.norm(cube.center_xyz_base_mm - prior) > max_visual_offset_mm * 1.5
-            or cube.visible_edge_fraction < .30 or cube.iou < .55):
+    if cube is None or np.linalg.norm(cube.center_xyz_base_mm - prior) > max_visual_offset_mm * 1.5 or cube.iou < .55:
+        return None
+    # 竖直缓降阶段腕部相机支架在 45° 斜视下可能仅留 22%–30% 蓝块轮廓边，仅在拟合质量严格达标时放行。
+    if cube.visible_edge_fraction < .30 and (
+            cube.visible_edge_fraction < .22 or cube.iou < .75 or cube.edge_rmse_px > 2.0):
         return None
     return cube
 

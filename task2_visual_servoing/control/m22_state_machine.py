@@ -107,11 +107,12 @@ class M22StateMachine:
         if self.poll_fn is not None:
             self.poll_fn()
 
-    def _transition(self, state: State, reason: str) -> None:
+    def _transition(self, state: State, reason: str, *, reset_controller: bool = True) -> None:
         self.state = state
         self.last_transition_reason = reason
         self._stable_since = None
-        self.controller.reset()
+        if reset_controller:
+            self.controller.reset()
         if state == State.RETREAT_HOVER:
             self._retreat_xy = self._retreat_tilt = self._retreat_floor = self._retreat_start_z = None
             self._retreat_carried = None
@@ -604,7 +605,9 @@ class M22StateMachine:
                              now, cfg["settle_s"]):
                 self._anchor = target
                 self._clearance = hover
-                self._transition(State.GUARDED_DESCENT, "Static target and relative pose settled")
+                # 悬停到受保护缓降为连续流式切换，保留累积参考以避免重力保持前馈阶跃或回落。
+                self._transition(State.GUARDED_DESCENT, "Static target and relative pose settled",
+                                 reset_controller=False)
             return self._stream(q, target, dt, z_goal, self.hover_tilt_deg, floor,
                                 descent=self.state == State.GUARDED_DESCENT)
         if self.hand_guard and self._hand_status == "unknown":

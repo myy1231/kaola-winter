@@ -113,12 +113,14 @@ class GeminiRenderer:
                noise: bool = True) -> tuple[np.ndarray, np.ndarray, float]:
         rgb, depth = self._background.copy(), self.table.copy()
         if kin is not None and q is not None:
-            # 合成同色夹指与掌部，沿 tool 几何与真实持物遮挡。
+            # 合成同色夹指与掌部，随标定 tcp_offset_mm 与 CAD 固定指尺寸对齐真实持物遮挡。
             tool = kin.forward_tool(q)
             R = tool[:3, :3]
-            for center, size in (([6., 2., -19.], [10., 27., 37.]),
-                                 ([-39., 2., -21.], [7., 24., 40.]),
-                                 ([-13., 1., -49.], [49., 32., 24.])):
+            cube_x_min = float(kin.tcp_offset_mm[0]) - self.edge / 2.
+            cube_z_top = float(kin.tcp_offset_mm[2]) - 18.
+            for center, size in (([5.5, 0., -2.], [10., 12., 16.]),
+                                 ([cube_x_min - 4.5, 2., -19.], [7., 24., 38.]),
+                                 ([-13., 1., cube_z_top - 29.], [49., 32., 24.])):
                 top = tool[:3, 3] + R @ (np.array(center)+[0., 0., size[2]/2])
                 self._box(rgb, depth, top, R, np.array(size), JAW)
         for cube, color in ((green, GREEN), (blue, BLUE)):
@@ -301,8 +303,8 @@ def run_scenario(name: str) -> ScenarioResult:
     camera = GeminiRenderer(cfg)
     top = camera.table_z + camera.edge
     home = np.asarray(cfg["home_deg"])
-    # 远工作区检验 0° 不可达时的候选俯角选择。
-    xy = [265., 50.] if name == "far_workspace_tilt_fallback" else [239., -27.]
+    # 远工作区检验 0° 不可达时的候选俯角选择（P1-1/P1-2 重标后 [265, 50] 已可达 0°，5° 回退边界在 X≈285 mm）。
+    xy = [285., 50.] if name == "far_workspace_tilt_fallback" else [239., -27.]
     green = observation([*xy, top], 12.)
     pick = None
     qdot = np.zeros(5)

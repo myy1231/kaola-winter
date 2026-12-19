@@ -120,6 +120,26 @@ def _dry_run(cfg: dict, kin: SO101Kinematics, *, pick_only: bool = False) -> Non
           f"place {machine.place_tilt_deg:g}°, return home ({len(release.retreat_deg)} retreat points).")
 
 
+def _format_exception_chain(error: BaseException) -> str:
+    """展开异常、__notes__ 与 __cause__/__context__ 链，防止清理冻结二次异常掩盖原始根因。"""
+    parts: list[str] = []
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        message = str(current).strip() or type(current).__name__
+        notes = [note for note in getattr(current, "__notes__", ())
+                 if note and note not in message and not any(note in existing for existing in parts)]
+        if not parts:
+            parts.append(f"{message} | {'; '.join(notes)}" if notes else message)
+        elif not any(message in existing for existing in parts):
+            parts.append(f"{message} | {'; '.join(notes)}" if notes else message)
+        elif notes:
+            parts.append("; ".join(notes))
+        current = current.__cause__ if current.__cause__ is not None else current.__context__
+    return " | prior error: ".join(parts)
+
+
 class _MotionLog:
     """记录相对启动时间。运动逐帧缓冲，状态切换及停止时刷盘。"""
 
@@ -152,7 +172,7 @@ class _MotionLog:
     def __exit__(self, exc_type, error, traceback):
         try:
             if error is not None:
-                self({"event": "error", "type": exc_type.__name__, "message": str(error)})
+                self({"event": "error", "type": exc_type.__name__, "message": _format_exception_chain(error)})
         finally:
             self.close()
 
@@ -179,6 +199,16 @@ class _LiveArm:
             raise KeyboardInterrupt
         now = time.monotonic()
         if now - self.last_health >= .75:
+            self.arm.check_servo_health()
+            self.last_health = now
+        return False
+
+    def refresh_health_before_window(self, window_s: float = .35) -> bool:
+        """在锁定时效窗口前提前触发临期舵机健康巡检，避免闭爪/开爪写前被 18 次串行读挤爆超时。"""
+        if self.args.show and cv2.waitKey(1) & 0xFF in (27, ord("q")):
+            raise KeyboardInterrupt
+        now = time.monotonic()
+        if now - self.last_health >= max(0., .75 - window_s):
             self.arm.check_servo_health()
             self.last_health = now
         return False
@@ -425,10 +455,12 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                                         label="M2.1 plunge", z_dir=None,
                                         check_cancel=cancel_plunge, before_write_cancel=observation_expired,
                                         via_deg=action.via_deg)
+                refresh = getattr(live, "refresh_health_before_window", None)
+                if callable(refresh):
+                    refresh(settings["external_max_age_s"] + .10)
                 if cancel_plunge():
                     raise MotionCanceled("Fresh blue target or alignment lost before grasp")
                 actual, _ = live.arm.motor_snapshot()
-                live.poll()
                 grasped, tick, load = live.arm.close_gripper_and_verify(
                     actual[:5], live.bounds, check_cancel=live.poll, before_write_cancel=observation_expired)
             except MotionCanceled as error:
@@ -448,13 +480,21 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                             a, b, carried.offset_tool_mm, floor, bounds=live.bounds,
                             max_step_deg=float(max(abs(b-a))), cube_rotation_tool=carried.rotation_tool_cube)
 
-                    live.poll()
-                    live.arm.move_smooth_to(action.lift_deg, None, live.bounds, fine=True,
-                                            label="M2.1 lift",
-                                            check_cancel=lambda: live.poll() or not live.holding_ok(),
-                                            z_dir="up", via_deg=action.lift_via_deg, step_guard=lift_guard,
-                                            preserve_gripper_goal=True)
-                machine.complete_action(time.monotonic(), action, grasped)
+                    try:
+                        live.poll()
+                        live.arm.move_smooth_to(action.lift_deg, None, live.bounds, fine=True,
+                                                label="M2.1 lift",
+                                                check_cancel=lambda: live.poll() or not live.holding_ok(),
+                                                z_dir="up", via_deg=action.lift_via_deg, step_guard=lift_guard,
+                                                preserve_gripper_goal=True)
+                    except MotionCanceled as error:
+                        machine.last_grasp_q_deg = None
+                        machine.complete_action(time.monotonic(), action, False, f"Lift holding lost: {error}",
+                                                interrupted=False)
+                    else:
+                        machine.complete_action(time.monotonic(), action, True)
+                else:
+                    machine.complete_action(time.monotonic(), action, False)
             tracker.reset()
             history.clear()
             obs = None
@@ -713,13 +753,14 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
                 raise MotionCanceled("Workspace intrusion or unavailable depth persisted after release")
             time.sleep(.02)
 
-    def post_release_move(q: np.ndarray, gripper: float | None, step_guard, *,
+    def post_release_move(q: np.ndarray | None, gripper: float | None, step_guard, *,
                           label: str, fine: bool = False, z_dir: str | None = None,
                           extraction_via: tuple[np.ndarray, ...] = ()) -> None:
         while True:
             live.poll()
+            target_q = arm.motor_snapshot()[0][:5] if q is None else q
             try:
-                arm.move_smooth_to(q, gripper, bounds, fine=fine, z_dir=z_dir, label=label,
+                arm.move_smooth_to(target_q, gripper, bounds, fine=fine, z_dir=z_dir, label=label,
                                    via_deg=extraction_via,
                                    check_cancel=guard, before_write_cancel=observation_expired, step_guard=step_guard)
                 return
@@ -746,6 +787,17 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
                                label="M2.2 touchdown", z_dir=None,
                                before_write_cancel=observation_expired,
                                via_deg=action.via_deg, step_guard=step_guard, preserve_gripper_goal=True)
+            def empty_guard(floor: float):
+                def check(a: np.ndarray, b: np.ndarray) -> None:
+                    kin.check_empty_retreat_step(
+                        a, b, action.stack_xy_mm, action.stack_yaw_deg, floor,
+                        bounds=bounds, max_step_deg=float(max(abs(b-a))))
+                return check
+
+            extraction_guard = empty_guard(action.extraction_floor_z_mm)
+            refresh = getattr(live, "refresh_health_before_window", None)
+            if callable(refresh):
+                refresh(machine.cfg["external_max_age_s"] + .10)
             frame, now, actual = sample()
             if not _touchdown_guard(machine, frame, now, holding_ok=not holding_lost, final=True):
                 raise MotionCanceled("Live paired touchdown pose, holding load or clear-depth guard failed")
@@ -756,7 +808,6 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
                 nonlocal opening_written
                 opening_written |= tick > initial_tick
 
-            live.poll()
             try:
                 arm.move_smooth_to(actual[:5], opening, bounds, fine=True,
                                    label="M2.2 open_gripper", z_dir=None,
@@ -769,7 +820,8 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
                 if not release_started:
                     raise
                 wait_for_post_release_clear()
-                post_release_move(actual[:5], opening, step_guard, label="M2.2 open_gripper", fine=True, z_dir=None)
+                # 释放已发生：改以释放后实测姿态原地续开夹爪，并切换空爪守卫，避免退回旧姿态或被带载净空误拦。
+                post_release_move(None, opening, extraction_guard, label="M2.2 open_gripper", fine=True, z_dir=None)
             _, ticks = arm.motor_snapshot()
             if not opening_written:
                 raise MotionCanceled("Gripper opening write was never issued")
@@ -783,14 +835,6 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
                     until = time.monotonic() + machine.cfg["release_settle_s"]
                 time.sleep(.02)
 
-            def empty_guard(floor: float):
-                def check(a: np.ndarray, b: np.ndarray) -> None:
-                    kin.check_empty_retreat_step(
-                        a, b, action.stack_xy_mm, action.stack_yaw_deg, floor,
-                        bounds=bounds, max_step_deg=float(max(abs(b-a))))
-                return check
-
-            extraction_guard = empty_guard(action.extraction_floor_z_mm)
             if action.retreat_deg:
                 post_release_move(action.retreat_deg[-1], None, extraction_guard, label="M2.2 retreat",
                                   fine=True, z_dir=None, extraction_via=action.retreat_deg[:-1])
@@ -866,6 +910,7 @@ def _run_stack(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini30
                 try:
                     live.arm.send_stream_goal(
                         action.q_deg, None, live.bounds, actual_pose=actual,
+                        z_dir=None if action.retreat_xy_mm is not None else "hold",
                         step_guard=_carried_guard(kin, live.bounds, action),
                         max_step_deg=action.command.max_step_deg,
                         before_write_cancel=lambda: not machine.frame_is_fresh(time.monotonic(), oldest_stamp),
@@ -874,6 +919,16 @@ def _run_stack(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini30
                     machine.update_hand(time.monotonic(), None, None)
                     machine.controller.reset()
                     hold = True
+                except ValueError as error:
+                    if action.retreat_xy_mm is None:
+                        raise
+                    if not hold:
+                        live.arm.hold_current_pose(live.bounds, preserve_gripper_goal=True)
+                        hold = True
+                    machine.controller.reset()
+                    if str(error) != last_hold_reason:
+                        _report_hold(live, "M2.2", machine.state.name, str(error))
+                        last_hold_reason = str(error)
                 else:
                     hold = False
         elif action.kind in (ActionType.SMOOTH_MOVE, ActionType.EXECUTE_RELEASE):
@@ -995,10 +1050,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 130
     except Exception as error:
-        message = str(error)
-        notes = [note for note in getattr(error, "__notes__", ()) if note not in message]
-        detail = f"{message} | {'; '.join(notes)}" if notes else message
-        print(f"Task 2 停止 / stopped. {detail}", file=sys.stderr)
+        print(f"Task 2 停止 / stopped. {_format_exception_chain(error)}", file=sys.stderr)
         return 1
 
 

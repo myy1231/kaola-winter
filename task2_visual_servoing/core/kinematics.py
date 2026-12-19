@@ -151,7 +151,7 @@ class SO101Kinematics:
         z_split = min(-15.0, cube_z_top)
         rear = fixed[fixed[:, 2] < z_split]
         tip = fixed[(fixed[:, 2] >= z_split)
-                    & ((fixed[:, 0] > max(3.5, cube_x_max + 2.0)) | (fixed[:, 0] < cube_x_min))]
+                    & ((fixed[:, 0] > cube_x_max + 1.0) | (fixed[:, 0] < cube_x_min))]
         closed_root = np.array(list(product(
             (min(-48.0, cube_x_min - 13.0), min(-12.0, float(self.tcp_offset_mm[0]) + 3.0)),
             (-16.0, 21.0),
