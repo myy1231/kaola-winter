@@ -464,7 +464,15 @@
       80.0
     ],
     "pregrasp_clearance_mm": 25.0,
-    "grasp_tilt_deg": null
+    "grasp_tilt_deg": null,
+    "descent_speed_review": {
+      "enabled": true,
+      "window_frames": 3,
+      "confirm_timeout_s": 0.25,
+      "resume_speed_mm_s": 10.0,
+      "confirm_instant_mm_s": 10.0,
+      "max_sample_span_s": 0.35
+    }
   },
   "m22_stack": {
     "cube_edge_mm": 40.0,

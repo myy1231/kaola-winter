@@ -80,8 +80,11 @@ class M21StateMachine:
         self.z_top_mm = fixed_top_z_mm
         self._started = self._last_step = self._entered = None
         self._stable_since = self._lost_since = None
-        # 默认沿用瞬时超速中断。仅离线对照显式注入暂停复核策略。
-        self.speed_review: SpeedReview | None = None
+        # 默认启用瞬时+多帧测速联合判断与缓降暂停复核，可通过配置关闭或由离线对照替换。
+        review_cfg = self.cfg.get("descent_speed_review") or {}
+        self.speed_review: SpeedReview | None = (
+            SpeedReview(self.cfg) if review_cfg.get("enabled", True) else None
+        )
         self._descent_anchor = None
         self._descent_external = None
         self._descent_z = None
@@ -465,7 +468,13 @@ class M21StateMachine:
                         self.controller.reset()
                         return StateAction(ActionType.HOLD, reason="Confirming wrist speed")
                     if verdict == "retreat":
-                        fault = "wrist speed confirmed or review expired"
+                        trend_txt = "n/a" if review.trend is None else f"{review.trend:.1f}"
+                        if review.last_reason == "review_timeout":
+                            fault = (f"wrist speed review expired ({review.timeout:g}s, "
+                                     f"inst={obs.target_speed_mm_s:.1f}, trend={trend_txt} mm/s)")
+                        else:
+                            fault = (f"wrist speed confirmed (inst={obs.target_speed_mm_s:.1f}, "
+                                     f"trend={trend_txt} mm/s, limit {review.limit:g})")
                     elif pending:
                         # 不追赶暂停前的下降参考，也不改变起始移位锚点。
                         self._descent_z = tcp[2]
@@ -510,9 +519,11 @@ class M21StateMachine:
             speed = cfg["descent_speed_mm_s"] * min(1., self.nominal_dt / dt) * ratio
             self._descent_z = max(pregrasp_z, max(self._descent_z, tcp[2]) - speed * dt)
             ff = -min(speed, self.controller.cfg["lambda_z"] * max(tcp[2] - pregrasp_z, 0.0)) * 0.001
-            # 切入盲区前须在预抓高度对准，且目标和机械臂都已稳定。
+            # 切入盲区前须在预抓高度对准，且目标（瞬时与趋势）和机械臂都已稳定。
+            trend_ok = review is None or review.trend is None or review.trend <= cfg["settle_speed_mm_s"]
             final_ready = (abs(tcp[2] - pregrasp_z) <= 0.8 and error <= cfg["settle_xy_mm"]
                            and obs.velocity_valid and obs.target_speed_mm_s <= cfg["settle_speed_mm_s"]
+                           and trend_ok
                            and np.linalg.norm(q_dot) < 0.1
                            and abs(np.rad2deg(self.kin.tilt_and_jacobian(q)[0]) - cfg["tilt_deg"])
                            <= self.kin.tilt_tol_deg)
@@ -569,6 +580,8 @@ class M21StateMachine:
             self._last_descent_velocity_s = obs.timestamp_s
             self._descent_z = self._hover_z()
             self._transition(State.IBVS_DESCENT, now, "Wrist target settled")
+            if self.speed_review is not None:
+                self.speed_review.seed(obs.timestamp_s, obs.center_base_mm[:2])
         return self._stream(q, obs, self._hover_z(), dt,
                             xy_enabled=tcp[2] >= self._hover_z() - 8.0,
                             min_tcp_z_mm=self._hover_floor_z())

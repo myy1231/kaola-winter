@@ -21,9 +21,9 @@
 
 另查 `outputs/task2-so101-runs/` 下 12 月 20 日的 `motion.jsonl`。筛选 `event=descent` 且 `speed_mm_s` 非空的记录，按 `state.reason` 核对中断。00:31:19 的 154 次有效测速无超限，5 次中断均因无法测速。01:22:26 的 124 次有效测速中有 5 次超限，旧策略每次立即退出缓降，3 次回抬、2 次近悬停保持。两轮第 6 次均人工停止。后续用同版本蓝块实测分别统计有效测速超限、暂停后恢复、回抬和整轮抓取结果，避免把同一轮内的多次重试当作独立抓取。
 
-## 2026-12-20 三种缓降策略的离线对照
+## 2026-12-20 三种缓降策略的离线对照（`26fae9f` 历史基线）
 
-[时序入口](../task2_visual_servoing/scripts/compare_ibvs_timing.py)从已对准的 `IBVS_DESCENT` 开始，到首次中断、超时或授权 `FINAL_GRASP` 为止。三组共用主入口 `_pick_machine()` 和 `_sample_q()`、腕部跟踪器、实机标定和同一扰动序列。实机仍采用瞬时超速中断。候选策略只由离线脚本注入。
+[时序入口](../task2_visual_servoing/scripts/compare_ibvs_timing.py)从已对准的 `IBVS_DESCENT` 开始，到首次中断、超时或授权 `FINAL_GRASP` 为止。三组共用主入口 `_pick_machine()` 和 `_sample_q()`、腕部跟踪器、实机标定和同一扰动序列。`instant` / `trend` 对照组显式关闭 `speed_review` 保持纯净对比。
 
 - `instant` 沿用相邻两帧的基座 XY 位移除以接收间隔。
 - `trend` 在有三个连续样本时用 XY 对时间的最小二乘斜率模长代替两帧速度，窗口不足时用瞬时速度。
@@ -64,4 +64,27 @@ log=outputs/task2-so101-runs/run-20261220-012226-1ZiUjF/motion.jsonl
 
 固定 30 Hz 下，11 px 偏移使两帧和三帧同时超限，单独使用任一方案都会中断。联合方案等待独立新帧，100 ms 后恢复。慢移首次停止分别为 93.33 / 126.67 / 93.33 ms。压力组模拟 4096 tick 编码器、1 px 抖动与旧 25 ms 补偿，联合方案慢移首次停止延至 238.6 ms，299.4 ms 因 Gemini 移位回退，额外下降 2.22 mm。各项均为单次可复现对照，不代表成功率。
 
-**保留联合方案作离线候选。** 实测时序下慢移至首次停止已达 174 ms，确认回退时真实水平误差可达 6.998 mm，观测对应过去的姿态。冻结重打时间戳仍可绕过时效判定，固定 30 Hz 时冻结期间甚至写了 11 次。下一步用同步原图对照相邻画面、帧号和机械臂自运动，验证冻结检测及误报，再结合实测处理与写入时间评估慢移保护。受监护实机仅验证当前已启用版本，先查日志完整性与静止块缓降，再复核真实移动时首次停止和回退。没有完成实机闭环验收。
+**保留联合方案作离线候选（历史阶段）。** 实测时序下慢移至首次停止已达 174 ms，确认回退时真实水平误差可达 6.998 mm，观测对应过去的姿态。冻结重打时间戳仍可绕过时效判定，固定 30 Hz 时冻结期间甚至写了 11 次。
+
+## 2026-12-20 冻结双层防护、联合测速暂停确认正式启用与真实耗时评估
+
+针对上述两项上线阻塞，完成以下加固并正式在默认配置 `task2_visual_servoing/config/task2.json` 中启用 `state_machine.descent_speed_review`（离线已全量验证，待受监护实机复测）：
+
+1. **双层画面冻结（`restamp`）防护**：
+   - **取流层（`core/wrist_stream.py`）**：`WristCameraStream` 默认 `drop_duplicate_frames=True`，对接收到的连续帧先做稀疏快速比对再做全帧 `np.array_equal` 精确校验；逐像素完全相同的驱动/ffmpeg 补帧不刷新 `timestamp_s` 与 `seq`，仅累加只读计数 `duplicate_frames`（记入 `motion.jsonl` 的 `wrist_duplicates` 及超时诊断）。偶发 1 帧补帧被跳过不产生错位尖峰，持续冻结自然在 `wrist_max_age_s = 0.13 s` 内拦截。
+   - **跟踪器层（`perception/wrist_tracker.py`）**：`WristBlueTracker.observe()` 对完整图像计算上下半帧 64-bit `zlib.crc32` 摘要（~0.6 ms、无下采样盲区）。若整帧像素零变化且相机 3D 光心位移 `>= 1.5 mm` 或旋转 `>= 0.5°`，立即判为冻结重打时间戳（`velocity_status="frozen_frame"`）并返回 `None`，且锁定冻结标记直到图像内容真正更新（不会因超过 `lost_s` 触发 `reset()` 而漏放一帧）；静态无噪声合成画面下 `q` 不变时零误报。
+2. **联合测速与缓降暂停确认升级启用（`control/descent_speed.py`、`control/m21_state_machine.py`）**：
+   - 配置显式化为 `state_machine.descent_speed_review`（`enabled=true`, `window_frames=3`, `confirm_timeout_s=0.25`, `resume_speed_mm_s=10.0`, `confirm_instant_mm_s=10.0`, `max_sample_span_s=0.35`），`config/loader.py` 补充边界校验与旧 JSON 缺省回退。
+   - `M21StateMachine` 默认按配置启用 `speed_review`；切入 `IBVS_DESCENT` 时调用 `seed()` 写入锚点消除前两帧无趋势空窗；复核期除多帧趋势 `> 25 mm/s` 且瞬时 `> 10 mm/s` 外，新增**连续两帧同向超速**（位移夹角余弦 `> 0.3`）即时确认回退（不误伤单帧反向回弹尖峰）；样本跨度超 `0.35 s` 自动修剪；进入盲区 `final_ready` 同步要求趋势速度 `<= 10 mm/s`。
+   - `motion.jsonl` 的 `pick_decision` 新增 `speed_trend_mm_s`、`speed_review`（`idle/pending/confirmed/expired`），与 `sample_id` 一一对应。
+3. **更新后的四组离线对照结果（含真实 YOLO + 串口耗时 `--compute-ms 25 --write-ms 8`）**：
+   - 复现命令在前述三条基础上追加：`--log "$log" --compute-ms 25 --write-ms 8`。
+
+| 工况组 | `restamp` 盲写次数 / 结果 | `spike`（`review` vs `instant`） | `slow` 30 mm/s（停下行 / 回退 / 额外下降） | `push` 350 mm/s（停下行 / 回退 / 额外下降） |
+| --- | --- | --- | --- | --- |
+| 固定 30 Hz（5+3 ms） | **`1`**（原 `11`）→ 拦截中断 | `review` 保持 100.0 ms 恢复授权；`instant`/`trend` 误中断 | `93.33 / 126.67 ms / 2.181 mm`（停下行与额外下降同 `instant`） | `60.0 / 60.0 ms / 1.382 mm` |
+| 实测间隔（5+3 ms） | **`0`**（原 `6`）→ 拦截中断 | `review` 保持 118.7 ms 恢复授权；`instant` 误中断 | `174.0 / 238.6 ms / 1.724 mm`（停下行与额外下降同 `instant`） | `57.1 / 119.9 ms / 0.339 mm` |
+| **实测间隔 + 真实耗时（25+8 ms）** | **`0`** → 拦截中断 | `review` 保持 118.7 ms 恢复授权；`instant` 误中断 | **`199.0 / 263.6 ms / 2.059 mm`**（停下行与额外下降与 `instant` 逐位一致，`stale_at_apply=0`） | **`82.1 / 144.9 ms / 0.735 mm`** |
+| 压力组（量化+1px抖动+旧25ms） | **`1`** → 拦截中断 | — | `238.6 / 299.4 ms / 2.220 mm`（Gemini 8.50 mm 移位硬拦截） | `57.1 / 119.9 ms / 0.497 mm` |
+
+- **结论与待实机验证**：在真实 YOLO+串口耗时（25+8 ms）与实测帧间隔下，联合暂停确认方案对 30 mm/s 慢移的**首次停下行时刻（199.0 ms）与额外下降量（2.059 mm）与纯瞬时中断完全一致，无额外下压风险**；单帧尖峰误中断清零；冻结重打时间戳盲写由 6–11 次压至 0–1 次（真机叠加上游取流去重后为 0 次）。以上均为离线验证结果，**尚未完成实机闭环验收**，下一步在用户监护下用真实蓝块完成静止缓降与缓慢推块实机复测，并核对同步原图、`wrist_duplicates`、`speed_trend_mm_s` 与 `speed_review` 日志。

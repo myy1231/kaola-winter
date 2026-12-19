@@ -19,6 +19,7 @@ import cv2
 import numpy as np
 
 from ..config.loader import load_config
+from ..control.descent_speed import SpeedReview
 from ..control.ibvs_controller import StackedIBVSController
 from ..control.m21_state_machine import ActionType as PickAction, M21StateMachine
 from ..control.m21_state_machine import State as PickState
@@ -454,6 +455,8 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 "wrist_confidence": None if wrist_obs is None else wrist_obs.yolo_confidence,
                 "wrist_touches_gripper": None if wrist_obs is None else wrist_obs.touches_gripper,
                 "wrist_rectified_area_ratio": None if wrist_obs is None else wrist_obs.rectified_area_ratio,
+                "wrist_duplicates": (int(wrist.duplicate_frames)
+                                     if type(getattr(wrist, "duplicate_frames", None)) is int else 0),
                 "speed_mm_s": None if wrist_obs is None or not wrist_obs.velocity_valid
                 else round(wrist_obs.target_speed_mm_s, 2),
                 "gemini_mm": None if ext is None else ext.center_xyz_base_mm.round(3).tolist(),
@@ -462,9 +465,13 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             })
         action = machine.step(now, pose[:5], qdot, wrist_obs, ext)
         if log is not None:
+            raw_review = getattr(machine, "speed_review", None)
+            review = raw_review if isinstance(raw_review, SpeedReview) else None
             log({"event": "pick_decision", "phase": "M2.1", "sample_id": sample_id,
                  "decision_s": time.monotonic(), "state": machine.state.name,
-                 "action": action.kind.name, "reason": action.reason})
+                 "action": action.kind.name, "reason": action.reason,
+                 "speed_trend_mm_s": None if review is None or review.trend is None else round(review.trend, 2),
+                 "speed_review": None if review is None else review.status_name()})
         if machine.state != previous_state:
             _report_state(live, "M2.1", machine)
             previous_state = machine.state

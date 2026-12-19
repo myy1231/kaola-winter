@@ -91,8 +91,7 @@ def simulate(cfg, cadence, scenario, policy, *, seed=7, latency=.056, jitter=0.,
     tracker = WristBlueTracker(cfg, kin, yolo_gate=False)
     settings = cfg["state_machine"]
     review = SpeedReview(settings)
-    if policy == "review":
-        machine.speed_review = review
+    machine.speed_review = review if policy == "review" else None
     rng = np.random.default_rng(seed)
     top = 37.6
     start = [273., 191.] if scenario == "far" else [227., -17.]
@@ -127,6 +126,8 @@ def simulate(cfg, cadence, scenario, policy, *, seed=7, latency=.056, jitter=0.,
     obs = tracker.observe(image, 0., encoder(q0), np.zeros(5), top)
     machine._descent_anchor = obs.center_base_mm[:2].copy()
     machine._descent_external = gemini(0.).center_xyz_base_mm.copy()
+    if policy == "review":
+        review.seed(0., obs.center_base_mm[:2])
     received = available = 0.
     pause = stop = retreat = None
     holds = recoveries = vetoes = 0

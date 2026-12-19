@@ -210,20 +210,24 @@ flowchart TD
 
 ### 2.3 为什么降到一半会弹回悬停？（`IBVS_DESCENT` 与滞回门限）
 
-2026-12-20 更新。进入 `IBVS_DESCENT` 后，手臂以上限 `24 mm/s` 缓降，单次最多推进 `0.8 mm`（默认 30 Hz），实际反馈较慢时不追赶丢失的步数。XY 误差接近 `3 mm` 时逐渐减速至暂停推进，优先对中。到达顶面上方 `25 mm` 后，须同时满足高度、对中、目标速度、关节速度和俯角容差才进入下探。
+2026-12-20 更新。进入 `IBVS_DESCENT` 后，手臂以上限 `24 mm/s` 缓降，单次最多推进 `0.8 mm`（默认 30 Hz），实际反馈较慢时不追赶丢失的步数。XY 误差接近 `3 mm` 时逐渐减速至暂停推进，优先对中。到达顶面上方 `25 mm` 后，须同时满足高度、对中、瞬时与三帧趋势目标速度、关节速度和俯角容差才进入下探。
 
 [状态机的 `_descent_fault`](../task2_visual_servoing/control/m21_state_machine.py) 逐帧检查以下情况，终端和 `motion.jsonl` 的 `state.reason` 会显示最先触发的一项。
 
 - 方块相对开始下降时的锚点移动超过 **`push_shift_mm = 7.5 mm`**（无论是腕部还是 Gemini 看到的）；
 - 跟随误差扩大超过 **`max_descent_error_mm = 5.0 mm`**；
-- 腕部估计的方块瞬时速度 **`> 25.0 mm/s`**，可能来自真实推移或短帧间隔放大的定位抖动；
+- 腕部估计的方块瞬时速度或三帧趋势速度 **`> 25.0 mm/s`**（默认启用 `state_machine.descent_speed_review` 暂停复核：初次超限立刻 `HOLD` 停止下行，独立新帧复核确认持续运动或超 `0.25 s` 超时才中断回抬）；
 - 局部遮挡后，Gemini 引导的补充识别也无法恢复可靠中心和偏航，仍为 `partial_occlusion`；
 - 偏航误差恶化超过 **`6.0°`**。
 - 腕部方向无效、目标距边界不足 `8 mm`，或必要观测缺失、过期、置信度过低。仅剩 Gemini 时的短时保持见 3.4 节。
 
 **复核观测和决策**　按[腕部时序与缓降对照](Task2腕部时序与缓降对照.md)用 `sample_id` 关联观测、决策和写入。对比 `frame_seq`、`receive_s`、`joint_s` 和 `exposure_est_s`。使用可选原图时先看 `queue_full` 和保存失败计数，避免把存图失败当作相机断帧。
 
-**区分超速和测速缺失**　`wrist speed … (limit 25)` 表示已测得速度且超过门限。当前版本会立即中断缓降。先核对相邻两帧的 `wrist_mm` 水平位移和 `wrist_dt_s`，再看前后多帧是否持续同向移动。`wrist velocity unavailable` 表示无法测速，按下文处理。腕部相机与编码器时间标定已完成并更新至 `0.056 s`；联合测速和超速后暂停复核仅在[离线对照](Task2腕部时序与缓降对照.md)中启用。若原图连续相同而帧号和接收时间仍增加，时效检查可能无法识别冻结，应停止实机试验并保留日志。
+**区分超速、暂停复核、冻结与测速缺失**　腕部相机与编码器时间标定已完成并更新至 `0.056 s`；瞬时+三帧联合测速与缓降暂停复核（`state_machine.descent_speed_review`）及双层画面冻结防护现已默认启用（详见[腕部时序与缓降对照](Task2腕部时序与缓降对照.md)）：
+- 仅速度初次超 `25.0 mm/s` 且其他硬保护（`7.5 mm` 推移、`5.0 mm` 对准、`6.0°` 偏航、遮挡、时效与边界）均通过时，状态机立刻输出 `HOLD  Confirming wrist speed` 原位停止下行并保留下降起始锚点；
+- 在后续独立新帧中，若瞬时与三帧拟合趋势同时回落至 `<= 10.0 mm/s`，则从当前实测高度恢复缓降（不追赶暂停前欠下的下降行程）；若三帧趋势 `> 25.0 mm/s`（且瞬时 `> 10.0 mm/s`）、连续两帧同向超 `25.0 mm/s` 或超过 `0.25 s` 未稳定，则以 `wrist speed confirmed ...` 或 `wrist speed review expired ...` 中断并按高度保持或回抬；
+- 画面冻结防护分两层：① `WristCameraStream` 默认过滤逐像素完全重复的驱动/ffmpeg 补帧（不刷新时间戳，计数记入 `motion.jsonl` 的 `wrist_duplicates`）；② `WristBlueTracker` 在相机 3D 位移 `>= 1.5 mm` 或旋转 `>= 0.5°` 且全帧内容零变化时拦截并记 `wrist_velocity_status="frozen_frame"`。
+- 排错时在 `motion.jsonl` 中按 `sample_id` 对照 `descent` 的 `speed_mm_s`、`wrist_dt_s`、`wrist_duplicates`、`wrist_velocity_status` 与 `pick_decision` 的 `speed_trend_mm_s`、`speed_review`（`idle/pending/confirmed/expired`）。`wrist velocity unavailable` 仍表示无法测速，按下文处理。
 
 **腕部测速短暂中断**　当前帧须在 `130 ms` 内，写前再次检查。两帧能否测速由帧时间戳之差决定，允许间隔为 `0 < dt ≤ 150 ms`。上一帧在读取关节反馈时已超过 `130 ms`，仍可能与新帧构成有效的测速样本。上一帧只供差分和跟踪使用，不能单独作为过期的控制输入。
 

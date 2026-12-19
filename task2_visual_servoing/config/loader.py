@@ -95,6 +95,29 @@ def _validate_wrist_yolo_gate(tracker: dict, default_tracker: dict) -> None:
                           else (CONFIG_DIR / weights_path).resolve())
 
 
+def _validate_descent_speed_review(state_machine: dict, default_sm: dict) -> None:
+    review = state_machine.get("descent_speed_review")
+    if review is None:
+        review = dict(default_sm["descent_speed_review"])
+        state_machine["descent_speed_review"] = review
+    if not isinstance(review, dict):
+        raise ValueError("Invalid state_machine.descent_speed_review")
+    for key, value in default_sm["descent_speed_review"].items():
+        review.setdefault(key, value)
+    if type(review["enabled"]) is not bool:
+        raise ValueError("Invalid state_machine.descent_speed_review.enabled")
+    if type(review["window_frames"]) is not int or not 3 <= review["window_frames"] <= 7:
+        raise ValueError("Invalid state_machine.descent_speed_review.window_frames")
+    _number(review["confirm_timeout_s"], "state_machine.descent_speed_review.confirm_timeout_s",
+            1e-9, state_machine["lost_s"])
+    _number(review["resume_speed_mm_s"], "state_machine.descent_speed_review.resume_speed_mm_s",
+            1e-9, state_machine["push_speed_mm_s"])
+    _number(review["confirm_instant_mm_s"], "state_machine.descent_speed_review.confirm_instant_mm_s",
+            0.0, state_machine["push_speed_mm_s"])
+    _number(review["max_sample_span_s"], "state_machine.descent_speed_review.max_sample_span_s",
+            0.1, 1.0)
+
+
 def _validate_stack(cfg: dict, table_z_mm: float) -> None:
     """校验双闭环数值、候选角顺序和净空门限。"""
     fields = {
@@ -172,6 +195,7 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     for key in ("velocity_tau_s", "max_dt_s"):
         _number(cfg["wrist_tracker"][key], f"wrist_tracker.{key}", 1e-9)
     _number(cfg["state_machine"]["lost_s"], "state_machine.lost_s", 1e-9)
+    _validate_descent_speed_review(cfg["state_machine"], defaults["state_machine"])
     recovery = cfg["wrist_tracker"].setdefault("rgbd_recovery", defaults["wrist_tracker"]["rgbd_recovery"])
     if not isinstance(recovery, dict):
         raise ValueError("Invalid wrist_tracker.rgbd_recovery")

@@ -41,10 +41,12 @@ class WristFrame:
 class WristCameraStream:
     """持续读取相机并仅发布最新帧，降低控制循环消费积压帧的延迟。"""
 
-    def __init__(self, device: str | int, image_size: tuple[int, int], fourcc: str = "YUYV"):
+    def __init__(self, device: str | int, image_size: tuple[int, int], fourcc: str = "YUYV",
+                 *, drop_duplicate_frames: bool = True):
         self.device = device
         self.width, self.height = image_size
         self.fourcc = fourcc
+        self.drop_duplicate_frames = bool(drop_duplicate_frames)
         self._condition = Condition()
         self._proc = self._cap = self._worker = None
         self._stderr_worker = None
@@ -52,6 +54,13 @@ class WristCameraStream:
         self._closed = True
         self._latest = self._error = None
         self._last_read_seq = 0
+        self._duplicate_frames = 0
+
+    @property
+    def duplicate_frames(self) -> int:
+        """本次取流期间拦截的逐像素完全重复帧计数。"""
+        with self._condition:
+            return self._duplicate_frames
 
     def _directshow_command(self, name: str) -> list[str]:
         """构造 Windows ffmpeg.exe 低延迟取流命令，管道输出原始 BGR 帧。"""
@@ -98,6 +107,7 @@ class WristCameraStream:
                 self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
             self._latest = self._error = None
             self._last_read_seq = 0
+            self._duplicate_frames = 0
             self._closed = False
             self._worker = Thread(target=self._drain, name="wrist-camera", daemon=True)
             self._worker.start()
@@ -117,15 +127,17 @@ class WristCameraStream:
             return
 
     def _diagnostics(self, timeout_s: float) -> str:
+        dup = self._duplicate_frames
         if self._proc is None:
-            return f" (timeout={timeout_s:.2f}s)"
+            return f" (timeout={timeout_s:.2f}s, dup={dup})"
         tail = " | ".join(list(self._stderr_tail)[-3:])[-300:]
-        return f" (timeout={timeout_s:.2f}s, ffmpeg_exit={self._proc.poll()}, stderr={tail})"
+        return f" (timeout={timeout_s:.2f}s, dup={dup}, ffmpeg_exit={self._proc.poll()}, stderr={tail})"
 
     def _drain(self) -> None:
         """持续更新单槽帧缓存，让控制线程用接收时刻估计曝光时刻。"""
         times = deque(maxlen=30)
         seq = 0
+        prev_frame: np.ndarray | None = None
         try:
             while not self._closed:
                 if self._proc is not None:
@@ -142,6 +154,14 @@ class WristCameraStream:
                 # 取流后的软件时间戳与关节读数共享时钟，管线延迟由入口脚本补偿。
                 if frame.shape != (self.height, self.width, 3):
                     raise RuntimeError("Wrist frame size disagrees with calibration")
+                # 驱动或 ffmpeg 冻结补帧会逐像素重复上一帧，禁止为其刷新时间戳。
+                if (self.drop_duplicate_frames and prev_frame is not None
+                        and np.array_equal(frame[::16, ::16], prev_frame[::16, ::16])
+                        and np.array_equal(frame, prev_frame)):
+                    with self._condition:
+                        self._duplicate_frames += 1
+                    continue
+                prev_frame = frame
                 times.append(stamp)
                 duration = times[-1] - times[0]
                 fps = (len(times) - 1) / duration if duration > 0 else 0.0

@@ -1,23 +1,27 @@
 """不依赖本机实录的时序、暂停和硬保护回归。"""
 
+from copy import deepcopy
 from dataclasses import replace
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 import unittest
+from unittest.mock import patch
 
 import cv2
 import numpy as np
 
-from ..config.loader import load_config
-from ..control.descent_speed import SpeedReview
-from ..control.m21_state_machine import ActionType, State
-from ..core.kinematics import SO101Kinematics
-from ..perception.gemini305_rgbd import ExternalCubeEstimate
-from ..perception.wrist_tracker import WristBlueTracker
-from ..scripts.compare_ibvs_timing import Plant, read_log, simulate
-from ..scripts.run_task2_pick_stack import _pick_machine
-from ..scripts.test_ibvs_sim_offline import render_top
+from task2_visual_servoing.config.loader import load_config
+from task2_visual_servoing.control.descent_speed import SpeedReview
+from task2_visual_servoing.control.m21_state_machine import ActionType, State
+from task2_visual_servoing.core.kinematics import SO101Kinematics
+from task2_visual_servoing.core.wrist_stream import WristCameraStream
+from task2_visual_servoing.perception.gemini305_rgbd import ExternalCubeEstimate
+from task2_visual_servoing.perception.wrist_tracker import WristBlueTracker
+from task2_visual_servoing.scripts.compare_ibvs_timing import Plant, read_log, simulate
+from task2_visual_servoing.scripts.run_task2_pick_stack import _pick_machine
+from task2_visual_servoing.scripts.test_ibvs_sim_offline import render_top
 
 
 class TimingTest(unittest.TestCase):
@@ -113,3 +117,145 @@ class TimingTest(unittest.TestCase):
         self.assertIsNotNone(first["stop_ms"])
         self.assertIsNotNone(first["retreat_ms"])
         self.assertEqual(first["stale_at_apply"], 0)
+
+    def test_wrist_stream_drops_duplicate_frames_and_prevents_restamp(self):
+        frame_a = np.full((72, 128, 3), 40, dtype=np.uint8)
+        frame_b = frame_a.copy()
+        frame_b[20:40, 30:50] = (200, 80, 20)
+
+        class FakeCap:
+            def __init__(self, seq):
+                self._seq = list(seq)
+                self._idx = 0
+                self._open = True
+
+            def isOpened(self):
+                return self._open
+
+            def set(self, *_):
+                return True
+
+            def read(self):
+                if self._idx < len(self._seq):
+                    item = self._seq[self._idx]
+                    self._idx += 1
+                    time.sleep(0.01)
+                    return True, item.copy()
+                time.sleep(0.02)
+                return True, self._seq[-1].copy()
+
+            def release(self):
+                self._open = False
+
+        with patch("task2_visual_servoing.core.wrist_stream.cv2.VideoCapture",
+                   return_value=FakeCap([frame_a, frame_a, frame_a, frame_b])):
+            stream = WristCameraStream(0, (128, 72))
+            stream.start()
+            try:
+                f1 = stream.read_latest(0.5)
+                self.assertEqual(f1.seq, 1)
+                self.assertTrue(np.array_equal(f1.bgr, frame_a))
+                f2 = stream.read_latest(0.5)
+                self.assertEqual(f2.seq, 2)
+                self.assertTrue(np.array_equal(f2.bgr, frame_b))
+                with self.assertRaises(TimeoutError):
+                    stream.read_latest(0.08)
+                self.assertGreaterEqual(stream.duplicate_frames, 2)
+            finally:
+                stream.close()
+
+    def test_tracker_rejects_restamped_frozen_frame_under_camera_motion(self):
+        q0 = self.kin.topdown_ik(np.array([227., -17., 102.6]), 25., None, seed=np.array(self.cfg["home_deg"]))
+        q_moved = self.kin.topdown_ik(np.array([227., -17., 99.0]), 25., None, seed=q0)
+        point = np.r_[self.kin.forward_tcp(q0)[:2, 3], 37.6]
+        img0 = render_top(self.kin, q0, point, self.cfg["image_size"])
+        img_moved = render_top(self.kin, q_moved, point, self.cfg["image_size"])
+        tracker = WristBlueTracker(self.cfg, self.kin)
+
+        # 静止姿态重复无噪声合成图不得误报。
+        for i in range(6):
+            obs = tracker.observe(img0, 1.0 + i * 0.033, q0, np.zeros(5), point[2])
+            self.assertIsNotNone(obs)
+        # 相机已下移 3.6 mm 但画面未变，立即拦截且持续超过 lost_s 也不放行。
+        for i in range(10):
+            obs = tracker.observe(img0, 1.30 + i * 0.04, q_moved, np.zeros(5), point[2])
+            self.assertIsNone(obs)
+            self.assertEqual(tracker.velocity_status, "frozen_frame")
+        # 画面恢复更新后立刻恢复定位并从首帧重建测速。
+        recovered = tracker.observe(img_moved, 1.75, q_moved, np.zeros(5), point[2])
+        self.assertIsNotNone(recovered)
+        self.assertFalse(recovered.velocity_valid)
+
+    def test_restamp_scenario_stops_immediately_in_closed_loop(self):
+        fixed = simulate(self.cfg, [(1 / 30., .002)], "restamp", "review")
+        self.assertLessEqual(fixed["restamped_writes"], 1)
+        self.assertIn("Descent interrupted", fixed["outcome"])
+
+        measured_like = simulate(self.cfg, [(.063, .025)], "restamp", "review")
+        self.assertLessEqual(measured_like["restamped_writes"], 1)
+        self.assertIn("Descent interrupted", measured_like["outcome"])
+
+    def test_speed_review_default_enabled_sustained_motion_span_and_config(self):
+        self.assertTrue(self.cfg["state_machine"]["descent_speed_review"]["enabled"])
+        machine = _pick_machine(self.cfg, self.kin, self.kin.bounds, False)
+        self.assertIsInstance(machine.speed_review, SpeedReview)
+
+        # 连续两帧同向超速立即确认回退，即使首帧起动使三帧拟合斜率略低于门限。
+        review = SpeedReview(self.cfg["state_machine"])
+        review.seed(0.0, np.array([0.0, 0.0]))
+        self.assertEqual(review.update(0.06, 0.06, np.array([0.0, 1.6]), 26.7), "hold")
+        self.assertEqual(review.status_name(), "pending")
+        self.assertEqual(review.update(0.12, 0.12, np.array([0.0, 3.2]), 26.7), "retreat")
+        self.assertEqual(review.status_name(), "confirmed")
+
+        # 超过最大跨度时自动丢弃过旧样本，避免长间隔污染趋势。
+        review.reset()
+        review.fit(0.0, np.array([0.0, 0.0]))
+        review.fit(0.20, np.array([0.0, 0.1]))
+        self.assertIsNone(review.fit(0.40, np.array([0.0, 0.2])))
+        self.assertEqual(len(review.samples), 2)
+
+        # 配置校验拒绝非法参数并兼容缺省旧配置。
+        raw_cfg = json.loads((Path(__file__).resolve().parents[1] / "config" / "task2.json").read_text(encoding="utf-8"))
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "task2.json"
+            legacy = deepcopy(raw_cfg)
+            legacy["state_machine"].pop("descent_speed_review", None)
+            path.write_text(json.dumps(legacy), encoding="utf-8")
+            loaded = load_config(path)
+            self.assertTrue(loaded["state_machine"]["descent_speed_review"]["enabled"])
+
+            for bad_field, bad_val in (
+                ("enabled", "yes"),
+                ("window_frames", 2),
+                ("confirm_timeout_s", 0.5),
+                ("resume_speed_mm_s", 30.0),
+                ("max_sample_span_s", 0.05),
+            ):
+                broken = deepcopy(raw_cfg)
+                broken["state_machine"]["descent_speed_review"][bad_field] = bad_val
+                path.write_text(json.dumps(broken), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "descent_speed_review"):
+                    load_config(path)
+
+    def test_final_ready_requires_trend_speed_settled(self):
+        q = self.kin.topdown_ik(np.array([227., -17., 62.6]), 25., None, seed=np.array(self.cfg["home_deg"]))
+        point = np.r_[self.kin.forward_tcp(q)[:2, 3], 37.6]
+        frame = render_top(self.kin, q, point, self.cfg["image_size"])
+        tracker = WristBlueTracker(self.cfg, self.kin)
+        obs = tracker.observe(frame, 1.0, q, np.zeros(5), point[2])
+        obs = replace(obs, orientation_valid=True, velocity_valid=True, target_speed_mm_s=5.0)
+        ext = ExternalCubeEstimate(point, point[2], 1700, .98, .98, (0, 0, 45, 45), 1.0)
+        machine = _pick_machine(self.cfg, self.kin, self.kin.bounds, False)
+        machine.state = State.IBVS_DESCENT
+        machine.z_top_mm = point[2]
+        machine._descent_z = 62.6
+        machine._descent_anchor = point[:2].copy()
+        machine._descent_external = point.copy()
+        machine._last_descent_velocity_s = 0.96
+        machine.speed_review.fit(0.92, point[:2] - np.array([1.2, 0.0]))
+        machine.speed_review.fit(0.96, point[:2] - np.array([0.4, 0.0]))
+        action = machine.step(1.0, q, np.zeros(5), obs, ext)
+        self.assertEqual(action.kind, ActionType.STREAM_JOINTS)
+        self.assertGreater(machine.speed_review.trend, machine.cfg["settle_speed_mm_s"])
+        self.assertIsNone(machine._stable_since)

@@ -6,6 +6,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+import zlib
 
 import cv2
 import numpy as np
@@ -173,6 +174,8 @@ class WristBlueTracker:
         kinematics: SO101Kinematics,
         *,
         yolo_gate: YoloBlueGate | Callable[[np.ndarray], list[tuple[float, np.ndarray]]] | bool | None = None,
+        freeze_motion_mm: float = 1.5,
+        freeze_motion_deg: float = 0.5,
     ):
         """按标定分辨率建立掩膜，将固定/活动夹指屏蔽区缩放到当前图像。"""
         self.cfg = cfg["wrist_tracker"]
@@ -209,6 +212,8 @@ class WristBlueTracker:
         else:
             self.yolo_gate = yolo_gate
 
+        self._freeze_motion_mm = float(freeze_motion_mm)
+        self._freeze_motion_deg = float(freeze_motion_deg)
         self.last_gate_source = "hsv"
         self._positions: deque[WristObservation] = deque(maxlen=8)
         self.reset()
@@ -222,9 +227,31 @@ class WristBlueTracker:
         """新任务、时钟异常或目标失锁后重新建锁。"""
         self._positions.clear()
         self._last_frame_s = None
+        self._last_frame_digest: tuple[int, int] | None = None
+        self._last_change_camera: np.ndarray | None = None
+        self._frame_frozen = False
         self.velocity = np.zeros(2)
         self._missed_yolo_frames = 0
         self.invalidate_velocity("initial")
+
+    @staticmethod
+    def _frame_digest(bgr: np.ndarray) -> tuple[int, int]:
+        """全帧 64-bit 内容摘要（无下采样盲区），用于交叉核对冻结重打时间戳的重复画面。"""
+        raw = np.ascontiguousarray(bgr)
+        mid = raw.shape[0] // 2
+        return zlib.crc32(memoryview(raw[:mid])), zlib.crc32(memoryview(raw[mid:]))
+
+    def _camera_moved_enough(self, camera: np.ndarray) -> bool:
+        if self._last_change_camera is None:
+            return False
+        pos_diff = float(np.linalg.norm(camera[:3, 3] - self._last_change_camera[:3, 3]))
+        if pos_diff >= self._freeze_motion_mm:
+            return True
+        cos_val = float(np.clip(
+            0.5 * (np.trace(camera[:3, :3].T @ self._last_change_camera[:3, :3]) - 1.0),
+            -1.0, 1.0,
+        ))
+        return float(np.rad2deg(np.arccos(cos_val))) >= self._freeze_motion_deg
 
     def invalidate_velocity(self, reason: str) -> None:
         """打断差分，不丢弃用于重新匹配的位置，也不把失效速度当成静止。"""
@@ -540,16 +567,31 @@ class WristBlueTracker:
             self.reset()
             self.velocity_status = "invalid_timestamp"
             return None
+        elapsed = 0. if self._last_frame_s is None else timestamp_s - self._last_frame_s
+        tool = self.kin.forward_tool(q_deg)
+        camera, _, Jc, _, _, _ = self.kin.task_geometry(q_deg)
+        digest = self._frame_digest(bgr)
+        if self._last_frame_digest is not None and digest == self._last_frame_digest:
+            if self._frame_frozen or self._camera_moved_enough(camera):
+                # 相机在 3D 空间已显著位移/转动但整帧像素零变化，判定为冻结重打时间戳。
+                self._frame_frozen = True
+                self._last_frame_s = timestamp_s
+                self.invalidate_velocity("frozen_frame")
+                self._decay(elapsed)
+                return None
+        else:
+            self._last_frame_digest = digest
+            self._last_change_camera = camera.copy()
+            self._frame_frozen = False
         if self.previous is not None and timestamp_s - self.previous.timestamp_s > self._match_window_s:
             self.reset()
+            self._last_frame_digest = digest
+            self._last_change_camera = camera.copy()
             self.velocity_status = "lost"
-        elapsed = 0. if self._last_frame_s is None else timestamp_s - self._last_frame_s
         self._last_frame_s = timestamp_s
         if elapsed > self.cfg["max_dt_s"] and self._previous_flow is not None:
             self.invalidate_velocity("frame_gap")
 
-        tool = self.kin.forward_tool(q_deg)
-        camera, _, Jc, _, _, _ = self.kin.task_geometry(q_deg)
         last_uv = None
         hint = self._match_center(timestamp_s)
         if hint is not None:
