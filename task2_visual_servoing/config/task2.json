@@ -405,7 +405,7 @@
       "min_visible_iou": 0.86
     },
     "morph_size_px": 5,
-    "capture_latency_s": 0.025,
+    "capture_latency_s": 0.056,
     "min_rectified_area_ratio": 0.78,
     "min_area_ratio_near_gripper": 0.91
   },

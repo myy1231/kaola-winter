@@ -50,6 +50,21 @@
   - **Task 2 独立基线约定**：Task 2 相关代码**新开独立基线**（在独立目录 `task2_visual_servoing/` 编写，正式启动编码时基于 `main` 新建独立 git 分支如 `task2`），**严禁在原 Task 1 基线代码（`src/kaola_arm/`、`src/kaola_vision/`、`src/run_pick_place.py` 等）中直接修改开发**；原 Task 1 中成熟的底层能力（串口控制、运动学、标定配置、腕部 `dshow` 取流等）可按需显式迁移或只读复用，保证 Task 1 基线随时可独立复现。
 - 任务阶段调整（2026-12-08）：当前暂不使用主臂开展模仿学习；此前规划的主臂示教与模仿学习相关任务统一命名为 **Task 3**（对应 [第二阶段模仿学习规划.md](docs/第二阶段模仿学习规划.md) 与 `stage2_imitation/`，暂缓实施）。
 
+## Task 2 按需读代码与同步记忆
+
+读完上表两份 Task 2 必读文档后，按本次目标选读下表对应的实际调用路径、配置和测试。涉及多个环节就沿数据流追到决策和执行处。下表路径相对 `task2_visual_servoing/`，模型和文档另标。先核对当前分支的实现与最近相关日志，再判断进度和原因。
+
+| 本次问题 | 优先核对 |
+| --- | --- |
+| M2.1 腕部追踪、测速、暂停与回抬 | `scripts/run_task2_pick_stack.py` 的 `_pick_machine`、`_run_pick`、`_sample_q`，`core/wrist_stream.py`，`perception/wrist_tracker.py`，`control/ibvs_controller.py`、`control/m21_state_machine.py` |
+| 相机与编码器时差 | `scripts/calibrate_wrist_latency.py`、`perception/wrist_latency.py`、`tests/test_wrist_latency.py`，对照采集报告、`config/task2.json` 与实机入口的历史插值 |
+| Gemini 测高、遮挡、M2.2 叠放 | `perception/gemini305_rgbd.py`、`perception/cube_model_rgbd.py`，实机入口的 `_StackVision`、`_run_stack`、`_execute_stack_move`，`control/pbvs_controller.py`、`control/m22_state_machine.py` |
+| 离线仿真、回放、模型与实机差异 | 先读[离线仿真方案与验证记录](docs/Task2离线仿真方案与验证记录.md)，对照 `scripts/test_ibvs_sim_offline.py`、`scripts/test_task2_pbvs_sim_offline.py` 和对应实机路径。涉及运动或接触再读 `core/kinematics.py`、`core/servo_bus.py` 与仓库根目录下的 `models/so101/mujoco/README.md`、相关 XML |
+
+- **同步规则**　完成决策、实现、实验或排错后，在[规划](docs/Task2视觉伺服与深度感知规划.md)更新当前状态、证据与下一步。操作或排障口径变化同步[实机手册](docs/Task2实机调试与协作学习手册.md)，仿真分工、场景、测量和验收变化同步[仿真记录](docs/Task2离线仿真方案与验证记录.md)。入口或长期约定变化再更新本节。提交前检查文档间的链接、状态和配置值是否一致。
+- **区分验证范围**　分开记录已讨论、已实现、离线通过、实机采集和实机闭环验收。注明数据日期、机位、配置和适用条件。复测改善后保留历史故障及复现条件，更新当前结论，避免把压力测试参数当作实测常态，或把标定建议当作生效配置。
+- **运行边界**　保留轻量仿真，MuJoCo 仅用于可选离线验证。实机 IBVS/PBVS 不依赖 MuJoCo，禁止向正常闭环提供仿真真值。Task 2 的场景扩展放在独立目录，原 Task 1 模型和资产只读复用。
+
 ## Gemini 305 标定基线与 Task 2 编程铁律（2026-12-11 重固机位封板）
 
 - **当前生效封板入口（2026-12-11）**：2026-12-11 排查发现蓝色从臂底座相对 12 月 8 日右移约 `80 mm` 后已重新左移固紧（距灰臂留足余量），并完成全新 6 姿联合 BA + 卡尺实测 `8×5` 棋盘格（`24.86 mm` 格宽 / `2.65 mm` 底板厚）重标封板。终版文件为 [final_gemini305_calibration.json](outputs/gemini305-eval/session-20261211-190139/06_highprec_calib/final_gemini305_calibration.json)（报告见 [highprec_calib_report.md](outputs/gemini305-eval/session-20261211-190139/06_highprec_calib/highprec_calib_report.md)）：逐姿外参平移 std `1.60 mm`、旋转 RMS `0.200°`，联合 BA 重投影 RMSE 腕部 `0.665 px` / Gemini `1280×800` `0.284 px`，6 姿共 240 角点未叠桌高前纯 RGB 3D 一致度逐姿均值 `0.35–0.70 mm`（最大 `1.20 mm`）；相对 12 月 8 日机位 `T_base_ext` 平移差 `[+0.47, +19.97, -1.85] mm`。进入 `task2` 分支时需拷贝本文件至 `task2_visual_servoing/config/`，严禁修改 Task 1 `config/`。
