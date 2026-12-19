@@ -93,3 +93,64 @@ class SceneTest(unittest.TestCase):
         result = inspect_scene(cfg, HISTORICAL, "848x530")
         self.assertFalse(result["passed"])
         self.assertIn("target_wall_x_neg", result["overlaps"][0]["geoms"])
+
+
+@unittest.skipUnless(HAS_MUJOCO, "optional MuJoCo")
+class ReplayTest(unittest.TestCase):
+    def test_planned_replay_detects_occlusion_and_missing_finger(self):
+        from task2_visual_servoing.scripts.check_mujoco_trajectory import replay
+        from task2_visual_servoing.sim.scene import Layout
+
+        result = replay(load_config(), Layout(), "848x530", stride=10)
+        self.assertIsNone(result["first_forbidden"])
+        self.assertGreater(result["samples"], 1000)
+        self.assertEqual(result["first_missing_bilateral"]["phase"], "lift")
+        self.assertEqual(result["bilateral_samples"], 0)
+        self.assertGreater(result["peak_contacts"]["moving_finger"]["depth_mm"], 5.)
+        for sample in result["grip_sweep"]:
+            self.assertGreater(sample["gap_mm"]["fixed_finger"], 0.)
+            self.assertLess(sample["gap_mm"]["moving_finger"], -5.)
+        ends = result["phase_ends"]
+        np.testing.assert_allclose(ends["return_home"]["motor_deg"], load_config()["home_deg"])
+        self.assertIn("return_home", ends)
+        self.assertGreater(ends["pick_hover"]["gemini305"]["blue"]["fraction"], .9)
+        self.assertLess(ends["plunge"]["gemini305"]["blue"]["fraction"], .8)
+        self.assertGreater(ends["plunge"]["gemini305"]["fk_roi"]["masked_blue"], 0)
+        self.assertLess(ends["stack_hover"]["wrist_cam"]["green"]["fraction"], .5)
+        self.assertGreater(ends["stack_hover"]["gemini305"]["green"]["fraction"], .9)
+        for row in ends.values():
+            for name in ("wrist_cam", "gemini305"):
+                for color in ("blue", "green"):
+                    self.assertLessEqual(row[name][color]["visible"], row[name][color]["in_frame"])
+
+    def test_initial_overlap_is_reported_at_home(self):
+        from unittest.mock import patch
+        from task2_visual_servoing.scripts import check_mujoco_trajectory as check
+        from task2_visual_servoing.sim.scene import HISTORICAL, planar_pose
+        from task2_visual_servoing.sim.trajectory import Sample
+
+        cfg = load_config()
+        pose = planar_pose(HISTORICAL.blue, cfg["geometry"]["table_z_mm"] + 20)
+        start = Sample("home", np.asarray(cfg["home_deg"]), cfg["grip_open"], pose)
+        with patch.object(check, "planned_samples", return_value=[start]):
+            report = check.replay(cfg, HISTORICAL, "848x530", stride=10)
+        self.assertEqual(report["first_forbidden"]["index"], 0)
+        self.assertIn("target_wall_x_neg", report["first_forbidden"]["geoms"])
+
+    def test_contact_rules_are_phase_specific(self):
+        from task2_visual_servoing.scripts.check_mujoco_trajectory import contact_kind
+        from task2_visual_servoing.sim.scene import Layout, load_scene
+
+        cfg = load_config()
+        model, _ = load_scene(cfg, SO101Kinematics(cfg), "848x530", Layout())
+
+        def classify(other, phase):
+            return contact_kind(model, [model.geom("blue_cube_geom").id, model.geom(other).id], phase)
+
+        self.assertEqual(classify("moving_jaw_box3", "close"), "moving_finger")
+        self.assertEqual(classify("moving_jaw_box3", "retreat"), "forbidden")
+        self.assertEqual(classify("fixed_jaw_box3", "plunge"), "forbidden")
+        self.assertEqual(classify("target_wall_x_neg", "open"), "forbidden")
+        self.assertEqual(classify("green_cube_geom", "open"), "stack")
+        self.assertEqual(classify("green_cube_geom", "transit"), "forbidden")
+        self.assertEqual(classify("table", "transit"), "forbidden")
