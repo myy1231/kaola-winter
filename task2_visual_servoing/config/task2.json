@@ -172,6 +172,7 @@
     ],
     "ae_warmup_s": 1.5,
     "startup_timeout_s": 10.0,
+    "startup_plane_frames": 15,
     "valid_depth_ratio": 0.75,
     "threshold_mm": [
       150,

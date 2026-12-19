@@ -171,6 +171,9 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     _validate_wrist_yolo_gate(cfg["wrist_tracker"], defaults["wrist_tracker"])
     for key in ("green_hsv", "green_min_saturation", "cube_edge_mm", "offline_camera_models"):
         gemini.setdefault(key, defaults["gemini305"][key])
+    gemini.setdefault("startup_plane_frames", defaults["gemini305"]["startup_plane_frames"])
+    if type(gemini["startup_plane_frames"]) is not int or not 1 <= gemini["startup_plane_frames"] <= 30:
+        raise ValueError("Gemini startup_plane_frames requires an integer in [1, 30]")
     cfg.setdefault("m22_stack", defaults["m22_stack"])
     tilt = cfg["state_machine"].get("grasp_tilt_deg")
     if tilt is not None:

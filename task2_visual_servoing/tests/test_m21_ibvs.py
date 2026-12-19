@@ -5,12 +5,14 @@ from __future__ import annotations
 from contextlib import redirect_stderr
 from dataclasses import replace
 import io
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
 from types import SimpleNamespace
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
+import warnings
 
 import cv2
 import numpy as np
@@ -33,6 +35,7 @@ from task2_visual_servoing.perception.gemini305_rgbd import (
     build_workspace_roi_mask,
     check_bare_table_plane,
     detect_blue_cube_from_rgbd,
+    temporal_median_depth,
 )
 from task2_visual_servoing.perception.wrist_tracker import WristBlueTracker, WristObservation, wrap_angle_90
 from task2_visual_servoing.scripts.run_m21_ibvs_pick import _save_overlay, main as runner_main
@@ -231,6 +234,48 @@ class M21Test(unittest.TestCase):
         with self.assertRaises(ValueError):
             apply_disparity_shift_mm(depth, 0.0, stream.c_inv_mm)
 
+    def test_temporal_median_depth_ignores_invalid_and_transient_samples(self):
+        max_depth = np.finfo(np.float32).max
+        frames = np.array([
+            [[100, 200, 50, 0], [-5, 500, max_depth, 70]],
+            [[101, 204, np.nan, 0], [np.inf, 501, max_depth, 74]],
+            [[1000, 208, -10, 0], [-np.inf, 502, max_depth, 78]],
+            [[99, 212, 70, 0], [0, 503, max_depth, 0]],
+            [[0, np.nan, 0, 0], [0, 504, max_depth, 0]],
+        ], dtype=np.float32)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            result = temporal_median_depth(list(frames))
+            even = temporal_median_depth(list(frames[:4]))
+        self.assertEqual(result.dtype, np.float32)
+        np.testing.assert_array_equal(result, [[100.5, 206, 0, 0], [0, 502, max_depth, 74]])
+        self.assertEqual(even[0, 2], 60)
+
+    def test_temporal_median_depth_single_frame_and_shape_validation(self):
+        depth = np.array([[400, 0]], dtype=np.float32)
+        self.assertIs(temporal_median_depth([depth]), depth)
+        converted = temporal_median_depth([depth.astype(np.uint16)])
+        self.assertEqual(converted.dtype, np.float32)
+        np.testing.assert_array_equal(converted, depth)
+        for frames in ([], [depth.ravel()], [depth, depth.T]):
+            with self.subTest(shapes=[frame.shape for frame in frames]), self.assertRaises(ValueError):
+                temporal_median_depth(frames)
+
+    def test_gemini_startup_plane_frames_config(self):
+        cfg = json.loads((CONFIG_DIR / "task2.json").read_text(encoding="utf-8"))
+        gemini = cfg["gemini305"]
+        self.assertEqual(gemini.pop("startup_plane_frames"), 15)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "task2.json"
+            path.write_text(json.dumps(cfg), encoding="utf-8")
+            self.assertEqual(load_config(path)["gemini305"]["startup_plane_frames"], 15)
+            for value in (0, 31, True, 15.0):
+                with self.subTest(value=value):
+                    gemini["startup_plane_frames"] = value
+                    path.write_text(json.dumps(cfg), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "startup_plane_frames"):
+                        load_config(path)
+
     def test_robust_table_fit_and_rejection(self):
         random = np.random.default_rng(10)
         pts = np.c_[random.uniform(-100, 100, (1200, 2)), 390 + random.normal(0, 0.25, 1200)]
@@ -244,6 +289,62 @@ class M21Test(unittest.TestCase):
         self.assertFalse(check_bare_table_plane(tilted, normal, 390).passed)
         with self.assertRaises(ValueError):
             check_bare_table_plane(np.zeros((60, 3)), normal, 390)
+
+    def test_table_fit_robustness_and_centroid_offset_with_long_lever_arm(self):
+        ref_normal = np.array([0.00916, -0.60617, -0.79528])
+        ref_offset = 389.69
+        magnitude = np.linalg.norm(ref_normal)
+        normal = ref_normal / magnitude
+        ref_d = ref_offset / magnitude
+        center = np.array([-99.0, 72.0, 432.0])
+        center -= (center @ normal + ref_d) * normal
+        lever = center + ref_d * normal
+        self.assertAlmostEqual(np.linalg.norm(lever), 226.0, delta=1.0)
+        tangent = lever / np.linalg.norm(lever)
+        tilt_axis = np.cross(normal, tangent)
+
+        x, y = np.meshgrid(np.linspace(-120, 120, 67), np.linspace(-80, 80, 67))
+        x, y = x.ravel(), y.ravel()
+        ripples = 4.0 * np.sin(2 * np.pi * x / 30) * np.cos(2 * np.pi * y / 26)
+        cube = (np.abs(x - 32) < 20) & (np.abs(y + 27) < 20)
+        frame_halo = (np.abs(x) > 110) | (np.abs(y) > 74)
+        height = np.where(cube, 40.0, np.where(frame_halo, 8.0, ripples))
+        points = center + x[:, None] * tangent + y[:, None] * tilt_axis + height[:, None] * normal
+
+        rng = np.random.default_rng(19)
+        fits = []
+        for index in range(10):
+            with self.subTest(shuffle=index):
+                fit = check_bare_table_plane(rng.permutation(points), ref_normal, ref_offset)
+                self.assertTrue(fit.passed, fit)
+                residuals = points @ fit.normal + fit.offset_mm
+                inliers = np.abs(residuals) < 3.0
+                self.assertEqual(fit.inlier_ratio, inliers.mean())
+                self.assertAlmostEqual(fit.rmse_mm, np.sqrt(np.mean(residuals[inliers] ** 2)))
+                fits.append([fit.normal_error_deg, fit.offset_error_mm])
+        np.testing.assert_array_less(np.ptp(fits, axis=0), [0.08, 0.12])
+
+        pivot_noise = Rotation.from_rotvec(np.deg2rad(0.9) * tilt_axis)
+        local_tilt = check_bare_table_plane(center + pivot_noise.apply(points - center),
+                                           ref_normal, ref_offset)
+        self.assertTrue(local_tilt.passed, local_tilt)
+        self.assertGreater(abs(local_tilt.offset_mm - ref_d), 3.0)
+        self.assertAlmostEqual(local_tilt.offset_error_mm, 0.0, delta=0.2)
+
+        raised = check_bare_table_plane(points + 4.0 * normal, ref_normal, ref_offset)
+        self.assertFalse(raised.passed)
+        self.assertAlmostEqual(raised.offset_error_mm, -4.0, delta=0.2)
+        camera_tilt = Rotation.from_rotvec(np.deg2rad(1.5) * tilt_axis)
+        tilted = check_bare_table_plane(camera_tilt.apply(points), ref_normal, ref_offset)
+        self.assertFalse(tilted.passed)
+        self.assertAlmostEqual(tilted.normal_error_deg, 1.5, delta=0.1)
+
+        noisy_points = points + rng.uniform(-12, 12, (len(points), 1)) * normal
+        cluttered = check_bare_table_plane(noisy_points, ref_normal, ref_offset)
+        self.assertFalse(cluttered.passed)
+        self.assertLess(cluttered.normal_error_deg, 1.0)
+        self.assertLess(abs(cluttered.offset_error_mm), 3.0)
+        self.assertLess(cluttered.inlier_ratio, 0.4)
 
     def test_rgbd_roi_saturation_eroded_slice_and_zero_depth(self):
         K = np.array([[280, 0, 85], [0, 280, 60], [0, 0, 1]], dtype=float)
@@ -616,10 +717,15 @@ class M21Test(unittest.TestCase):
         self.assertLessEqual(np.max(abs(measured[:5] - target)), 0.25)
         self.assertIsNone(arm._last_sent_q)
 
-    def test_gemini_startup_keeps_ae_awb_enabled_after_warmup(self):
+    def test_gemini_startup_keeps_ae_awb_enabled_and_restores_on_close(self):
+        for plane_frames, skip_plane_check in ((15, False), (1, False), (15, True)):
+            with self.subTest(plane_frames=plane_frames, skip_plane_check=skip_plane_check):
+                self.assert_gemini_startup(plane_frames, skip_plane_check=skip_plane_check)
+
+    def assert_gemini_startup(self, plane_frames, *, skip_plane_check):
         module = "task2_visual_servoing.perception.gemini305_rgbd"
         stream = Gemini305Stream(self.cfg)
-        stream.cfg = {**stream.cfg, "ae_warmup_s": 1.5}
+        stream.cfg = {**stream.cfg, "ae_warmup_s": 1.5, "startup_plane_frames": plane_frames}
         ob = MagicMock()
         devices = ob.Context.return_value.query_devices.return_value
         device = devices.get_device_by_index.return_value
@@ -634,16 +740,19 @@ class M21Test(unittest.TestCase):
         ob.OBPropertyID = SimpleNamespace(**{"OB_PROP_" + name: name for name in auto_properties})
         automatic = {}
         events = []
-        depth = np.ones((20, 20))
+        frame_count = 1 if skip_plane_check else plane_frames
+        frames = [(None, np.full((20, 20), 400 + i, dtype=np.float32), float(i))
+                  for i in range(frame_count)]
+        frame_iter = iter(frames)
         warmup_ticks = 0
 
         def property_write(name, value):
             automatic[name] = value
             events.append((name, value))
 
-        def wait_valid_frame():
+        def wait_valid_frame(_deadline=None):
             events.append("wait_valid_frame")
-            return None, depth, 0.0
+            return next(frame_iter)
 
         def wait_for_warmup_frame(_timeout_ms):
             nonlocal warmup_ticks
@@ -662,19 +771,29 @@ class M21Test(unittest.TestCase):
               patch.object(stream, "_wait_valid_frame", side_effect=wait_valid_frame) as wait_valid,
               patch.object(stream, "_check_startup_plane",
                            side_effect=lambda _: events.append("plane_check")) as plane_check):
-            stream.start()
+            stream.start(skip_plane_check=skip_plane_check)
+            latest_frame = stream._latest_frame
             stream.close()
         device.load_preset.assert_called_once_with("Default")
         enable_events = [(name, True) for name in auto_properties]
         expected_events = (
             enable_events + ["start"] + ["warmup"] * 15
-            + ["camera_model", "wait_valid_frame", "plane_check"] + enable_events + ["stop"]
+            + ["camera_model"] + ["wait_valid_frame"] * frame_count
+            + ([] if skip_plane_check else ["plane_check"]) + enable_events + ["stop"]
         )
         self.assertEqual(events, expected_events)
         self.assertEqual([call.args for call in device.set_bool_property.call_args_list], enable_events * 2)
-        wait_valid.assert_called_once_with()
-        plane_check.assert_called_once()
-        self.assertIs(plane_check.call_args.args[0], depth)
+        deadline = 1.5 + stream.cfg["startup_timeout_s"]
+        self.assertEqual(wait_valid.call_args_list, [call()] + [call(deadline)] * (frame_count - 1))
+        self.assertIs(latest_frame, frames[-1])
+        if skip_plane_check:
+            plane_check.assert_not_called()
+        else:
+            plane_check.assert_called_once()
+            depth = plane_check.call_args.args[0]
+            np.testing.assert_array_equal(depth, frames[plane_frames // 2][1])
+            if plane_frames == 1:
+                self.assertIs(depth, frames[0][1])
         device.get_int_property.assert_not_called()
         device.set_int_property.assert_not_called()
         self.assertEqual(ob.AlignFilter.return_value.set_config_value.call_count, 3)
