@@ -290,6 +290,59 @@ class M21Test(unittest.TestCase):
         with self.assertRaises(ValueError):
             check_bare_table_plane(np.zeros((60, 3)), normal, 390)
 
+    def test_startup_plane_excludes_extrapolated_depth_but_rejects_real_tilt(self):
+        # 斜视桌面，远端外推区沉降 2 mm，足以将 0.6° 的法向差拉过 1°。
+        normal = np.array([0., -.6, -.8])
+        tangent = np.array([0., -.8, .6])
+        x, t = np.meshgrid(np.linspace(-160, 160, 64), np.linspace(-100, 100, 64))
+        t = t.reshape(-1, 1)
+        table = [0., 50., 450.] + x.reshape(-1, 1) * [1, 0, 0] + t * tangent
+        for width, height in ((848, 530), (1280, 800)):
+            cfg = load_config()
+            cfg["gemini305"]["profile"] = [width, height, 30]
+            stream = Gemini305Stream(cfg)
+            model = stream.cfg["offline_camera_models"][f"{width}x{height}"]
+            stream.K, stream.dist = np.array(model["K"]), np.array(model["dist"])
+            stream.calibration["bare_table_plane_rgb_cam"] = dict(normal=normal, offset_mm=390.)
+            span = stream.calibration["depth_calibration"][f"{width}x{height}"]["z_span_mm"]
+            self.assertEqual(stream.z_span_mm, tuple(span))
+            for angle in (.6, 1.1):
+                points = table - np.tan(np.deg2rad(angle)) * t * normal
+                far = points[:, 2] > span[1]
+                points[far] -= 2 * normal
+                self.assertGreater(check_bare_table_plane(points, normal, 390.).normal_error_deg, 1.)
+                with self.subTest(width=width, angle=angle), patch(
+                    "task2_visual_servoing.perception.gemini305_rgbd._backproject", return_value=points
+                ):
+                    depth = np.full((height, width), 400., dtype=np.float32)
+                    if angle > 1.:
+                        with self.assertRaisesRegex(RuntimeError, "bare-table self-check failed"):
+                            stream._check_startup_plane(depth)
+                    else:
+                        stream._check_startup_plane(depth)
+                    result = stream.plane_report
+                    self.assertAlmostEqual(result.normal_error_deg, angle, places=5)
+                    self.assertEqual(result.fit_points, np.count_nonzero(~far))
+                    self.assertEqual(result.roi_points, len(points))
+
+    def test_table_depth_range_preserves_occlusion_and_height_guards(self):
+        x, y = np.meshgrid(np.arange(30), np.arange(30))
+        table = np.c_[x.ravel(), y.ravel(), np.full(x.size, 390.)]
+        normal = [0., 0., -1.]
+        span = (369., 491.)
+        obstructed = np.vstack([table, table - [0, 0, 40], table - [0, 0, 80]])
+        report = check_bare_table_plane(obstructed, normal, 390., z_span_mm=span)
+        self.assertFalse(report.passed)
+        self.assertAlmostEqual(report.inlier_ratio, 1 / 3)
+        raised = check_bare_table_plane(table - [0, 0, 3.1], normal, 390., z_span_mm=span)
+        self.assertFalse(raised.passed)
+        self.assertAlmostEqual(raised.offset_error_mm, -3.1)
+        with self.assertRaisesRegex(ValueError, "Too few valid points"):
+            check_bare_table_plane(table - [0, 0, 40], normal, 390., z_span_mm=span)
+        for invalid in ((491., 369.), (369., np.inf), (np.nan, 491.)):
+            with self.assertRaisesRegex(ValueError, "z_span_mm"):
+                check_bare_table_plane(table, normal, 390., z_span_mm=invalid)
+
     def test_table_fit_robustness_and_centroid_offset_with_long_lever_arm(self):
         ref_normal = np.array([0.00916, -0.60617, -0.79528])
         ref_offset = 389.69

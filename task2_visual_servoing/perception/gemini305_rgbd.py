@@ -38,6 +38,8 @@ class PlaneCheck:
     offset_error_mm: float
     inlier_ratio: float
     rmse_mm: float
+    fit_points: int | None = None
+    roi_points: int | None = None
 
 
 def apply_disparity_shift_mm(depth_raw_u16: np.ndarray, depth_scale_mm: float,
@@ -88,13 +90,22 @@ def temporal_median_depth(depth_frames: list[np.ndarray]) -> np.ndarray:
 
 
 def check_bare_table_plane(points_cam_mm: np.ndarray, ref_normal: np.ndarray, ref_offset_mm: float,
-                           max_normal_deg: float = 1.0, max_offset_mm: float = 3.0) -> PlaneCheck:
+                           max_normal_deg: float = 1.0, max_offset_mm: float = 3.0, *,
+                           z_span_mm: tuple[float, float] | None = None) -> PlaneCheck:
     """对 Gemini RGB camera 系点云（mm）拟合桌面 n·p+d=0，再比对封板平面。
 
+    z_span_mm 是当前分辨率棋盘格覆盖的光轴 Z 范围。仅用范围内的校正点拟合，
+    仍对全部有效 ROI 采样点评分，避免滤除遮挡后虚高的内点率。
     返回统一法向符号后的拟合结果、法向差（deg）、桌面质心处的偏移差（mm）、内点率和判定。
     """
-    points = np.asarray(points_cam_mm, dtype=float)
-    points = points[np.isfinite(points).all(axis=1)]
+    roi = np.asarray(points_cam_mm, dtype=float)
+    roi = roi[np.isfinite(roi).all(axis=1)]
+    points = roi
+    if z_span_mm is not None:
+        near, far = z_span_mm
+        if not 0 < near < far < np.inf:
+            raise ValueError("Invalid calibrated Gemini z_span_mm")
+        points = roi[(roi[:, 2] >= near) & (roi[:, 2] <= far)]
     if len(points) < 30:
         raise ValueError("Too few valid points for bare-table self-check")
     ref_normal = np.asarray(ref_normal, dtype=float)
@@ -103,24 +114,23 @@ def check_bare_table_plane(points_cam_mm: np.ndarray, ref_normal: np.ndarray, re
         raise ValueError("Invalid reference table normal")
     ref_normal = ref_normal / magnitude
     ref_d = ref_offset_mm / magnitude
-    if len(points) > 5000:
-        points = points[np.linspace(0, len(points) - 1, 5000, dtype=int)]
 
     # MSAC 用截断平方残差选初始平面，限制方块和边框等离群点的影响。
+    samples = points if len(points) <= 5000 else points[np.linspace(0, len(points) - 1, 5000, dtype=int)]
     rng = np.random.default_rng(42)
     msac_thresh_mm = 4.0
     msac_thresh_sq = msac_thresh_mm ** 2
     best_cost = np.inf
     best_plane = None
     for _ in range(400):
-        a, b, c = points[rng.choice(len(points), 3, replace=False)]
+        a, b, c = samples[rng.choice(len(samples), 3, replace=False)]
         normal = np.cross(b - a, c - a)
         norm = np.linalg.norm(normal)
         if norm < 1e-8:
             continue
         normal /= norm
         offset = float(-normal @ a)
-        dist_sq = (points @ normal + offset) ** 2
+        dist_sq = (samples @ normal + offset) ** 2
         if np.count_nonzero(dist_sq < msac_thresh_sq) < 30:
             continue
         cost = np.minimum(dist_sq, msac_thresh_sq).sum()
@@ -150,7 +160,7 @@ def check_bare_table_plane(points_cam_mm: np.ndarray, ref_normal: np.ndarray, re
     if normal @ ref_normal < 0:
         normal = -normal
         offset = -offset
-    residuals = points @ normal + offset
+    residuals = roi @ normal + offset
     inlier_mask = np.abs(residuals) < 3.0
     if inlier_mask.sum() < 30:
         raise ValueError("No dominant bare-table plane")
@@ -160,7 +170,8 @@ def check_bare_table_plane(points_cam_mm: np.ndarray, ref_normal: np.ndarray, re
     # 在工作区桌面质心处比较高度，避免绕质心的法向误差被相机原点处的力臂放大。
     offset_error = float((-ref_normal @ mean) - ref_d)
     passed = normal_error <= max_normal_deg and abs(offset_error) <= max_offset_mm and inlier_ratio >= 0.4
-    return PlaneCheck(passed, normal, offset, normal_error, offset_error, inlier_ratio, rmse_mm)
+    return PlaneCheck(passed, normal, offset, normal_error, offset_error, inlier_ratio, rmse_mm,
+                      len(points), len(roi))
 
 
 def build_workspace_roi_mask(image_shape: tuple, K: np.ndarray, dist: np.ndarray, T_base_ext: np.ndarray,
@@ -307,7 +318,9 @@ class Gemini305Stream:
         self.width, self.height, self.fps = self.cfg["profile"]
         profile = f"{self.width}x{self.height}"
         # 视差零点参数随分辨率独立标定，读取当前档位对应的 c。
-        self.c_inv_mm = self.calibration["depth_calibration"][profile]["disparity_shift_c_inv_mm"]
+        model = self.calibration["depth_calibration"][profile]
+        self.c_inv_mm = model["disparity_shift_c_inv_mm"]
+        self.z_span_mm = tuple(model["z_span_mm"])
         self.pipeline = None
         self.device = None
         self.worker = None
@@ -514,7 +527,8 @@ class Gemini305Stream:
         sample = np.zeros(depth.shape, dtype=bool)
         sample[::4, ::4] = True
         points = _backproject(depth, sample & (mask != 0) & (depth > 0), self.K, self.dist)
-        self.plane_report = check_bare_table_plane(points, ref["normal"], ref["offset_mm"])
+        self.plane_report = check_bare_table_plane(points, ref["normal"], ref["offset_mm"],
+                                                   z_span_mm=self.z_span_mm)
         if not self.plane_report.passed:
             raise RuntimeError(f"Gemini bare-table self-check failed: {self.plane_report}")
 

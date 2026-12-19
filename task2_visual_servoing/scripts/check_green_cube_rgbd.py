@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack
+from dataclasses import asdict
 import json
 from pathlib import Path
 import signal
@@ -157,6 +158,9 @@ def main(argv: list[str] | None = None) -> int:
                     raise RuntimeError(f"Only {len(frames)} of {args.frames} valid frames captured")
                 provenance = dict(depth_scale_mm=stream.latest_depth_scale_mm, depth_scale_source="sdk",
                                   disparity_shift_c_inv_mm=stream.c_inv_mm)
+                if stream.plane_report is not None:
+                    plane = stream.plane_report
+                    provenance["bare_table_check"] = asdict(plane) | {"normal": plane.normal.tolist()}
                 return _diagnose(frames, stream.K, stream.dist, stream.T_base_ext, stream.roi, cfg, args.save,
                                  provenance)
         finally:

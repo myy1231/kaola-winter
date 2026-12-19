@@ -244,8 +244,8 @@ flowchart TD
 3. **读取相机模型**，核对 RGB 分辨率并构建工作区 ROI。
 4. **等待整图有效深度 `>= 75%`**，丢弃开流起始脏帧。
 5. **开机多帧中值裸桌平面自检（`_check_startup_plane`）**：
-   - 启动时默认连续采集 `startup_plane_frames = 15` 帧合格深度并经 `temporal_median_depth()` 做像素级时域中值融合（约 `0.5 s`，抑制低纹理木桌单帧 `±5 mm` 双目波纹），再用 400 次 MSAC（`4.0 mm` 截断平方残差）+ 5 轮 Tukey 双权重 IRLS 加权 PCA（`5.0 mm` 截断，离群方块权重归零）拟合桌面平面，并与 12-11 封板的 `bare_table_plane_rgb_cam` 比对：法向偏差 `<= 1.0°`、**工作区桌面质心处**高度偏差 `<= 3.0 mm`（消除相机光心 `225.8 mm` 切向杠杆臂放大效应）、`3.0 mm` 带宽内点率 `>= 40%` 才放行。
-   - **仍建议启动时避免工作区大面积遮挡**（常规放蓝/绿双块与粉/橙双框已可稳定通过，但若额外堆放杂物仍可能压低内点率或拉歪法向）。
+   - 启动时默认连续采集 `startup_plane_frames = 15` 帧合格深度并经 `temporal_median_depth()` 做像素级时域中值融合（约 `0.5 s`，抑制低纹理木桌单帧 `±5 mm` 双目波纹）。仅在当前档位棋盘格标定覆盖的相机光轴 Z 范围 `z_span_mm`（`848×530` 约 `369.4–491.3 mm`，`1280×800` 约 `369.4–491.6 mm`）内选取校正后的点，用 400 次 MSAC（`4.0 mm` 截断平方残差）+ 5 轮 Tukey 双权重 IRLS 加权 PCA（`5.0 mm` 截断，离群方块权重归零）拟合桌面平面，并与 12-11 封板的 `bare_table_plane_rgb_cam` 比对：法向偏差 `<= 1.0°`、**工作区桌面质心处**高度偏差 `<= 3.0 mm`（消除相机光心 `225.8 mm` 切向杠杆臂放大效应）、`3.0 mm` 带宽内点率 `>= 40%` 才放行。
+   - **2026-12-19 复查**。斜视桌面时，远端外推偏差可能拉歪法向。运行 `task2-so101-save check`，在 `run.log` 的 `bare_table_check` 查看 `fit_points`（标定范围内拟合点数）和 `roi_points`（工作区全部有效采样点数）。内点率分母仍为 `roi_points`，避免排除近处遮挡后虚高。若自检失败，先清理线材、纸张和其他遮挡，检查光照与机位标记，空桌只读复测。
    - **牢记自检盲区**：桌面是无限平面，**如果你不小心把支架/底座沿桌面平移或面内旋转了，裸桌自检依然会通过**！所以每次上机先用肉眼核对桌面物理定位标记，确认支架和底座没挪位。
 
 程序正常退出或启动异常时，`close()` 都会在停流前尝试重新启用三项 AE/AWB。
@@ -374,7 +374,7 @@ STS3215 是位置控制舵机，没有力矩前馈环，靠自身 PID 扛重力�
 | 5 | **降到一半突然缩回悬停** | 终端打印的跳转 reason | `grasp_observation_ok` 失败（常见：降近后活动指进画触发 `touches_gripper` 遮挡，或 `push_shift_mm / max_descent_error_mm` 偏紧） | 核对下降中 Overlay 截图，视情况调整 `pregrasp_clearance_mm` 或 `exclude_polygons` |
 | 6 | **绿黄重合，但下探闭爪总偏固定指/活动指一侧** | 侧前方手机慢动作视频 | ① 下探前就偏：`open_tcp_offset_delta_mm` 或 `T_tool_cam`；② 闭爪后被推偏：夹爪推距正常但初始偏置不够 | 微调 `open_tcp_offset_delta_mm[0]`（1 mm 步进） |
 | 7 | **下探浅了/深了（差 3–8 mm）** | 对比实测垫块高 vs 程序 `z_top_mm` | ① Gemini 深度塌陷（查纹理/曝光）；② `grasp_depth_mm` 需微调；③ `F2/F3` 下行重力静差 | 先跑只读工具 `check_green_cube_rgbd --save ...` 对比测高与卡尺实测值，立刻分清是深度问题还是机械问题 |
-| 8 | **启动就报 `bare-table self-check failed`** | 终端打印的 `normal_error_deg` / `offset_error_mm` | ① 桌面上放了大物体挡住采样点；② 支架碰歪了；③ 桌面反光严重 | 清空工作区裸桌重跑；若法向仍 `> 1°` 说明支架角度变了需复核/重标 |
+| 8 | **启动就报 `bare-table self-check failed`** | 终端打印的 `normal_error_deg` / `offset_error_mm` | ① 桌面上放了大物体挡住采样点；② 支架碰歪了；③ 桌面反光严重 | 清空工作区后用 `task2-so101-save check` 复测。若持续超限，停止运动测试，用棋盘格复核机位，必要时重标 |
 | 9 | **Gemini 报 `No fresh Gemini cube estimate`** | 确认蓝块在 `workspace_xy_mm` 内 | 冷光灯偏暗、`S >= 165` 切太狠、或蓝块表面无纹理深度有效率 `< 30%` | 拍一帧 Gemini RGB+Depth 诊断图看掩膜和有效深度率 |
 | 10 | **抓起后报 `holding False` 或抬升中途停下** | 终端 `Gripper tick ..., load ...` | `tick` 掉出 `[1804, 1830]`（滑脱/偏夹咬边角）或 `load < 35` | 核对实测读数：若抓稳了但 tick 略偏，微调 `holding_tick_range` |
 | 11 | **M2.2 一直卡在 `LOCK_GREEN_TARGET` 或绿块线框飘** | 跑 `check_green_cube_rgbd` 看掩膜与高度 | 绿块反光/曝光偏暗、`green_hsv` 边缘偏青或无铅笔纹理导致深度空洞 | 先复查表面铅笔涂痕与室内冷光；根据 `check_green_cube_rgbd` 实测 HSV 微调 `green_hsv` / `green_min_saturation` |
