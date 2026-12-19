@@ -4,6 +4,30 @@
 
 [任务进度与缓降问题](Task2视觉伺服与深度感知规划.md#m21-wrist-speed) · [实机手册](Task2实机调试与协作学习手册.md) · [现有模型说明](../models/so101/mujoco/README.md)
 
+<a id="sim-worktree"></a>
+
+## 2026-12-20 仿真工作树与交接
+
+- **本树基线**　`~/projects/kaola-winter-task2-sim` 位于原仓库旁，分支 `codex/task2-sim` 从本地 `task2@e58b0c3` 创建。已核对 [AGENTS.md](../AGENTS.md) 和四份 Task 2 文档在分叉时一致。继承了 56 ms 腕部补偿、同步诊断接口和已有仿真。原树未提交的代码、本地未跟踪的采集记录和虚拟环境没有复制过来。
+- **原树进度**　`task2` 随后提交了 `26fae9f`。该版本已完成 P0 两帧、三帧与暂停复核的离线对照，联合策略仍为离线候选。画面冻结但时间戳更新时仍可能写入，慢移响应待实机核查。此提交未引入本树。衔接时先用 `git show 26fae9f:docs/Task2腕部时序与缓降对照.md` 查看证据，再对照该版本的 `scripts/compare_ibvs_timing.py`、`control/descent_speed.py` 和 `tests/test_ibvs_timing.py`（均相对 `task2_visual_servoing/`）。下文 P0 章节保留为分叉时的需求，避免重复开发。
+- **本树下一步**　P1 先复核工具系、张闭爪 TCP 和相机投影，再建立含绿块和外置相机的独立场景，检查轨迹碰撞与可见性。定量记录位姿差、重投影残差和禁止接触，区分标定误差与模型差异。P2 舵机辨识和夹取接触留到几何对齐后。工作树初始化未改控制逻辑或场景。
+
+**本树离线检查**　WSL2、MuJoCo 3.3.7。确认 Python 从仿真树加载 Task 2，`follower.xml` 和 `scene.xml` 均可加载并步进 5 ms。现有模型轨迹测试 4/4、IBVS 4/4、PBVS 9/9 通过，13 个闭环场景均未报告安全违规。用下文命令复算棋盘格记录得到 PASS，原始报告未变。上述结果仅覆盖分叉基线，未运行实机或验收新增场景。
+
+### 在新工作树复现基线
+
+从仿真树根目录只读复用相邻项目的 Python 解释器。用 `-E` 忽略外部 `PYTHONPATH`，`-B` 避免写入字节码。下方命令使用本树代码和配置，显式指定临时报告路径，避免覆盖两份已跟踪的仿真摘要。回放旧日志时显式指定原树的输入路径和独立输出目录。不要把两个工作树的 `outputs/` 链接在一起。
+
+```bash
+cd ~/projects/kaola-winter-task2-sim
+PY=../kaola-winter/.venv-arm/bin/python
+OUT=$(mktemp -d)
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+"$PY" -B -E -m unittest discover -s models/so101/mujoco -p test_trajectory.py
+"$PY" -B -E -m task2_visual_servoing.scripts.test_ibvs_sim_offline --output "$OUT/ibvs.json"
+"$PY" -B -E -m task2_visual_servoing.scripts.test_task2_pbvs_sim_offline --output "$OUT/pbvs.json"
+```
+
 ## 三种环境如何分工
 
 | 环境 | 优先回答的问题 | 现有基础与边界 |
@@ -27,11 +51,11 @@
 - **抓取日志**　取 `outputs/task2-so101-runs/run-20261220-012226-1ZiUjF/motion.jsonl`，按状态切换分开 6 次缓降。126 条 `descent` 中 125 个非空 `wrist_dt_s` 为 20.9–165.9 ms。对 124 条有效测速按 1/30 s 分组，短间隔组 28 条中 5 条超速，较长组 96 条中 0 条超速。段内 120 个相邻日志时间差中位数 62.60 ms，P95 为 78.85 ms。两种间隔都不能直接当作曝光到接收的延迟，单凭该记录无法判定尖峰根因。
 - **棋盘格时差**　`outputs/wrist-latency-calib/session-20261220-021457` 为 1280×720、8×5 棋盘格、`combo` 三轮实采。用下方命令复算得到 PASS，速度互相关建议 57.77 ms。采集时配置 25 ms，细扫后采用 56 ms。用两版配置分别复算，静物伪速度 P95 中位数从 28.6 降至 21.2 mm/s，超 25 mm/s 共 47 帧降至 20 帧。运行值以当次加载的 [task2.json](../task2_visual_servoing/config/task2.json) 为准，详见[标定及测速记录](Task2视觉伺服与深度感知规划.md#m21-wrist-speed)。建议值、运行配置和蓝块闭环结果要分开记录。棋盘格补偿后仍有伪超速，待用静止蓝块及真实移动复测。
 
-在仓库根目录执行以下离线复算。工具读取当前配置作为对照值，输出到独立目录以保留原始报告。
+在仿真树根目录执行以下离线复算。工具读取本树当前配置作为对照值，原树的采集数据仅作输入。
 
 ```bash
-.venv-arm/bin/python -m task2_visual_servoing.scripts.calibrate_wrist_latency \
-  --replay outputs/wrist-latency-calib/session-20261220-021457 --out-dir "$(mktemp -d)"
+../kaola-winter/.venv-arm/bin/python -B -E -m task2_visual_servoing.scripts.calibrate_wrist_latency \
+  --replay ../kaola-winter/outputs/wrist-latency-calib/session-20261220-021457 --out-dir "$(mktemp -d)"
 ```
 
 ## P1　先对齐模型，再检查轨迹与遮挡
