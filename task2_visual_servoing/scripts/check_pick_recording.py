@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter, deque
+from collections import Counter, defaultdict, deque
 import json
 from pathlib import Path
 
@@ -87,6 +87,7 @@ def audit(path: Path) -> dict:
         issues["sample_count"] += 1
     files = {"wrist": {}, "gemini": {}}
     intervals, processing = [], []
+    stages = defaultdict(list)
     blocks = [[] for _ in range(4)]
     wrist_age, gemini_age = {True: [], False: []}, {True: [], False: []}
     history = deque(maxlen=14)
@@ -146,6 +147,9 @@ def audit(path: Path) -> dict:
         if finished < r["read_end_s"] or r["cycle_s"] > r["read_start_s"]:
             issues["cycle_timing"] += 1
         processing.append(finished - r["cycle_s"])
+        for name, ms in r.get("stage_ms", {}).items():
+            if ms is not None:
+                stages[name].append(ms / 1000)
         if r["receive_s"] is not None:
             wrist_age[saving].append(finished - r["receive_s"])
         if r["gemini_s"] is not None:
@@ -186,10 +190,14 @@ def audit(path: Path) -> dict:
                           off_ms=_summary(off), on_ms=_summary(on), n_off=len(off), n_on=len(on),
                           wrist_age_off_ms=_summary(wrist_age[False]), wrist_age_on_ms=_summary(wrist_age[True]),
                           gemini_age_off_ms=_summary(gemini_age[False]), gemini_age_on_ms=_summary(gemini_age[True]))
+    # 周期总时长包含长尾；不用中位周期倒数估计实际频率。
+    cycle_hz = round(len(intervals) / sum(intervals), 3) if intervals and min(intervals) > 0 else None
+    graph = next((r["cuda_graph"] for r in rows if r["event"] == "wrist_yolo"), None)
     return dict(run=path.parent.name, comparison=comparison, paired=not issues, issues=dict(issues), samples=len(samples),
                 mode="observe" if count else "control", stats=dict(stats),
                 files={k: len(v) for k, v in files.items()}, intervals=len(intervals),
-                cycle_ms=_summary(intervals), to_end_ms=_summary(processing),
+                cycle_ms=_summary(intervals), to_end_ms=_summary(processing), cycle_hz=cycle_hz, cuda_graph=graph,
+                stage_ms={k: dict(n=len(v), **_summary(v)) for k, v in stages.items()},
                 over_1_5_periods=sum(dt > 1.5 * meta["period_s"] for dt in intervals))
 
 

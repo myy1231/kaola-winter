@@ -6,6 +6,8 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from time import perf_counter
+import warnings
 import zlib
 
 import cv2
@@ -20,11 +22,43 @@ def wrap_angle_90(angle_deg: float) -> float:
     return (angle_deg + 45.0) % 90.0 - 45.0
 
 
+class _GraphInference:
+    """单线程固定尺寸 PyTorch 前向。每帧仍走同一预测器的预处理、NMS 和分割后处理。"""
+
+    def __init__(self, predictor, bgr):
+        import torch
+
+        self.predictor = predictor
+        self.shape = bgr.shape
+        with torch.inference_mode(), torch.cuda.device(predictor.device):
+            self.image = predictor.preprocess([bgr])
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(stream):
+                for _ in range(3):
+                    predictor.inference(self.image)
+            torch.cuda.current_stream().wait_stream(stream)
+            self.graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self.graph, stream=stream):
+                self.prediction = predictor.inference(self.image)
+
+    def __call__(self, bgr):
+        import torch
+
+        with torch.inference_mode(), torch.cuda.device(self.predictor.device):
+            if bgr.shape != self.shape:
+                raise ValueError("Wrist frame shape changed after CUDA graph warmup")
+            self.image.copy_(self.predictor.preprocess([bgr]))
+            self.graph.replay()
+            return self.predictor.postprocess(self.prediction, self.image, [bgr])[0]
+
+
 class YoloBlueGate:
     """用 Task 1 训练的 YOLO-Seg 模型在腕部画面上做低延迟语义门控（仅保留蓝块实例）。"""
 
     def __init__(self, gate_cfg: dict):
         self.cfg = dict(gate_cfg)
+        self._graph = None
         self.weights = Path(self.cfg["weights"]).expanduser().resolve()
         if not self.weights.is_file():
             raise FileNotFoundError(f"Wrist YOLO-Seg weights not found: {self.weights}")
@@ -76,7 +110,7 @@ class YoloBlueGate:
         )
         if self.half:
             kwargs["half"] = True
-        result = self.model.predict(bgr, **kwargs)[0]
+        result = self._graph(bgr) if self._graph is not None else self.model.predict(bgr, **kwargs)[0]
         if result.masks is None or result.boxes is None or len(result.boxes) == 0:
             return []
         scores = result.boxes.conf.detach().cpu().numpy().astype(float)
@@ -96,11 +130,30 @@ class YoloBlueGate:
 
     def warmup(self, bgr: np.ndarray, runs: int = 2) -> None:
         """上电前预热 CUDA 核与推理管线，避免首帧闭环产生延迟尖峰。"""
+        self._graph = None
         for _ in range(max(1, int(runs))):
-            self.predict_masks(bgr)
+            expected = self.predict_masks(bgr)
+        if self.device.startswith("cuda") and self.cfg.get("cuda_graph", False):
+            try:
+                self._graph = _GraphInference(self.model.predictor, bgr)
+                actual = self.predict_masks(bgr)
+                if len(actual) != len(expected) or any(
+                        a != b or not np.array_equal(mask_a, mask_b)
+                        for (a, mask_a), (b, mask_b) in zip(actual, expected)):
+                    raise ValueError("CUDA graph warmup predictions differ")
+            except Exception as error:
+                # 只在预热时回退。闭环中推理报错必须交给上层停止，不能复用上帧输出。
+                self._graph = None
+                warnings.warn(f"Wrist CUDA graph unavailable, using model.predict: {error}", RuntimeWarning)
+                self.predict_masks(bgr)
+
+    @property
+    def graph_active(self) -> bool:
+        return self._graph is not None
 
     def close(self) -> None:
         """释放模型引用与 CUDA 缓存（M2.1 结束切入 M2.2 前调用）。"""
+        self._graph = None
         self.model = None
         if self.device.startswith("cuda"):
             try:
@@ -215,6 +268,7 @@ class WristBlueTracker:
         self._freeze_motion_mm = float(freeze_motion_mm)
         self._freeze_motion_deg = float(freeze_motion_deg)
         self.last_gate_source = "hsv"
+        self.last_gate_ms = None
         self._positions: deque[WristObservation] = deque(maxlen=8)
         self.reset()
 
@@ -352,9 +406,18 @@ class WristBlueTracker:
             for _, raw_mask in detections:
                 if raw_mask.shape != (self.height, self.width):
                     raw_mask = cv2.resize(raw_mask, (self.width, self.height), interpolation=cv2.INTER_NEAREST)
-                gate_mask |= np.where(raw_mask > 0, np.uint8(255), np.uint8(0))
+                if raw_mask.dtype == np.uint8:
+                    cv2.bitwise_or(gate_mask, raw_mask, dst=gate_mask)
+                else:
+                    gate_mask |= (raw_mask > 0).astype(np.uint8) * 255
+            cv2.threshold(gate_mask, 0, 255, cv2.THRESH_BINARY, dst=gate_mask)
             if self._yolo_dilate_kernel is not None:
-                gate_mask = cv2.dilate(gate_mask, self._yolo_dilate_kernel)
+                # 保留膨胀核半径的边界，结果与整幅图膨胀逐像素一致。
+                kernel = self._yolo_dilate_kernel
+                x, y, w, h = cv2.boundingRect(gate_mask)
+                pad = kernel.shape[0] // 2
+                region = gate_mask[max(0, y-pad):y+h+pad, max(0, x-pad):x+w+pad]
+                cv2.dilate(region, kernel, dst=region)
             self.last_gate_source = "yolo"
             return gate_mask, True, False
 
@@ -561,6 +624,7 @@ class WristBlueTracker:
         （rad/s）应已回溯到估计曝光时刻。z_top_mm 是 base 系水平顶面的 Z，
         可选 theta_ref_deg 是图像内参考角。external 由入口检查时效后提供，只在主检测不足时使用。
         """
+        self.last_gate_ms = None
         if bgr.shape != (self.height, self.width, 3):
             raise ValueError("Wrist observations require the calibrated image size")
         if not np.isfinite(timestamp_s) or (self._last_frame_s is not None and timestamp_s <= self._last_frame_s):
@@ -605,7 +669,11 @@ class WristBlueTracker:
                 self._last_frame_s = timestamp_s
                 last_uv = None
 
-        detections = [] if self.yolo_gate is None else self.yolo_gate(bgr)
+        detections = []
+        if self.yolo_gate is not None:
+            start = perf_counter()
+            detections = self.yolo_gate(bgr)
+            self.last_gate_ms = (perf_counter() - start) * 1000
         shape, primary_failure = self._primary_shape(bgr, camera, z_top_mm, last_uv, detections)
         if primary_failure and external is not None:
             recovered = self._recover_rgbd(bgr, camera, z_top_mm, timestamp_s, external, last_uv)

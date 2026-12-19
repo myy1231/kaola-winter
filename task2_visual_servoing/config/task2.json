@@ -369,6 +369,7 @@
       "imgsz": 640,
       "conf": 0.45,
       "half": false,
+      "cuda_graph": true,
       "dilate_px": 5,
       "max_missed_frames": 2,
       "fallback_radius_px": 110.0,

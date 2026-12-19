@@ -646,7 +646,8 @@ class TestM22(unittest.TestCase):
                 return renderer.render(green, flags["stack"], stamp=clock.now, noise=False)
 
         class FakeArm:
-            def __init__(self, *_args, motion_logger=None):
+            def __init__(self, *_args, motion_logger=None, sync_health=False):
+                self_outer.assertFalse(sync_health)
                 self.cfg = cfg
                 self.q = self_outer.q.copy()
                 self.bus = self

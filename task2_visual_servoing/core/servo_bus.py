@@ -84,10 +84,11 @@ class SO101ServoBus:
     """执行状态机的关节指令，核对校准、实际反馈、量化路径及舵机健康状态。"""
 
     def __init__(self, cfg: dict, kin: SO101Kinematics, *,
-                 motion_logger: Callable[[dict], None] | None = None):
+                 motion_logger: Callable[[dict], None] | None = None, sync_health: bool = False):
         self.cfg = cfg
         self.kin = kin
         self._motion_logger = motion_logger
+        self._sync_health = sync_health
         self._pose_listener: Callable[[float, np.ndarray], None] | None = None
         self.robot = None
         self._last_sent_q: np.ndarray | None = None
@@ -226,17 +227,29 @@ class SO101ServoBus:
 
         主循环每隔 0.75 s 触发巡检。前五轴的过载阈值独立于夹爪持物阈值。
         """
+        # 主入口按寄存器同步读齐六轴。缺反馈或通信失败直接上抛，异常仍逐轴复读。
+        groups = {}
+        if self._sync_health:
+            for register in ("Status", "Present_Temperature", "Present_Load"):
+                group = self.bus.sync_read(register, normalize=False)
+                if set(group) != set(MOTORS):
+                    raise RuntimeError(f"Incomplete six-motor {register} readback")
+                groups[register] = group
+
+        def first(register, motor):
+            return groups[register][motor] if groups else self.bus.read(register, motor, normalize=False)
+
         for motor in MOTORS:
-            status = self.bus.read("Status", motor, normalize=False)
+            status = first("Status", motor)
             if status != 0:
                 # STS3215 半双工串口偶发单字节错位，立即复读一次；仅连续两次异常才算真实故障。
                 status = self.bus.read("Status", motor, normalize=False)
-            temp = self.bus.read("Present_Temperature", motor, normalize=False)
+            temp = first("Present_Temperature", motor)
             if temp >= MAX_SERVO_TEMP_C:
                 temp = self.bus.read("Present_Temperature", motor, normalize=False)
             if status != 0 or temp >= MAX_SERVO_TEMP_C:
                 raise RuntimeError(f"{motor} reports status {status}, temperature {temp}°C")
-            load = load_magnitude(self.bus.read("Present_Load", motor, normalize=False))
+            load = load_magnitude(first("Present_Load", motor))
             if motor in JOINTS and load >= MAX_ARM_LOAD:
                 load = load_magnitude(self.bus.read("Present_Load", motor, normalize=False))
                 if load >= MAX_ARM_LOAD:

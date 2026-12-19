@@ -7,6 +7,7 @@ from collections import deque
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 import json
 from pathlib import Path
 from queue import Full, Queue
@@ -14,6 +15,7 @@ import signal
 import sys
 from threading import Condition, Thread
 import time
+from time import perf_counter
 
 import cv2
 import numpy as np
@@ -295,7 +297,7 @@ class _LiveArm:
         return False
 
     def refresh_health_before_window(self, window_s: float = .35) -> bool:
-        """在锁定时效窗口前提前触发临期舵机健康巡检，避免闭爪/开爪写前被 18 次串行读挤爆超时。"""
+        """在锁定时效窗口前提前触发临期舵机健康巡检，避免闭爪/开爪写前被总线巡检挤爆超时。"""
         if self.args.show and cv2.waitKey(1) & 0xFF in (27, ord("q")):
             raise KeyboardInterrupt
         now = time.monotonic()
@@ -313,13 +315,19 @@ class _LiveArm:
         low, high = cfg["holding_tick_range"]
         return low <= tick <= high and load >= cfg["min_holding_load"]
 
-    def overlay(self, canvas: np.ndarray, window: str) -> None:
+    def overlay(self, canvas: np.ndarray | Callable[[], np.ndarray], window: str) -> None:
         if self.args.show:
+            if callable(canvas):
+                canvas = canvas()
             cv2.imshow(window, canvas)
         if self._writer is not None:
             with self._condition:
-                # 只复用尚未交给编码线程的帧，避免每个控制周期重新分配整图。
-                if (self._pending is None or self._pending.shape != canvas.shape
+                # 腕部仅存图时，后台只渲染最新的一帧。普通画布仍须拷贝，防止调用端复用。
+                if callable(canvas):
+                    self._pending = canvas
+                    self._condition.notify()
+                    return
+                if (not isinstance(self._pending, np.ndarray) or self._pending.shape != canvas.shape
                         or self._pending.dtype != canvas.dtype):
                     self._pending = canvas.copy()
                     self._condition.notify()
@@ -334,7 +342,7 @@ class _LiveArm:
                     return
                 frame, self._pending = self._pending, None
             try:
-                _save_overlay(self.args.save_overlay, frame)
+                _save_overlay(self.args.save_overlay, frame() if callable(frame) else frame)
             except Exception as error:
                 print(f"Overlay write failed. {error}", file=sys.stderr)
             # 正常运行最多每半秒保存一次，退出立即刷新最后一帧。
@@ -429,10 +437,12 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
 
     def observe(timeout: float = .01, *, show: bool = True) -> tuple:
         nonlocal obs, recovery_source, sample_id, timing
+        wait_start = perf_counter()
         try:
             frame = wrist.read_latest(timeout)
         except TimeoutError:
             frame = None
+        wait_end = perf_counter()
         before = time.monotonic()
         pose, _ = live.arm.motor_snapshot()
         now = time.monotonic()
@@ -448,6 +458,8 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             ext = gemini.get_latest_cube()
         top = machine.z_top_mm if machine.z_top_mm is not None else (
             ext.top_z_base_mm if ext is not None else None)
+        gate_ms = None
+        track_start = perf_counter()
         # 当前帧时效决定能否用于控制。新帧到达时，由跟踪器按两帧时间戳
         # 检查 max_dt_s，不因串口读回时上一帧已过控制时效而提前丢掉测速基线。
         if frame is not None and top is not None and 0 <= now-frame.timestamp_s <= settings["wrist_max_age_s"]:
@@ -455,6 +467,9 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             q_image, dq_image = _sample_q(history, stamp)
             obs = tracker.observe(frame.bgr, frame.timestamp_s, q_image, dq_image, top,
                                   external=machine._external(now, ext))
+            elapsed = getattr(tracker, "last_gate_ms", None)
+            if isinstance(elapsed, (float, int)):
+                gate_ms = elapsed
             # 缓存腕部帧时保留实际引导这次补检的 Gemini 帧，不能被后到的外置帧替换。
             recovery_source = ext if getattr(obs, "gate_source", None) == "gemini_rgbd" else None
             if recovery_source is not None and getattr(live, "motion_log", None) is not None:
@@ -470,6 +485,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
         elif frame is not None or (obs is not None and not 0 <= now-obs.timestamp_s <= settings["wrist_max_age_s"]):
             tracker.invalidate_velocity("unusable_frame")
             obs = None
+        track_end = perf_counter()
         if log is not None:
             if stamp is None and frame is not None:
                 # 没有可靠顶高时也可复查时序，禁止把仅作记录的插值送入跟踪器。
@@ -494,14 +510,27 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             }
             if not show:
                 log({"event": "pick_guard", "phase": "M2.1", **timing})
+        overlay_start = perf_counter()
         if show and frame is not None and (live.args.show or live.args.save_overlay):
-            live.overlay(_annotated_overlay(frame.bgr, frame.fps, kin, pose[:5], top, obs,
-                                            machine.state.name), "M2.1 Wrist")
+            render = partial(_annotated_overlay, frame.bgr, frame.fps, kin, pose[:5].copy(), top, obs,
+                             machine.state.name)
+            live.overlay(render() if live.args.show else render, "M2.1 Wrist")
+        if log is not None and show:
+            timing["stage_ms"] = {
+                "poll": round(poll_ms, 3), "wait": round((wait_end-wait_start)*1000, 3),
+                "joints": round((now-before)*1000, 3),
+                "yolo": None if gate_ms is None else round(gate_ms, 3),
+                "tracker_other": round((track_end-track_start)*1000 - (gate_ms or 0.), 3),
+                "record": round((overlay_start-track_end)*1000, 3),
+                "overlay": round((perf_counter()-overlay_start)*1000, 3),
+            }
         return now, pose, qdot, obs, ext
 
     while True:
         cycle = time.monotonic()
+        poll_start = perf_counter()
         live.poll()
+        poll_ms = (perf_counter()-poll_start)*1000
         previous_stamp = None if obs is None else obs.timestamp_s
         now, pose, qdot, wrist_obs, ext = observe(period * .65)
         if log is not None:
@@ -1299,9 +1328,12 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
                 warmup_bgr = getattr(warmup_frame, "bgr", None)
                 if isinstance(warmup_bgr, np.ndarray):
                     yolo_gate.warmup(warmup_bgr)
+                graph_active = getattr(yolo_gate, "graph_active", False) is True
+                if motion_log is not None:
+                    motion_log({"event": "wrist_yolo", "cuda_graph": graph_active, "device": str(yolo_gate.device)})
                 print(f"腕部 YOLO-Seg 门控就绪 / Wrist YOLO-Seg gate ready "
-                      f"(device={yolo_gate.device}, imgsz={yolo_gate.imgsz}, conf={yolo_gate.conf:g})")
-        arm = SO101ServoBus(cfg, kin, motion_logger=motion_log)
+                      f"(device={yolo_gate.device}, imgsz={yolo_gate.imgsz}, conf={yolo_gate.conf:g}, graph={graph_active})")
+        arm = SO101ServoBus(cfg, kin, motion_logger=motion_log, sync_health=not args.m22_only)
         arm.connect()
         cleanup.callback(arm.disconnect)
         bounds = arm.read_joint_bounds()

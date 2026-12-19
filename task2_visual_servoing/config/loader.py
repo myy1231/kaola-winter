@@ -74,6 +74,8 @@ def _validate_wrist_yolo_gate(tracker: dict, default_tracker: dict) -> None:
         gate.setdefault(key, value)
     if type(gate["enabled"]) is not bool:
         raise ValueError("Invalid wrist_tracker.yolo_gate.enabled")
+    if type(gate["cuda_graph"]) is not bool:
+        raise ValueError("Invalid wrist_tracker.yolo_gate.cuda_graph")
     if type(gate["half"]) is not bool:
         raise ValueError("Invalid wrist_tracker.yolo_gate.half")
     if not isinstance(gate["class_name"], str) or not gate["class_name"].strip():
