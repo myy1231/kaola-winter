@@ -57,11 +57,11 @@
 | 本次问题 | 优先核对 |
 | --- | --- |
 | M2.1 腕部追踪、测速、暂停与回抬 | `scripts/run_task2_pick_stack.py` 的 `_pick_machine`、`_run_pick`、`_sample_q`，`core/wrist_stream.py`，`perception/wrist_tracker.py`，`control/ibvs_controller.py`、`control/m21_state_machine.py` |
-| 相机与编码器时差 | `scripts/calibrate_wrist_latency.py`、`perception/wrist_latency.py`、`tests/test_wrist_latency.py`，对照采集报告、`config/task2.json` 与实机入口的历史插值 |
+| 相机与编码器时差、原图与日志配对 | 先读[腕部时序与缓降对照](docs/Task2腕部时序与缓降对照.md)，再查实机入口的 `_WristFrames` 和 `_run_pick`、`scripts/calibrate_wrist_latency.py`、`perception/wrist_latency.py`、`tests/test_wrist_latency.py`，对照采集报告、`config/task2.json` 与实机入口的历史插值 |
 | Gemini 测高、遮挡、M2.2 叠放 | `perception/gemini305_rgbd.py`、`perception/cube_model_rgbd.py`，实机入口的 `_StackVision`、`_run_stack`、`_execute_stack_move`，`control/pbvs_controller.py`、`control/m22_state_machine.py` |
 | 离线仿真、回放、模型与实机差异 | 先读[离线仿真方案与验证记录](docs/Task2离线仿真方案与验证记录.md)，对照 `scripts/test_ibvs_sim_offline.py`、`scripts/test_task2_pbvs_sim_offline.py` 和对应实机路径。涉及运动或接触再读 `core/kinematics.py`、`core/servo_bus.py` 与仓库根目录下的 `models/so101/mujoco/README.md`、相关 XML |
 
-- **同步规则**　完成决策、实现、实验或排错后，在[规划](docs/Task2视觉伺服与深度感知规划.md)更新当前状态、证据与下一步。操作或排障口径变化同步[实机手册](docs/Task2实机调试与协作学习手册.md)，仿真分工、场景、测量和验收变化同步[仿真记录](docs/Task2离线仿真方案与验证记录.md)。入口或长期约定变化再更新本节。提交前检查文档间的链接、状态和配置值是否一致。
+- **同步规则**　完成决策、实现、实验或排错后，在[规划](docs/Task2视觉伺服与深度感知规划.md)更新当前状态、证据与下一步。操作或排障口径变化同步[实机手册](docs/Task2实机调试与协作学习手册.md)，腕部时差或日志字段变化同步[时序记录](docs/Task2腕部时序与缓降对照.md)，仿真分工、场景、测量和验收变化同步[仿真记录](docs/Task2离线仿真方案与验证记录.md)。入口或长期约定变化再更新本节。提交前检查文档间的链接、状态和配置值是否一致。
 - **区分验证范围**　分开记录已讨论、已实现、离线通过、实机采集和实机闭环验收。注明数据日期、机位、配置和适用条件。复测改善后保留历史故障及复现条件，更新当前结论，避免把压力测试参数当作实测常态，或把标定建议当作生效配置。
 - **运行边界**　保留轻量仿真，MuJoCo 仅用于可选离线验证。实机 IBVS/PBVS 不依赖 MuJoCo，禁止向正常闭环提供仿真真值。Task 2 的场景扩展放在独立目录，原 Task 1 模型和资产只读复用。
 
