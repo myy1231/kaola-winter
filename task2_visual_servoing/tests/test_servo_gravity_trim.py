@@ -761,3 +761,33 @@ class ServoSafetyHardeningTest(EncoderTestCase):
         self.assertEqual(braking, [(joint, servo_bus.EMERGENCY_BRAKE_ACCELERATION) for joint in JOINTS])
         first_goal = next(i for i, (r, _) in enumerate(bus.writes) if r == "Goal_Position")
         self.assertEqual(first_goal, len(JOINTS))
+
+    def test_stream_hold_gravity_feedforward_scales_by_torque_and_preserves_preload(self):
+        bus, arm, start = self.encoder(frozen=True)
+        table = self.cfg["gravity_feedforward_ticks"]
+        limit = self.cfg["motion"]["gravity_feedforward_limit_deg"]
+        with patch.object(self.kin, "gravity_torques_nm",
+                          return_value=np.array([0., .445, .176, .05, 0.])):
+            goal = arm._gravity_goal(start, "hold", limit)
+        expected_ticks = np.array([
+            0.,
+            0.5 * (table["up"][1] + table["down"][1]) * 1.0,
+            0.5 * (table["up"][2] + table["down"][2]) * 0.5,
+            0.,
+            0.,
+        ])
+        np.testing.assert_allclose(goal, start - expected_ticks * bus.degrees_per_tick)
+        # 切入流式时 z_dir="hold" 应施加完整保持前馈（> 0.2° 旧上限），并平滑按单步上限逼近。
+        q_ext = self.kin.topdown_ik(np.array([277., 130., 103.]), 25., None, seed=np.array(self.cfg["home_deg"]))
+        bus2 = EncoderBus(q_ext)
+        arm2 = bus2.arm(self.cfg, self.kin)
+        actual = arm2.motor_snapshot()[0]
+        sent = actual[:5].copy()
+        for _ in range(4):
+            sent = arm2.send_stream_goal(actual[:5], None, self.bounds, actual_pose=actual,
+                                         z_dir="hold", max_step_deg=0.85)
+        expected_hold = arm2._gravity_goal(actual[:5], "hold", limit)
+        np.testing.assert_allclose(sent[1:3], expected_hold[1:3], atol=bus2.degrees_per_tick)
+        self.assertGreater(actual[1] - sent[1], 1.2)
+        self.assertGreater(actual[2] - sent[2], 1.0)
+        self.assertLessEqual(np.max(np.abs(sent - actual[:5])), servo_bus.STREAM_FEEDBACK_LIMIT_DEG)

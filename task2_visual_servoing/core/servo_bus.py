@@ -453,6 +453,18 @@ class SO101ServoBus:
         if z_dir is None:
             return target
         ff_table = self.cfg["gravity_feedforward_ticks"]
+        if z_dir == "hold":
+            if "up" not in ff_table or "down" not in ff_table:
+                return target
+            q_model = np.asarray(target, dtype=float) * self.kin.sign + self.kin.offset
+            tau = self.kin.gravity_torques_nm(q_model)
+            scales = np.clip(np.asarray(tau[1:3]) / _GRAVITY_FF_REF_NM, 0., 1.)
+            ticks = np.zeros(len(target), dtype=float)
+            for idx, scale in enumerate(scales, 1):
+                ticks[idx] = 0.5 * (float(ff_table["up"][idx]) + float(ff_table["down"][idx])) * scale
+            if not np.any(ticks):
+                return target
+            return target - np.clip(ticks * 360 / 4095, -limit_deg, limit_deg)
         directional = start is not None and "up" in ff_table and "down" in ff_table
         if z_dir == "auto":
             if not directional:
@@ -527,10 +539,11 @@ class SO101ServoBus:
         self.kin.check_step_safety(measured, target, bounds=bounds, max_step_deg=feedback_limit)
         safe_target = np.clip(target, low, high)
         # 前馈只能在安全交集内生效，补偿后找不到合法 tick 时回退到原目标。
-        corrected = np.clip(self._gravity_goal(target, z_dir, 0.2), low, high)
+        ff_limit = float(self.cfg["motion"]["gravity_feedforward_limit_deg"]) if z_dir == "hold" else 0.2
+        corrected = np.clip(self._gravity_goal(target, z_dir, ff_limit), low, high)
         hold_target = np.clip(measured, low, high)
-        candidates = (corrected, safe_target) if step_guard is None else (
-            corrected, safe_target, (safe_target + hold_target)*.5, hold_target)
+        candidates = ((corrected, 0.5 * (corrected + safe_target), safe_target) if step_guard is None
+                      else (corrected, safe_target, (safe_target + hold_target) * .5, hold_target))
         # 窄净空通道内可能没有贴近期望的 tick，依次尝试半步和实测保持位。
         error = None
         previous_candidate = None

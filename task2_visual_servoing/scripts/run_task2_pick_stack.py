@@ -330,6 +330,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             else:
                 try:
                     live.arm.send_stream_goal(action.q_deg, gripper, live.bounds, actual_pose=pose,
+                                              z_dir="hold",
                                               max_step_deg=action.max_step_deg,
                                               before_write_cancel=stream_observation_expired)
                 except MotionCanceled:

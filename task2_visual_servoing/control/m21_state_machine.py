@@ -9,6 +9,7 @@ from enum import Enum, auto
 import numpy as np
 
 from ..core.kinematics import SO101Kinematics
+from ..core.servo_bus import ARM_STEP_CEILING_DEG
 from ..perception.gemini305_rgbd import ExternalCubeEstimate
 from ..perception.wrist_tracker import WristObservation
 from .ibvs_controller import StackedIBVSController
@@ -136,6 +137,8 @@ class M21StateMachine:
                 self._abort(now_s, reason or "Smooth move failed")
         elif action.reason in ("Initial hover", "External re-acquisition"):
             self._transition(State.IBVS_TRACK, now_s, action.reason)
+        elif action.kind == ActionType.SMOOTH_MOVE:
+            self.controller.reset()
 
     def _abort(self, now: float, reason: str) -> StateAction:
         self._abort_reason = reason
@@ -157,6 +160,10 @@ class M21StateMachine:
 
     def _hover_z(self) -> float:
         return self.z_top_mm + self.cfg["hover_offset_mm"]
+
+    def _hover_floor_z(self) -> float:
+        """悬停跟踪阶段允许的最低 TCP 高度，防止重力静差或扰动把夹爪拖到预抓面以下。"""
+        return max(self.z_top_mm + self.cfg["pregrasp_clearance_mm"], self._hover_z() - 15.0)
 
     def _ik(self, xyz: np.ndarray, q: np.ndarray) -> np.ndarray:
         return self.kin.topdown_ik(xyz, self.cfg["tilt_deg"], None,
@@ -304,7 +311,7 @@ class M21StateMachine:
         speed = self.controller.cfg["descent_speed_deg_s" if descent else "track_speed_deg_s"]
         return StateAction(ActionType.STREAM_JOINTS, result.q_next_deg,
                            boundary_braking=result.boundary_braking,
-                           max_step_deg=min(self.kin.max_step_deg, speed * dt))
+                           max_step_deg=min(ARM_STEP_CEILING_DEG, self.kin.max_step_deg, speed * dt))
 
     def step(self, now_s: float, q_deg: np.ndarray, q_dot_rad_s: np.ndarray,
              wrist_obs: WristObservation | None, ext_obs: ExternalCubeEstimate | None) -> StateAction:
@@ -384,7 +391,7 @@ class M21StateMachine:
                 return self._issue(StateAction(ActionType.SMOOTH_MOVE, retreat, reason="Lost-target retreat"))
             if obs is not None and not obs.partial_occlusion and self.kin.point_in_workspace(obs.center_base_mm[:2]):
                 self._transition(State.IBVS_TRACK, now, "Wrist target recovered")
-                return self._stream(q, obs, self._hover_z(), dt)
+                return self._stream(q, obs, self._hover_z(), dt, min_tcp_z_mm=self._hover_floor_z())
             if ext is not None:
                 target = np.r_[ext.center_xyz_base_mm[:2], self._hover_z()]
                 if (self._last_recovery_xyz is None or np.linalg.norm(target - self._last_recovery_xyz) > 8):
@@ -402,7 +409,8 @@ class M21StateMachine:
                 self._transition(State.IBVS_TRACK, now, "Descent interrupted by target motion, occlusion or loss")
                 if obs is not None:
                     # 净空较小时先回抬，暂停主动横追，降低擦碰风险。
-                    return self._stream(q, obs, self._hover_z(), dt, xy_enabled=False)
+                    return self._stream(q, obs, self._hover_z(), dt, xy_enabled=False,
+                                        min_tcp_z_mm=self._hover_floor_z())
                 retreat = self._ik(np.r_[tcp[:2], self._hover_z()], q)
                 return self._issue(StateAction(ActionType.SMOOTH_MOVE, retreat, reason="Descent retreat"))
 
@@ -461,4 +469,5 @@ class M21StateMachine:
             self._descent_z = self._hover_z()
             self._transition(State.IBVS_DESCENT, now, "Wrist target settled")
         return self._stream(q, obs, self._hover_z(), dt,
-                            xy_enabled=tcp[2] >= self._hover_z() - 8.0)
+                            xy_enabled=tcp[2] >= self._hover_z() - 8.0,
+                            min_tcp_z_mm=self._hover_floor_z())

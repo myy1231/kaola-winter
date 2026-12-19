@@ -808,6 +808,92 @@ class M21Test(unittest.TestCase):
                                           "--fixed-top-z-mm", "60"]), 0)
             live.assert_not_called()
 
+    def test_ibvs_accumulates_command_reference_under_stiction_and_enforces_hover_floor(self):
+        from task2_visual_servoing.control.ibvs_controller import IBVS_REF_LEAD_LIMIT_DEG
+        from task2_visual_servoing.core.servo_bus import ARM_STEP_CEILING_DEG, _GRAVITY_FF_REF_NM
+        from task2_visual_servoing.scripts.test_ibvs_sim_offline import render_top
+        from task2_visual_servoing.scripts.test_task2_pbvs_sim_offline import EncoderBus
+
+        controller = StackedIBVSController(self.cfg, self.kin)
+        tracker = WristBlueTracker(self.cfg, self.kin)
+        dt = 1.0 / self.cfg["ibvs"]["control_hz"]
+        cube = np.array([277.0, 130.0, 38.0])
+        q_hover = self.kin.topdown_ik(np.array([277.0, 130.0, 103.0]), 25.0, None,
+                                      seed=np.array(self.cfg["home_deg"]))
+        q_sagged = q_hover.copy()
+        q_sagged[1] += 2.5  # 模拟 F2 重力下沉约 10 mm 且被静摩擦卡住
+        image = render_top(self.kin, q_sagged, cube, self.cfg["image_size"])
+        obs = tracker.observe(image, 0.0, q_sagged, np.zeros(5), float(cube[2]))
+        self.assertIsNotNone(obs)
+        leads = []
+        for _ in range(10):
+            cmd = controller.solve(q_sagged, obs, float(cube[2]), 103.0, 25.0, dt,
+                                   xy_enabled=False, min_tcp_z_mm=88.0)
+            leads.append(float(q_sagged[1] - cmd.q_next_deg[1]))
+            self.assertLessEqual(float(np.max(np.abs(cmd.q_next_deg - q_sagged))),
+                                 IBVS_REF_LEAD_LIMIT_DEG + 1e-6)
+        self.assertGreater(leads[-1], ARM_STEP_CEILING_DEG + 0.8)
+        controller.reset()
+        self.assertIsNone(controller._cmd_ref_q)
+
+        # 悬停下限：当实测已低于悬停下限时，IBVS 严禁继续下发降低 TCP 高度的步进。
+        q_low = self.kin.topdown_ik(np.array([277.0, 130.0, 82.0]), 25.0, None, seed=q_hover)
+        img_low = render_top(self.kin, q_low, cube, self.cfg["image_size"])
+        obs_low = WristBlueTracker(self.cfg, self.kin).observe(img_low, 0.0, q_low, np.zeros(5), float(cube[2]))
+        cmd_low = controller.solve(q_low, obs_low, float(cube[2]), 70.0, 25.0, dt, min_tcp_z_mm=88.0)
+        self.assertGreaterEqual(float(self.kin.forward_tcp(cmd_low.q_next_deg)[2, 3]),
+                                float(self.kin.forward_tcp(q_low)[2, 3]) - 1e-6)
+
+        # 闭环回归：复现 2026-12-19 实机重力+静摩擦工况，验证 z_dir="hold" + 累积参考恢复悬停并到达预抓。
+        controller.reset()
+        machine = M21StateMachine(self.cfg, self.kin, controller, track_only=False)
+        machine.z_top_mm = float(cube[2])
+        machine.state = State.IBVS_TRACK
+        machine._started = machine._entered = 0.0
+        tracker = WristBlueTracker(self.cfg, self.kin)
+        bus = EncoderBus(q_sagged)
+        arm = bus.arm(self.cfg, self.kin)
+        q = arm.motor_snapshot()[0][:5]
+        qdot = np.zeros(5)
+        ff_table = self.cfg["gravity_feedforward_ticks"]
+        up_ref = np.array(ff_table["up"][:5]) * (360 / 4095)
+        dn_ref = np.array(ff_table["down"][:5]) * (360 / 4095)
+        grav_ref = 0.5 * (up_ref + dn_ref) * 1.15
+        fric_ref = 0.5 * (up_ref - dn_ref) * 1.15
+        fric_ref[0] = fric_ref[3] = fric_ref[4] = 0.15
+        q_sent = q - np.array([0.0, 0.26, 2.81, 0.0, 0.0])
+        arm._last_settled_goal = (q_sent.copy(), q.copy())
+        lag = 1.0 - np.exp(-dt / 0.038)
+        reached_grasp = False
+        min_track_z = 999.0
+        for step in range(round(10.0 / dt)):
+            t = step * dt
+            ext = ExternalCubeEstimate(cube.copy(), float(cube[2]), 1700, 0.98, 0.98, (320, 240, 45, 45), t)
+            obs = tracker.observe(render_top(self.kin, q, cube, self.cfg["image_size"]), t, q, qdot, machine.z_top_mm)
+            action = machine.step(t, q, qdot, obs, ext)
+            if action.kind == ActionType.STREAM_JOINTS:
+                actual6 = np.r_[q, arm.open_gripper_percent()]
+                q_sent = arm.send_stream_goal(action.q_deg, arm.open_gripper_percent(), self.kin.bounds,
+                                              actual_pose=actual6, z_dir="hold", max_step_deg=action.max_step_deg)
+            elif action.kind == ActionType.EXECUTE_GRASP:
+                reached_grasp = True
+                break
+            elif action.kind == ActionType.ABORT:
+                self.fail(f"Unexpected M2.1 abort under gravity/stiction: {action.reason}")
+            tau = self.kin.gravity_torques_nm(q * self.kin.sign + self.kin.offset)
+            g_bias = np.zeros(5)
+            g_bias[1:3] = grav_ref[1:3] * np.clip(tau[1:3] / _GRAVITY_FF_REF_NM, 0.0, 1.0)
+            drive = (q_sent - q) + g_bias
+            net = np.where(np.abs(drive) <= fric_ref, 0.0, drive - np.sign(drive) * fric_ref)
+            next_q = q + lag * net
+            qdot = np.deg2rad(next_q - q) / dt
+            q = next_q
+            if machine.state == State.IBVS_TRACK:
+                min_track_z = min(min_track_z, float(self.kin.forward_tcp(q)[2, 3]))
+        self.assertTrue(reached_grasp, f"Failed to reach grasp; final state={machine.state}")
+        self.assertGreater(min_track_z, 90.0)
+        self.assertLess(float(np.linalg.norm(self.kin.forward_tcp(q)[:2, 3] - cube[:2])), 1.5)
+
 
 if __name__ == "__main__":
     unittest.main()

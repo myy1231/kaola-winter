@@ -7,7 +7,10 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..core.kinematics import SO101Kinematics, Bounds, interaction_xy
+from ..core.servo_bus import ARM_STEP_CEILING_DEG, STREAM_FEEDBACK_LIMIT_DEG
 from ..perception.wrist_tracker import WristObservation
+
+IBVS_REF_LEAD_LIMIT_DEG = 2.2
 
 
 @dataclass(frozen=True)
@@ -32,8 +35,9 @@ class StackedIBVSController:
         self.reset()
 
     def reset(self) -> None:
-        """清零上一帧速度，避免跨状态或重新获取目标后沿用旧指令。"""
+        """清零上一帧速度和累积命令参考，避免跨状态或重新获取目标后沿用旧指令。"""
         self.previous = np.zeros(5)
+        self._cmd_ref_q: np.ndarray | None = None
 
     @staticmethod
     def _yaw_edge(rotation: np.ndarray, base_yaw_deg: float) -> tuple[float, np.ndarray, np.ndarray]:
@@ -155,21 +159,44 @@ class StackedIBVSController:
         velocity = self.previous + np.clip(alpha * (velocity - self.previous), -accel_step, accel_step)
         velocity, braked = self._brake(q_deg, velocity, tcp, Jtcp)
         max_step = self.kin.max_step_deg
-        velocity *= min(1.0, min(speed, np.deg2rad(max_step) / dt) / max(np.max(abs(velocity)), 1e-12))
+        reference_limit = min(ARM_STEP_CEILING_DEG, max_step, np.rad2deg(speed) * dt)
+        lead_limit = max(reference_limit, min(STREAM_FEEDBACK_LIMIT_DEG, IBVS_REF_LEAD_LIMIT_DEG))
+        velocity *= min(1.0, min(speed, np.deg2rad(reference_limit) / dt) / max(np.max(abs(velocity)), 1e-12))
 
         self.kin.check_step_safety(q_deg, q_deg, bounds=self.bounds)
         low, high = self.bounds
+        step_low = np.maximum(low, q_deg - lead_limit)
+        step_high = np.minimum(high, q_deg + lead_limit)
+        if self._cmd_ref_q is not None:
+            ref_low = np.maximum(step_low, self._cmd_ref_q - reference_limit)
+            ref_high = np.minimum(step_high, self._cmd_ref_q + reference_limit)
+            overlap = ref_low <= ref_high
+            step_low = np.where(overlap, ref_low, step_low)
+            step_high = np.where(overlap, ref_high, step_high)
+        feedback_origin = np.clip(q_deg, step_low, step_high)
+        # 累积小于静摩擦门槛与半个 tick 的增量，抗重力静差；边界制动或缩短步长时回退到实测原点。
+        base_q = (feedback_origin if self._cmd_ref_q is None or braked
+                  else np.clip(self._cmd_ref_q, step_low, step_high))
         # 完整步不可行就缩短，直到找到经过净空检查的步长，必要时原地保持。
         for scale in (1.0, 0.5, 0.25, 0.125, 0.0):
-            candidate = np.clip(q_deg + np.rad2deg(velocity * dt * scale), low, high)
-            if (min_tcp_z_mm is not None and scale > 0
-                    and self.kin.forward_tcp(candidate)[2, 3] < min(min_tcp_z_mm, tcp[2]) - 1e-7):
-                continue
+            origin = base_q if scale == 1.0 else feedback_origin
+            candidate = np.clip(origin + np.rad2deg(velocity * dt * scale), step_low, step_high)
+            if min_tcp_z_mm is not None and scale > 0:
+                floor_z = min(min_tcp_z_mm, tcp[2])
+                step_q = np.clip(q_deg + np.rad2deg(velocity * dt * scale), low, high)
+                step_z = float(self.kin.forward_tcp(step_q)[2, 3])
+                cand_z = float(self.kin.forward_tcp(candidate)[2, 3])
+                # 实测高于下限时允许累积参考留出有限静摩擦预紧，贴近或低于下限时严禁任何向下步进。
+                candidate_floor = min_tcp_z_mm - 8.0 if tcp[2] > min_tcp_z_mm + 0.1 else floor_z
+                if step_z < floor_z - 1e-7 or cand_z < candidate_floor - 1e-7:
+                    continue
             try:
-                self.kin.check_step_safety(q_deg, candidate, bounds=self.bounds, max_step_deg=max_step)
+                self.kin.check_step_safety(q_deg, candidate, bounds=self.bounds, max_step_deg=lead_limit)
             except ValueError:
                 braked = True
                 continue
-            self.previous = np.deg2rad(candidate - q_deg) / dt
-            return IBVSCommand(candidate, self.previous.copy(), err_px, yaw_error, braked)
+            previous_ref = q_deg if self._cmd_ref_q is None else self._cmd_ref_q
+            self._cmd_ref_q = candidate.copy()
+            self.previous = np.deg2rad(candidate - origin) / dt
+            return IBVSCommand(candidate, np.deg2rad(candidate - previous_ref) / dt, err_px, yaw_error, braked)
         raise RuntimeError("No safe IBVS step from current pose")
