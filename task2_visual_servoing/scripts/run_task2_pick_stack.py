@@ -350,10 +350,25 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
         if action.kind == PickAction.STREAM_JOINTS:
             def stream_observation_expired() -> bool:
                 t = time.monotonic()
-                return (wrist_obs is None or not 0 <= t-wrist_obs.timestamp_s <= settings["wrist_max_age_s"]
-                        or (machine.state == PickState.IBVS_DESCENT and gemini is not None
-                            and (ext is None or ext.timestamp_s is None
-                                 or not 0 <= t-ext.timestamp_s <= settings["external_max_age_s"])))
+                if wrist_obs is None or not 0 <= t-wrist_obs.timestamp_s <= settings["wrist_max_age_s"]:
+                    return True
+                if machine.state != PickState.IBVS_DESCENT or gemini is None:
+                    return False
+                if (ext is None or ext.timestamp_s is None
+                        or not 0 <= t-ext.timestamp_s <= settings["external_max_age_s"]):
+                    return True
+                latest = gemini.get_latest_cube()
+                if latest is None:
+                    return True
+                if latest is not ext:
+                    source = machine._external(t, latest)
+                    if source is None or source.timestamp_s is None:
+                        return True
+                    anchor = getattr(machine, "_descent_external", None)
+                    if (isinstance(anchor, np.ndarray)
+                            and np.linalg.norm(source.center_xyz_base_mm - anchor) > settings["push_shift_mm"]):
+                        return True
+                return False
 
             if stream_observation_expired():
                 live.arm.hold_current_pose(live.bounds)
@@ -376,34 +391,61 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
         elif action.kind == PickAction.SMOOTH_MOVE:
             target_derived = action.target_source is not None
             hover_deadline: float | None = None
+            hover_source = None
+            raw_z = getattr(machine, "z_top_mm", None)
+            hover_anchor_xyz = (
+                np.r_[action.target_xy_mm, float(raw_z)]
+                if (action.target_source == "external" and action.target_xy_mm is not None
+                    and isinstance(raw_z, (int, float, np.floating)) and np.isfinite(raw_z))
+                else None
+            )
+
+            def external_hover_shifted(source) -> bool:
+                if hover_anchor_xyz is not None:
+                    return float(np.linalg.norm(source.center_xyz_base_mm - hover_anchor_xyz)) > settings["push_shift_mm"]
+                return (action.target_xy_mm is None
+                        or float(np.linalg.norm(source.center_xyz_base_mm[:2] - action.target_xy_mm))
+                        > settings["push_shift_mm"])
 
             def hover_observation_expired() -> bool:
-                return hover_deadline is None or time.monotonic() > hover_deadline
+                t = time.monotonic()
+                if hover_deadline is None or t > hover_deadline:
+                    return True
+                if action.target_source == "external":
+                    latest = gemini.get_latest_cube()
+                    if latest is None:
+                        return True
+                    if latest is not hover_source:
+                        source = machine._external(t, latest)
+                        if source is None or source.timestamp_s is None or external_hover_shifted(source):
+                            return True
+                return False
 
             def cancel_hover() -> bool:
-                nonlocal hover_deadline
-                hover_deadline = None
+                nonlocal hover_deadline, hover_source
+                hover_deadline = hover_source = None
                 if live.poll():
                     return True
                 if action.target_source == "external":
                     external = gemini.get_latest_cube()
                     source = machine._external(time.monotonic(), external)
-                    if source is None or source.timestamp_s is None:
+                    if source is None or source.timestamp_s is None or external_hover_shifted(source):
                         return True
-                    xy, max_age = source.center_xyz_base_mm[:2], settings["external_max_age_s"]
+                    max_age = settings["external_max_age_s"]
                 elif action.target_source == "wrist":
                     _, _, _, wrist_check, _ = observe(.006, show=False)
                     source = machine._wrist(time.monotonic(), wrist_check)
-                    if source is None:
+                    if (source is None or action.target_xy_mm is None
+                            or np.linalg.norm(source.center_base_mm[:2] - action.target_xy_mm)
+                            > settings["push_shift_mm"]):
                         return True
-                    xy, max_age = source.center_base_mm[:2], settings["wrist_max_age_s"]
+                    max_age = settings["wrist_max_age_s"]
                 else:
                     return True
-                if (action.target_xy_mm is None
-                        or np.linalg.norm(xy - action.target_xy_mm) > settings["push_shift_mm"]):
-                    return True
                 hover_deadline = source.timestamp_s + max_age
-                return hover_observation_expired()
+                if action.target_source == "external":
+                    hover_source = external
+                return time.monotonic() > hover_deadline
 
             print(f"M2.1 SMOOTH_MOVE {action.reason} source={action.target_source}", flush=True)
             try:
@@ -425,9 +467,11 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             obs = None
         elif action.kind == PickAction.EXECUTE_GRASP:
             observation_deadline: float | None = None
+            observation_source = observation_q = None
 
             def cancel_plunge() -> bool:
-                nonlocal observation_deadline
+                nonlocal observation_deadline, observation_source, observation_q
+                observation_deadline = observation_source = observation_q = None
                 live.poll()
                 if machine.require_external:
                     actual, _ = live.arm.motor_snapshot()
@@ -435,7 +479,6 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                     t, wrist_check = time.monotonic(), None
                 else:
                     t, actual, _, wrist_check, external = observe(.006, show=False)
-                observation_deadline = None
                 if not machine.final_grasp_observation_ok(t, actual[:5], wrist_check, external):
                     return True
                 source, max_age = ((external, settings["external_max_age_s"]) if machine.require_external
@@ -444,10 +487,24 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 if stamp is None or not 0. <= t-stamp <= max_age:
                     return True
                 observation_deadline = stamp + max_age
+                observation_source = external
+                observation_q = actual[:5].copy()
                 return False
 
             def observation_expired() -> bool:
-                return observation_deadline is None or time.monotonic() > observation_deadline
+                # 串口读回和目标量化期间可能换帧。写前只查缓存，复用已验证的关节反馈。
+                t = time.monotonic()
+                if observation_deadline is None or t > observation_deadline:
+                    return True
+                if machine.require_external:
+                    latest = gemini.get_latest_cube()
+                    if latest is None:
+                        return True
+                    if latest is not observation_source:
+                        return (latest.timestamp_s is None
+                                or not 0. <= t - latest.timestamp_s <= settings["external_max_age_s"]
+                                or not machine.final_grasp_observation_ok(t, observation_q, None, latest))
+                return False
 
             try:
                 live.poll()
@@ -1008,13 +1065,24 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
         live = _LiveArm(arm, bounds, args, motion_log)
         cleanup.callback(live.close)
         actual, ticks = arm.motor_snapshot()
+        if wrist is not None:
+            # 独立清理订阅，正常转入 M2.2 和抓取异常退出时都先解除关联。
+            pose_cleanup = cleanup.enter_context(ExitStack())
+            pose_cleanup.callback(gemini.disable_robot_exclusion)
+            pose_cleanup.callback(arm.set_pose_listener, None)
+            arm.set_pose_listener(gemini.update_robot_pose)
+            gemini.update_robot_pose(time.monotonic(), actual[:5])
+            gemini.enable_robot_exclusion(kin, open_gripper=True)
         kin.check_step_safety(actual[:5], actual[:5], bounds=bounds)
         live.poll()
         if args.m22_only and not live.holding_ok(ticks["gripper"]):
             raise RuntimeError("M2.2 only requires a verified, already-held blue cube")
         arm.configure_servo_mode(cfg["motion"]["acceleration"], preserve_gripper_goal=args.m22_only)
         cleanup.callback(live.cleanup)
-        pick = None if wrist is None else _run_pick(cfg, kin, live, gemini, wrist, yolo_gate)
+        pick = None
+        if wrist is not None:
+            pick = _run_pick(cfg, kin, live, gemini, wrist, yolo_gate)
+            pose_cleanup.close()
         if args.pick_only:
             live.completed = True
             return 0

@@ -266,12 +266,13 @@ flowchart TD
 
 Gemini 305 从前上方 ~45° 斜看 `40×40×40 mm` 蓝块时，镜头里同时能看到**顶面**和**朝向镜头的近侧立面（`+X` 侧）**。如果简单拿蓝色掩膜的 2D 质心反投影，中心必然往立面方向偏 `+2 ~ +4 mm`。
 
-[detect_blue_cube_from_rgbd](../task2_visual_servoing/perception/gemini305_rgbd.py#L137-L192) 用了一套 5 步组合拳来治它：
-1. **高饱和度掩膜（`min_saturation = 165`）+ 3D 棱柱 ROI 裁剪**：防冷光灯下深色桌面泛蓝，并切掉视野右侧的灰色主臂和鼠标手；
-2. **微闭运算 + 向内腐蚀 `erode_px = 3`**：闭运算把铅笔涂痕造成的微小掩膜裂纹粘合，向内腐蚀剥掉方块边缘容易出飞点的深度边界像素；
-3. **3D 点云再按 `workspace_xy_mm` 和 `Z >= table_z + 10 mm` 硬裁切**；
-4. **取 `top_percentile = 75%` 作为顶面高度 `top`**，再只截取 `[top - 3 mm, top + 4 mm]` 这一层极薄的顶面切片（把立面点彻底切掉）；
-5. 对薄片 XY 取 `[5%, 95%]` 分位数的中点，抗孤立离群飞点。
+[detect_blue_cube_from_rgbd](../task2_visual_servoing/perception/gemini305_rgbd.py#L247-L388) 用了一套 6 步组合拳来治它（并防蓝色机械臂自身抢锁）：
+1. **张爪 FK 自臂遮挡剔除（2026-12-19 新增）**：M2.1 期间 `SO101ServoBus` 每次 `motor_snapshot()` 自动向 `Gemini305Stream` 推送 5 轴实测角，`project_robot_exclusion_mask` 按张爪包络（`moving_jaw_open_mm`，保留两指间蓝块视野）在当前与曝光延迟双时刻投影剔除同色蓝色机械臂/夹爪像素；位姿反馈过期或断档时自动失效缓存（防旧帧复活）；
+2. **高饱和度掩膜（`min_saturation = 165`）+ 3D 棱柱 ROI 裁剪**：防冷光灯下深色桌面泛蓝，并切掉视野右侧的灰色主臂和鼠标手；
+3. **微闭运算 + 向内腐蚀 `erode_px = 3`**：闭运算把铅笔涂痕造成的微小掩膜裂纹粘合，向内腐蚀剥掉方块边缘容易出飞点的深度边界像素（轮廓填充后再次按 `ignore_mask` 扣空）；
+4. **3D 点云再按 `workspace_xy_mm`、`Z ∈ [table_z + 10 mm, max_cube_top_z_mm(115 mm)]` 硬裁切**，并剔除顶面薄层实际 XY `ptp` 超过 `max_cube_footprint_mm(85 mm)` 的非方块轮廓；
+5. **取 `top_percentile = 75%` 作为顶面高度 `top`**，再只截取 `[top - 3 mm, top + 4 mm]` 这一层极薄的顶面切片（把立面点彻底切掉）；
+6. 对薄片 XY 取 `[5%, 95%]` 分位数的中点抗飞点；当轮廓单侧贴靠机器人遮罩时按对侧可见边与标称边长锚定中心防漂移，若出现四周包围、双侧夹逼、斜向/旋转截断或遮挡边缺深度导致无法可靠锚定，则直接返回 `None` 宁缺毋滥。
 
 ### 3.4 腕部跟踪器（`WristBlueTracker`）的三个巧思
 
@@ -376,7 +377,7 @@ STS3215 是位置控制舵机，没有力矩前馈环，靠自身 PID 扛重力�
 | 6 | **绿黄重合，但下探闭爪总偏固定指/活动指一侧** | 侧前方手机慢动作视频 | ① 下探前就偏：`open_tcp_offset_delta_mm` 或 `T_tool_cam`；② 闭爪后被推偏：夹爪推距正常但初始偏置不够 | 微调 `open_tcp_offset_delta_mm[0]`（1 mm 步进） |
 | 7 | **下探浅了/深了（差 3–8 mm）** | 对比实测垫块高 vs 程序 `z_top_mm` | ① Gemini 深度塌陷（查纹理/曝光）；② `grasp_depth_mm` 需微调；③ `F2/F3` 下行重力静差 | 先跑只读工具 `check_green_cube_rgbd --save ...` 对比测高与卡尺实测值，立刻分清是深度问题还是机械问题 |
 | 8 | **启动就报 `bare-table self-check failed`** | 终端打印的 `normal_error_deg` / `offset_error_mm` | ① 桌面上放了大物体挡住采样点；② 支架碰歪了；③ 桌面反光严重 | 清空工作区后用 `task2-so101-save check` 复测。若持续超限，停止运动测试，用棋盘格复核机位，必要时重标 |
-| 9 | **Gemini 报 `No fresh Gemini cube estimate`** | 确认蓝块在 `workspace_xy_mm` 内 | 冷光灯偏暗、`S >= 165` 切太狠、或蓝块表面无纹理深度有效率 `< 30%` | 拍一帧 Gemini RGB+Depth 诊断图看掩膜和有效深度率 |
+| 9 | **Gemini 报 `No fresh Gemini cube estimate` 或 `Initial hover` 反复取消** | 确认蓝块在 `workspace_xy_mm` 内且未被夹爪完全遮埋 | 冷光灯偏暗、`S >= 165` 切太狠、无纹理导致深度有效率 `< 30%`，或张爪下探/悬停时遮挡过重触发歧义保护/位姿超时 | 拍一帧 Gemini RGB+Depth 诊断图看掩膜和有效深度率；若在 `Initial hover` 阶段发生，检查 `robot_mask_dilate_px`（默认 `4`）与 `max_cube_top_z_mm`（默认 `115 mm`） |
 | 10 | **抓起后报 `holding False` 或抬升中途停下** | 终端 `Gripper tick ..., load ...` | `tick` 掉出 `[1804, 1830]`（滑脱/偏夹咬边角）或 `load < 35` | 核对实测读数：若抓稳了但 tick 略偏，微调 `holding_tick_range` |
 | 11 | **M2.2 一直卡在 `LOCK_GREEN_TARGET` 或绿块线框飘** | 跑 `check_green_cube_rgbd` 看掩膜与高度 | 绿块反光/曝光偏暗、`green_hsv` 边缘偏青或无铅笔纹理导致深度空洞 | 先复查表面铅笔涂痕与室内冷光；根据 `check_green_cube_rgbd` 实测 HSV 微调 `green_hsv` / `green_min_saturation` |
 | 12 | **M2.2 画面无人却频繁报 `HAND` 或 `DEPTH UNKNOWN` 暂停/回抬** | M2.2 Overlay 灰色 FK 掩膜与 HUD 文字 | ① `DEPTH UNKNOWN`：工作区某处桌面/反光造成大片 0 深度空洞；② `HAND`：夹爪/手臂投影略超出 FK 掩膜边缘 | 核对工作区是否清洁无反光物、检查裸桌机位有无平移；使用 `check_green_cube_rgbd --save ...` 检查深度有效率与 ROI（实机所有 M2.2 运动模式均强制开启深度防侵入守卫，禁止关闭） |

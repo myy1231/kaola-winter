@@ -13,7 +13,7 @@ from scipy.optimize import minimize
 from scipy.spatial.transform import Rotation
 
 from ..core.kinematics import SO101Kinematics, wrap_angle_90
-from .gemini305_rgbd import _backproject, color_mask
+from .gemini305_rgbd import _backproject, color_mask, project_robot_exclusion_mask
 
 
 @dataclass(frozen=True)
@@ -132,20 +132,11 @@ def draw_cube_wireframe(canvas: np.ndarray, cube: CubePoseEstimate, K: np.ndarra
 def project_fk_exclusion_mask(image_shape: tuple, K: np.ndarray, dist: np.ndarray,
                               T_base_ext: np.ndarray, kin: SO101Kinematics, q_deg: np.ndarray, *,
                               include_cube_region: bool = False, dilate_px: int = 2,
-                              cube_edge_mm: float = 40.0) -> np.ndarray:
+                              cube_edge_mm: float = 40.0, open_gripper: bool = False) -> np.ndarray:
     """按部件投影机器人包络；检测持物时保留夹指间和下方的可见蓝面。"""
-    mask = np.zeros(image_shape[:2], np.uint8)
-    groups = kin.arm_gripper_points_base_mm(q_deg, include_cube_region=include_cube_region,
-                                            cube_edge_mm=cube_edge_mm)
-    for points in groups:
-        camera = (points - T_base_ext[:3, 3]) @ T_base_ext[:3, :3]
-        if np.any(camera[:, 2] <= 1):
-            continue
-        xy = cv2.projectPoints(camera, _ZERO, _ZERO, K, dist)[0]
-        cv2.fillConvexPoly(mask, cv2.convexHull(np.rint(xy).astype(np.int32)), 255)
-    if dilate_px:
-        mask = cv2.dilate(mask, np.ones((2*dilate_px+1,)*2, np.uint8))
-    return mask
+    return project_robot_exclusion_mask(
+        image_shape, K, dist, T_base_ext, kin, q_deg, include_cube_region=include_cube_region,
+        dilate_px=dilate_px, cube_edge_mm=cube_edge_mm, open_gripper=open_gripper)
 
 
 def _in_workspace(xy: np.ndarray, workspace: np.ndarray | None) -> np.ndarray:

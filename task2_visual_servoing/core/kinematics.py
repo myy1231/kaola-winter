@@ -6,6 +6,7 @@ from functools import lru_cache
 from itertools import product
 from pathlib import Path
 from typing import NamedTuple
+import warnings
 import xml.etree.ElementTree as ET
 
 import cv2
@@ -131,16 +132,27 @@ class SO101Kinematics:
         rotation = self.T_tool_cam[:3, :3]
         with np.load(geometry["clearance_envelope_file"], allow_pickle=False) as asset:
             groups = [asset[key].astype(float) for key in ("fixed_jaw_mm", "moving_jaw_sweep_mm", "camera_bracket_mm")]
+            if "moving_jaw_open_mm" in asset:
+                moving_open = asset["moving_jaw_open_mm"].astype(float)
+            else:
+                # 旧包络缺少张爪 CAD，用沿指根到指尖的斜盒近似，避免全行程扫掠遮住指间。
+                warnings.warn("table_clearance_envelope.npz lacks moving_jaw_open_mm; using fallback open-jaw envelope",
+                              RuntimeWarning, stacklevel=2)
+                corners = np.array(list(product((-1., 1.), repeat=3)))
+                moving_open = [-54., 0., -44.] + corners @ np.array([
+                    [-26., 0., 33.], [0., 15., 0.], [12., 0., 9.45],
+                ])
         # 将 CAD 标称的 38 mm 电路板和镜头外壳包络用手眼外参转入 tool，
         # 让相机实体随夹爪一起参与桌面净空检查。
         housing = np.asarray(list(product((-19.0, 19.0), (-19.0, 19.0), (-32.3, -24.5)))
                              + list(product((-7.0, 7.0), (-7.0, 7.0), (-24.5, 0.0))))
         groups.append(housing @ rotation.T + self.T_tool_cam[:3, 3])
         if any(group.ndim != 2 or group.shape[1] != 3 or len(group) == 0
-               or not np.isfinite(group).all() for group in groups):
+               or not np.isfinite(group).all() for group in (*groups, moving_open)):
             raise ValueError("Invalid tabletop clearance envelope")
         self._envelope_tool_mm = np.concatenate(groups)
         fixed, _, bracket, housing = groups
+        self._fk_open_tool_groups = (fixed, moving_open, bracket, housing)
         self.cube_edge_mm = cfg.get("m22_stack", {}).get("cube_edge_mm", 40.0)
         grasp_depth = cfg.get("state_machine", {}).get("grasp_depth_mm", 18.0)
         cube_half = self.cube_edge_mm / 2.0
@@ -356,14 +368,17 @@ class SO101Kinematics:
     def arm_gripper_points_base_mm(self, q_motor_deg: np.ndarray, *,
                                    include_cube_region: bool = False,
                                    cube_bottom_offset_mm: float = 22.0,
-                                   cube_edge_mm: float = 40.0) -> list[np.ndarray]:
+                                   cube_edge_mm: float = 40.0,
+                                   open_gripper: bool = False) -> list[np.ndarray]:
         """给出各连杆、夹爪与相机分组包络，供外置 RGB-D 投影遮挡。"""
         frames, tool = self.forward_chain(q_motor_deg)
         centers = np.vstack((self.T_world_base[:3, 3], frames[:4, :3, 3], frames[4, :3, 3]))
         corners = np.array(list(product((-1.0, 1.0), repeat=3)))
+        # M2.1 张爪时覆盖蓝色舵机支架，M2.2 持物时保留原有的可见蓝面。
+        radii = (32, 32, 28, 30, 26) if open_gripper else (24, 20, 16, 15, 11)
         groups = [np.vstack((a + radius * corners, b + radius * corners))
-                  for a, b, radius in zip(centers[:-1], centers[1:], (24, 20, 16, 15, 11), strict=True)]
-        local_groups = list(self._fk_tool_groups)
+                  for a, b, radius in zip(centers[:-1], centers[1:], radii, strict=True)]
+        local_groups = list(self._fk_open_tool_groups if open_gripper else self._fk_tool_groups)
         if include_cube_region:
             half = cube_edge_mm / 2
             cube = np.array(list(product((-half, half), (-half, half),

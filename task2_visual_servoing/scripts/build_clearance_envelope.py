@@ -44,10 +44,16 @@ def main() -> None:
     limit = hinge.find("limit")
     angles = np.linspace(float(limit.get("lower")), float(limit.get("upper")), 24)
     assert np.max(np.linalg.norm(np.cross(finger, axis), axis=1)) * (1 - np.cos(max(np.diff(angles)) / 2)) < 0.1
-    rotations = Rotation.from_rotvec(angles[:, None] * axis).as_matrix()
-    swept = (finger @ rotations.transpose(0, 2, 1)).reshape(-1, 3)
-    swept = swept[ConvexHull(swept).vertices]
-    sweep_tool = (swept @ hinge_rot.T + hinge_pos - tool_pos) @ tool_rot
+
+    def sweep_finger(angles_rad: np.ndarray) -> np.ndarray:
+        rotations = Rotation.from_rotvec(angles_rad[:, None] * axis).as_matrix()
+        swept = (finger @ rotations.transpose(0, 2, 1)).reshape(-1, 3)
+        swept = swept[ConvexHull(swept).vertices]
+        return (swept @ hinge_rot.T + hinge_pos - tool_pos) @ tool_rot
+
+    sweep_tool = sweep_finger(angles)
+    # open_tick=2150 对应约 45°，只扫张爪附近的角度，保留指间可见区域。
+    open_tool = sweep_finger(np.deg2rad(np.linspace(38.0, 54.0, 9)))
 
     bracket = _stl_hull(assets / "wrist_camera_hex_mount.stl")
     camera_xml = ET.parse(models / "mujoco/wrist_camera.xml")
@@ -59,6 +65,7 @@ def main() -> None:
     np.savez_compressed(CONFIG_DIR / "table_clearance_envelope.npz",
                         fixed_jaw_mm=fixed_tool.astype(np.float32),
                         moving_jaw_sweep_mm=sweep_tool.astype(np.float32),
+                        moving_jaw_open_mm=open_tool.astype(np.float32),
                         camera_bracket_mm=bracket_tool.astype(np.float32))
 
 

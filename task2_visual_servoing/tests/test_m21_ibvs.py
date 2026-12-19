@@ -8,7 +8,7 @@ import io
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, call, patch
@@ -27,6 +27,7 @@ from task2_visual_servoing.core.servo_bus import (
     load_magnitude, minimum_jerk_samples,
 )
 from task2_visual_servoing.core.wrist_stream import WristCameraStream, _read_exact
+from task2_visual_servoing.perception.cube_model_rgbd import project_fk_exclusion_mask
 from task2_visual_servoing.perception.gemini305_rgbd import (
     ExternalCubeEstimate,
     Gemini305Stream,
@@ -35,10 +36,13 @@ from task2_visual_servoing.perception.gemini305_rgbd import (
     build_workspace_roi_mask,
     check_bare_table_plane,
     detect_blue_cube_from_rgbd,
+    project_robot_exclusion_mask,
     temporal_median_depth,
 )
 from task2_visual_servoing.perception.wrist_tracker import WristBlueTracker, WristObservation, wrap_angle_90
-from task2_visual_servoing.scripts.run_m21_ibvs_pick import _save_overlay, main as runner_main
+from task2_visual_servoing.scripts.run_m21_ibvs_pick import (
+    _annotated_overlay, _draw_marker_safe, _save_overlay, main as runner_main,
+)
 from task2_visual_servoing.scripts.test_ibvs_sim_offline import render_top
 
 
@@ -69,6 +73,50 @@ class M21Test(unittest.TestCase):
         np.testing.assert_allclose(self.kin.forward_tcp(home)[:3, 3],
                                    self.kin.forward_tcp(np.asarray(home, float))[:3, 3], atol=1e-8)
         self.assertGreater(self.kin.forward_tcp(home)[2, 3], 130.0)
+
+    def test_open_gripper_envelope_and_projected_gap(self):
+        # 选择侧视时基座、连杆与指间不重叠的实测姿态。
+        q = np.array([-38.81, 31.08, -35.78, 83.74, -90.51])
+        kin = self.kin
+        closed = kin.arm_gripper_points_base_mm(q)
+        opened = kin.arm_gripper_points_base_mm(q, open_gripper=True)
+        self.assertEqual((len(closed), len(opened)), (11, 9))
+        for groups, radii in ((closed, [24, 20, 16, 15, 11]), (opened, [32, 32, 28, 30, 26])):
+            for points, radius in zip(groups[:5], radii, strict=True):
+                np.testing.assert_allclose(np.ptp(points[:8], axis=0), 2 * radius)
+        tool = kin.forward_tool(q)
+        with np.load(self.cfg["geometry"]["clearance_envelope_file"]) as asset:
+            self.assertEqual(asset["moving_jaw_open_mm"].dtype, np.float32)
+            for points, key in zip(opened[5:8], ("fixed_jaw_mm", "moving_jaw_open_mm", "camera_bracket_mm"),
+                                   strict=True):
+                np.testing.assert_array_equal(points, asset[key] @ tool[:3, :3].T + tool[:3, 3])
+            legacy = {key: asset[key] for key in asset.files if key != "moving_jaw_open_mm"}
+        np.testing.assert_array_equal(opened[-1], closed[-1])
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "legacy.npz"
+            np.savez(path, **legacy)
+            geometry = {**self.cfg["geometry"], "clearance_envelope_file": path}
+            with self.assertWarnsRegex(RuntimeWarning, "lacks moving_jaw_open_mm"):
+                fallback = SO101Kinematics({**self.cfg, "geometry": geometry})
+        for a, b in zip(closed, fallback.arm_gripper_points_base_mm(q), strict=True):
+            np.testing.assert_array_equal(a, b)
+        self.assertEqual(kin.minimum_envelope_z_mm(q), fallback.minimum_envelope_z_mm(q))
+
+        # 沿 tool +Y 侧视，Z=-10 mm 处依次采样张开的活动指、闭爪指尖位置、固定指。
+        T = tool @ np.array([[1, 0, 0, -40], [0, 0, 1, -300], [0, -1, 0, -30], [0, 0, 0, 1.]])
+        K = np.array([[600., 0, 160], [0, 600, 120], [0, 0, 1]])
+        args = ((240, 320, 3), K, np.zeros(5), T)
+        for model in (kin, fallback):
+            mask = project_robot_exclusion_mask(*args, model, q, dilate_px=0, open_gripper=True)
+            np.testing.assert_array_equal(mask[80, [90, 150, 250]], [255, 0, 255])
+            np.testing.assert_array_equal(mask, project_fk_exclusion_mask(
+                *args, model, q, dilate_px=0, open_gripper=True))
+        default = project_fk_exclusion_mask(*args, kin, q, dilate_px=0)
+        np.testing.assert_array_equal(default[80, [90, 150]], [0, 255])
+        np.testing.assert_array_equal(default, project_robot_exclusion_mask(
+            *args, kin, q, dilate_px=0, open_gripper=False))
+        np.testing.assert_array_equal(project_fk_exclusion_mask(*args, kin, q),
+                                      cv2.dilate(default, np.ones((5, 5), np.uint8)))
 
     def test_jacobians_against_finite_differences(self):
         kin = self.kin
@@ -261,6 +309,37 @@ class M21Test(unittest.TestCase):
             with self.subTest(shapes=[frame.shape for frame in frames]), self.assertRaises(ValueError):
                 temporal_median_depth(frames)
 
+    def test_gemini_robot_guard_config_and_legacy_defaults(self):
+        cfg = json.loads((CONFIG_DIR / "task2.json").read_text(encoding="utf-8"))
+        gem = cfg["gemini305"]
+        limits = {
+            "max_cube_top_z_mm": (115., cfg["geometry"]["table_z_mm"] + 20., 180.),
+            "max_cube_footprint_mm": (85., gem["cube_edge_mm"] * 1.4, 160.),
+            "robot_mask_dilate_px": (4, 0, 25),
+            "robot_pose_max_age_s": (0.5, 0.05, 5.),
+        }
+        for key, (default, _, _) in limits.items():
+            self.assertEqual(gem.pop(key), default)
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "legacy.json"
+            path.write_text(json.dumps(cfg))
+            legacy = load_config(path)["gemini305"]
+            for key, (default, low, high) in limits.items():
+                self.assertEqual(legacy[key], default)
+                for value in (low, high):
+                    gem[key] = value
+                    path.write_text(json.dumps(cfg))
+                    self.assertEqual(load_config(path)["gemini305"][key], value)
+                invalid = [low - 1, high + 1, True, np.nan]
+                if key == "robot_mask_dilate_px":
+                    invalid.append(6.0)
+                for value in invalid:
+                    with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                        gem[key] = value
+                        path.write_text(json.dumps(cfg))
+                        load_config(path)
+                del gem[key]
+
     def test_gemini_startup_plane_frames_config(self):
         cfg = json.loads((CONFIG_DIR / "task2.json").read_text(encoding="utf-8"))
         gemini = cfg["gemini305"]
@@ -427,6 +506,193 @@ class M21Test(unittest.TestCase):
         self.assertLess(abs(estimate.center_xyz_base_mm[0] - 200), 2.0)
         self.assertGreater(estimate.valid_depth_ratio, 0.9)
         self.assertIsNone(detect_blue_cube_from_rgbd(bgr, z * 0, K, dist, T, roi, bounds, -2.4))
+
+    def test_rgbd_excludes_robot_before_contours_and_inside_filled_holes(self):
+        bgr = np.zeros((140, 200, 3), np.uint8)
+        depth = np.full(bgr.shape[:2], 260., np.float32)
+        roi = np.full(depth.shape, 255, np.uint8)
+        T = np.diag([1., -1., -1., 1.])
+        T[2, 3] = 300
+        K = np.array([[260., 0, 100], [0, 260, 70], [0, 0, 1]])
+
+        def detect(**kw):
+            return detect_blue_cube_from_rgbd(bgr, depth, K, np.zeros(5), T, roi,
+                                              self.cfg["gemini305"]["blue_hsv"], -2.4, **kw)
+
+        bgr[20:120, 10:90, 0] = 255
+        depth[20:120, 10:90] = 115
+        bgr[50:90, 120:160, 0] = 255
+        self.assertEqual(detect().top_z_base_mm, 185.)
+        ignore = np.zeros_like(roi)
+        ignore[:, :100] = 1
+        for kwargs in ({"ignore_mask": ignore}, {"max_top_z_mm": 115.}):
+            self.assertEqual(detect(**kwargs).bbox, (120, 50, 40, 40))
+        with self.assertRaisesRegex(ValueError, "ignore_mask"):
+            detect(ignore_mask=ignore[:-1])
+        depth[56:84, 126:154] = 190.
+        ignore[56:84, 126:154] = 255
+        self.assertEqual(detect(ignore_mask=ignore).top_z_base_mm, 40.)
+        self.assertEqual(detect(max_top_z_mm=110.).top_z_base_mm, 110.)
+        self.assertEqual(detect(max_top_z_mm=40.).top_z_base_mm, 40.)
+        self.assertIsNone(detect(max_top_z_mm=39.9))
+        depth[:] = 260.
+        bgr[:] = 0
+        bgr[10:130, 5:105, 0] = 255
+        self.assertIsNotNone(detect())
+        self.assertIsNone(detect(max_footprint_mm=85.))
+        cv2.fillConvexPoly(bgr, np.array([[150, 42], [178, 70], [150, 98], [122, 70]]), (255, 0, 0))
+        self.assertEqual(detect(max_footprint_mm=85.).bbox, (122, 42, 57, 57))
+
+    def test_rgbd_footprint_limit_uses_full_xy_span(self):
+        # 每像素 0.5 mm，包含两个端点。93 mm 的均匀顶面按 5%–95% 分位仅有 84 mm。
+        depth = np.full((220, 220), 256., np.float32)
+        K = np.array([[512., 0, 110], [0, 512, 110], [0, 0, 1]])
+        T = np.diag([1., -1., -1., 1.])
+        T[2, 3] = 296.
+        for span in (85, 86, 93):
+            for vertical in (False, True):
+                with self.subTest(span=span, vertical=vertical):
+                    bgr = np.zeros((*depth.shape, 3), np.uint8)
+                    width, height = (40, span) if vertical else (span, 40)
+                    bgr[10:11 + 2 * height, 10:11 + 2 * width, 0] = 255
+                    obs = detect_blue_cube_from_rgbd(
+                        bgr, depth, K, np.zeros(5), T, np.ones_like(depth), self.cfg["gemini305"]["blue_hsv"],
+                        -2.4, erode_px=0, max_footprint_mm=85.)
+                    self.assertEqual(obs is not None, span == 85)
+
+    def test_partial_robot_occlusion_preserves_center_and_real_push(self):
+        # 每像素 1 mm，遮罩固定在 X < -7 mm，内缩后仍有足够的可见跨度。
+        depth = np.full((100, 120), 256., np.float32)
+        K = np.array([[256., 0, 60], [0, 256, 50], [0, 0, 1]])
+        T = np.diag([1., -1., -1., 1.])
+        T[2, 3] = 296.
+        mask = np.zeros(depth.shape, np.uint8)
+        mask[:, :53] = 255
+
+        def detect(shift, ignore):
+            bgr = np.zeros((*depth.shape, 3), np.uint8)
+            bgr[30:71, 40 + shift:81 + shift, 0] = 255
+            return detect_blue_cube_from_rgbd(
+                bgr, depth, K, np.zeros(5), T, np.ones_like(mask), self.cfg["gemini305"]["blue_hsv"],
+                -2.4, ignore_mask=ignore, max_top_z_mm=115., max_footprint_mm=85., cube_edge_mm=40.)
+
+        ref = detect(0, None)
+        clear = detect(0, np.zeros_like(mask))
+        np.testing.assert_array_equal(clear.center_xyz_base_mm, ref.center_xyz_base_mm)
+        self.assertEqual(clear.confidence, ref.confidence)
+        self.assertEqual(ref.confidence, 1.)
+        clipped = detect(0, mask)
+        self.assertLessEqual(np.linalg.norm(clipped.center_xyz_base_mm - ref.center_xyz_base_mm), 2.5)
+        # -X 遮挡边两端触及 Y 方向的角点，只从可见的 +X 边反推中心。
+        self.assertAlmostEqual(clipped.center_xyz_base_mm[0], 16. - 0.5 * 36.)
+        self.assertAlmostEqual(clipped.center_xyz_base_mm[1], ref.center_xyz_base_mm[1])
+        self.assertGreaterEqual(clipped.confidence, .35)
+        self.assertLess(clipped.confidence, 1.)
+        pushed = detect(10, mask)
+        dx = pushed.center_xyz_base_mm[0] - clipped.center_xyz_base_mm[0]
+        self.assertAlmostEqual(dx, 10., delta=.5)
+        self.assertGreater(dx, self.cfg["state_machine"]["push_shift_mm"])
+
+    def test_robot_mask_sweep_rejects_slivers_and_two_sided_pinches(self):
+        # 顶面每像素 1 mm，按 base 轴定义遮罩和推移，图像行号与 Y 反向。
+        v, u = np.indices((101, 101))
+        x, y = u - 50, 50 - v
+        depth = np.full(x.shape, 256., np.float32)
+        K = np.array([[256., 0, 50], [0, 256, 50], [0, 0, 1]])
+        T = np.diag([1., -1., -1., 1.])
+        T[2, 3] = 296.
+
+        def detect(axis, shift, mask):
+            dx, dy = (shift, 0) if axis == 0 else (0, shift)
+            bgr = np.zeros((*depth.shape, 3), np.uint8)
+            bgr[(abs(x - dx) <= 20) & (abs(y - dy) <= 20), 0] = 255
+            return detect_blue_cube_from_rgbd(
+                bgr, depth, K, np.zeros(5), T, np.ones_like(mask), self.cfg["gemini305"]["blue_hsv"],
+                -2.4, ignore_mask=mask, max_top_z_mm=115., max_footprint_mm=85., cube_edge_mm=40.)
+
+        for axis, coords in enumerate((x, y)):
+            # 中部仍有 24 mm 可见，但两条相对边都被遮住，不能靠单边反推。
+            self.assertIsNone(detect(axis, 0, abs(coords) > 12))
+            for side in (-1, 1):
+                for width in range(35, 6, -1):
+                    with self.subTest(axis=axis, side=side, width=width):
+                        mask = side * coords > width - 20
+                        still = detect(axis, 0, mask)
+                        pushed = detect(axis, 10, mask)
+                        # 两侧各内缩 3 mm 后，可见跨度至少要达到 12 mm。
+                        if width < 18:
+                            self.assertIsNone(still)
+                        else:
+                            self.assertIsNotNone(still)
+                        if width >= 30:
+                            self.assertIsNotNone(pushed)
+                        if still is None:
+                            continue
+                        self.assertLessEqual(np.linalg.norm(still.center_xyz_base_mm[:2]), 4.)
+                        self.assertLess(still.confidence, 1.)
+                        if pushed is not None:
+                            delta = pushed.center_xyz_base_mm[axis] - still.center_xyz_base_mm[axis]
+                            self.assertGreaterEqual(delta, 8.)
+                            self.assertGreater(delta, self.cfg["state_machine"]["push_shift_mm"])
+
+    def test_robot_mask_surround_diagonal_and_missing_boundary_depth(self):
+        v, u = np.indices((101, 101))
+        x, y = u - 50, 50 - v
+        K = np.array([[256., 0, 50], [0, 256, 50], [0, 0, 1]])
+        T = np.diag([1., -1., -1., 1.])
+        T[2, 3] = 296.
+
+        def detect(mask, shift=0, *, missing_edge=False):
+            depth = np.full(x.shape, 256., np.float32)
+            if missing_edge:
+                near = cv2.dilate(mask.astype(np.uint8), np.ones((9, 9), np.uint8))
+                depth[near != 0] = 0.
+            bgr = np.zeros((*x.shape, 3), np.uint8)
+            bgr[(abs(x - shift) <= 20) & (abs(y) <= 20), 0] = 255
+            return detect_blue_cube_from_rgbd(
+                bgr, depth, K, np.zeros(5), T, np.ones_like(mask), self.cfg["gemini305"]["blue_hsv"],
+                -2.4, ignore_mask=mask, erode_px=3, max_top_z_mm=115., max_footprint_mm=85.)
+
+        self.assertIsNone(detect((abs(x) > 13) | (abs(y) > 13)))
+        # 斜切后两轴跨度均约 28 mm，位于 0.68 和 0.85 两道门限之间。
+        self.assertIsNone(detect(x + y > 5))
+        for shift in (0, 10):
+            with self.subTest(shift=shift):
+                self.assertIsNone(detect(x + y > 0, shift))
+        # 同一条遮挡边有深度时能靠 +X 边定位，边缘空洞时不能使用残条中点。
+        side = x < 0
+        self.assertIsNone(detect(side, missing_edge=True))
+        self.assertLess(np.linalg.norm(detect(side).center_xyz_base_mm[:2]), 4.)
+        # 45° 旋转方块被斜向遮罩叠加 9×9 边缘缺深度时，真实推移不可被高置信中点掩盖。
+        diag_mask = (x + y) > 20
+        hole = cv2.dilate(diag_mask.astype(np.uint8), np.ones((9, 9), np.uint8)) != 0
+        for shift in ((6., 6.), (9., 9.)):
+            with self.subTest(rotated_shift=shift):
+                dx, dy = x - shift[0], y - shift[1]
+                depth = np.full(x.shape, 256., np.float32)
+                depth[hole] = 0.
+                bgr = np.zeros((*x.shape, 3), np.uint8)
+                bgr[(abs(dx + dy) <= 20. * np.sqrt(2.)) & (abs(dx - dy) <= 20. * np.sqrt(2.)), 0] = 255
+                self.assertIsNone(detect_blue_cube_from_rgbd(
+                    bgr, depth, K, np.zeros(5), T, np.ones_like(diag_mask), self.cfg["gemini305"]["blue_hsv"],
+                    -2.4, ignore_mask=diag_mask, erode_px=3, max_top_z_mm=115., max_footprint_mm=85.))
+
+    def test_external_rejects_invalid_centers_and_out_of_range_tops(self):
+        ctrl = StackedIBVSController(self.cfg, self.kin)
+        machine = M21StateMachine(self.cfg, self.kin, ctrl)
+        ext = ExternalCubeEstimate(np.array([230., -20., 40.]), 40., 1500, .95, .95, (0, 0, 40, 40), 2.)
+        low = self.cfg["geometry"]["table_z_mm"] + 10.
+        for z in (low, 40., 115.):
+            sample = replace(ext, top_z_base_mm=z)
+            self.assertIs(machine._external(2., sample), sample)
+        for z in (low - .01, 115.01, 185., np.inf, np.nan):
+            self.assertIsNone(machine._external(2., replace(ext, top_z_base_mm=z)))
+        for i in range(3):
+            center = ext.center_xyz_base_mm.copy()
+            center[i] = np.nan
+            self.assertIsNone(machine._external(2., replace(ext, center_xyz_base_mm=center)))
+        cfg = {**self.cfg, "gemini305": {"max_cube_top_z_mm": 39.}}
+        self.assertIsNone(M21StateMachine(cfg, self.kin, ctrl)._external(2., ext))
 
     def test_wrist_accepts_shadowed_blue_and_gemini_enforces_cold_light_floor(self):
         q = self.pose()
@@ -622,6 +888,37 @@ class M21Test(unittest.TestCase):
         bus.sync_read.return_value = ticks
         return arm, bus, ticks
 
+    def test_pose_listener_midpoint_isolation_and_smooth_move_feedback(self):
+        arm, bus, ticks = self.fake_servo()
+        expected = arm._decode(ticks)
+        samples = []
+
+        def record(stamp, q):
+            samples.append((stamp, q.copy()))
+            q[:] = np.nan
+            raise RuntimeError("模拟视觉订阅失败")
+
+        arm.set_pose_listener(record)
+        with patch("task2_visual_servoing.core.servo_bus.time.monotonic", side_effect=[2., 2.04]):
+            pose, _ = arm.motor_snapshot()
+        self.assertEqual(samples[0][0], 2.02)
+        np.testing.assert_array_equal(samples[0][1], expected[:5])
+        np.testing.assert_array_equal(pose, expected)
+        bus.sync_write.side_effect = lambda _, values, **kw: ticks.update(values)
+        target = pose[:5] + [5., 0., 0., 0., 0.]
+        with patch("task2_visual_servoing.core.servo_bus.time.sleep"):
+            arm.move_smooth_to(target, None, self.kin.bounds, label="Initial hover")
+        self.assertGreater(len(samples), 10)
+        self.assertEqual(len(samples), sum(c.args[0] == "Present_Position" for c in bus.sync_read.call_args_list))
+        np.testing.assert_allclose(samples[-1][1], target, atol=.1)
+        arm.set_pose_listener(None)
+        count = len(samples)
+        arm.motor_snapshot()
+        self.assertEqual(len(samples), count)
+        arm.set_pose_listener(record)
+        arm.disconnect()
+        self.assertIsNone(arm._pose_listener)
+
     def test_bus_quantization_disconnect_and_current_hold(self):
         arm, bus, ticks = self.fake_servo()
         actual, _ = arm.motor_snapshot()
@@ -769,6 +1066,211 @@ class M21Test(unittest.TestCase):
         measured, _ = arm.motor_snapshot()
         self.assertLessEqual(np.max(abs(measured[:5] - target)), 0.25)
         self.assertIsNone(arm._last_sent_q)
+
+    def test_robot_pose_history_interpolation_union_and_endpoint_age(self):
+        stream = Gemini305Stream(self.cfg)
+        shape = (3, 4, 3)
+        stream.K, stream.dist = np.eye(3), np.zeros(5)
+        self.assertEqual(stream._robot_exclusion_mask(shape, 2.), (True, None))
+        stream.enable_robot_exclusion(self.kin)
+        stream.update_robot_pose(2., np.full(5, np.nan))
+        self.assertEqual(stream._robot_exclusion_mask(shape, 2.), (False, None))
+        q = np.zeros(5)
+        stream.update_robot_pose(2., q)
+        q[0] = 5.
+        stream.update_robot_pose(2.1, q)
+        stream.update_robot_pose(1., q)
+        for stamp in (1.59, 2.61):
+            self.assertEqual(stream._robot_exclusion_mask(shape, stamp), (False, None))
+        with patch("task2_visual_servoing.perception.gemini305_rgbd.project_robot_exclusion_mask") as project:
+            project.side_effect = [np.full(shape[:2], x, np.uint8) for x in (1, 2, 4, 8)]
+            ready, mask = stream._robot_exclusion_mask(shape, 2.07)
+            self.assertTrue(ready)
+            np.testing.assert_array_equal(mask, 3)
+            self.assertEqual(project.call_count, 2)
+            for request, angle in zip(project.call_args_list, (3.5, 2.), strict=True):
+                np.testing.assert_allclose(request.args[5], [angle, 0., 0., 0., 0.])
+                self.assertEqual(request.kwargs, {"dilate_px": 4, "open_gripper": True})
+            stream.width = 1280
+            self.assertTrue(stream._robot_exclusion_mask(shape, 2.6)[0])
+            self.assertEqual(project.call_count, 3)
+            self.assertEqual(project.call_args.kwargs["dilate_px"], 6)
+            np.testing.assert_array_equal(project.call_args.args[5], q)
+            stream.enable_robot_exclusion(self.kin, open_gripper=False, dilate_px=0,
+                                          max_pose_age_s=.1, latency_s=.01)
+            self.assertFalse(stream._robot_exclusion_mask(shape, 2.21)[0])
+            self.assertTrue(stream._robot_exclusion_mask(shape, 2.05)[0])
+            self.assertEqual(project.call_count, 4)
+            # 10 ms 内变化 0.5°，只投影帧时刻 2.5°，延迟时刻为 2.0°。
+            np.testing.assert_allclose(project.call_args.args[5], [2.5, 0., 0., 0., 0.])
+            self.assertEqual(project.call_args.kwargs, {"dilate_px": 0, "open_gripper": False})
+        for i in range(100):
+            stream.update_robot_pose(3. + i / 40., q)
+        self.assertEqual(len(stream._pose_history), 64)
+        stream.close()
+        self.assertFalse(stream._pose_history)
+        self.assertEqual(stream._robot_exclusion_mask(shape, 6.), (True, None))
+
+    def test_cached_cube_expires_with_pose_before_final_grasp(self):
+        q = self.pose()
+        stream = Gemini305Stream(self.cfg)
+        stream.K, stream.dist = np.eye(3), np.zeros(5)
+        stream.roi = np.ones((4, 6), np.uint8)
+        stream.enable_robot_exclusion(self.kin, max_pose_age_s=.5)
+        stream.update_robot_pose(10., q)
+        machine = M21StateMachine(self.cfg, self.kin, StackedIBVSController(self.cfg, self.kin))
+        machine.state = State.FINAL_GRASP
+        machine._plunge_xy = self.kin.forward_tcp(q)[:2, 3]
+        machine._descent_external = np.r_[machine._plunge_xy, 40.]
+        cube = ExternalCubeEstimate(machine._descent_external, 40., 400, 1., 1., (0, 0, 4, 4))
+        stamps = iter((10.48, 10.72))
+
+        def once():
+            stream._stop.set()
+            return np.zeros((4, 6, 3), np.uint8), np.ones((4, 6)), next(stamps)
+
+        stream._read_frame = once
+        module = "task2_visual_servoing.perception.gemini305_rgbd"
+        with (patch(module + ".detect_blue_cube_from_rgbd", return_value=cube) as detect,
+              patch(module + ".project_robot_exclusion_mask", return_value=stream.roi),
+              patch(module + ".time.monotonic") as clock):
+            stream._capture()
+            self.assertIsNone(stream._error)
+            self.assertEqual(stream._latest.timestamp_s, 10.48)
+            clock.return_value = 10.47
+            self.assertIsNone(stream.get_latest_cube())
+            clock.return_value = 10.49
+            fresh = stream.get_latest_cube()
+            self.assertIs(fresh, stream._latest)
+            self.assertTrue(machine.final_grasp_observation_ok(10.49, q, None, fresh))
+            for now in (10.52, 10.72):
+                with self.subTest(now=now):
+                    clock.return_value = now
+                    self.assertLess(now - fresh.timestamp_s, stream._max_age_s)
+                    stale = stream.get_latest_cube()
+                    self.assertIsNone(stale)
+                    self.assertFalse(machine.final_grasp_observation_ok(now, q, None, stale))
+            stream._stop.clear()
+            stream._capture()
+            self.assertIsNone(stream._error)
+            detect.assert_called_once()
+            self.assertIsNone(stream._latest)
+            stream.update_robot_pose(10.72, q)
+            self.assertIsNone(stream.get_latest_cube())
+
+    def test_pose_gap_invalidates_cache_and_inflight_detection_until_next_frame(self):
+        module = "task2_visual_servoing.perception.gemini305_rgbd"
+        cube = ExternalCubeEstimate(np.array([230., 0., 40.]), 40., 400, 1., 1., (0, 0, 4, 4))
+        for stage in ("detect", "read"):
+            for read_during_gap in (True, False):
+                with self.subTest(stage=stage, read_during_gap=read_during_gap):
+                    stream = Gemini305Stream(self.cfg)
+                    stream.K, stream.dist = np.eye(3), np.zeros(5)
+                    stream.roi = np.ones((4, 6), np.uint8)
+                    stream.enable_robot_exclusion(self.kin, max_pose_age_s=.5)
+                    stream.update_robot_pose(10., np.zeros(5))
+                    stamps = iter((10.48, 10.49, 10.54))
+                    inject_in_read = False
+
+                    def trigger_gap_recovery():
+                        if read_during_gap:
+                            clock.return_value = 10.52
+                            self.assertIsNone(stream.get_latest_cube())
+                            self.assertIsNone(stream._latest)
+                            self.assertGreater(stream._exclusion_generation, generation)
+                        clock.return_value = 10.53
+                        stream.update_robot_pose(10.53, np.zeros(5))
+                        self.assertIsNone(stream.get_latest_cube())
+
+                    def once():
+                        stream._stop.set()
+                        stamp = next(stamps)
+                        if inject_in_read:
+                            trigger_gap_recovery()
+                        return np.zeros((4, 6, 3), np.uint8), np.ones((4, 6)), stamp
+
+                    def resume_during_detection(*args, **kwargs):
+                        # 确定性模拟旧帧已投影但尚未写回时，舵机反馈跨过断档恢复。
+                        trigger_gap_recovery()
+                        return cube
+
+                    stream._read_frame = once
+                    with (patch(module + ".project_robot_exclusion_mask", return_value=stream.roi),
+                          patch(module + ".detect_blue_cube_from_rgbd", return_value=cube) as detect,
+                          patch(module + ".time.monotonic") as clock):
+                        stream._capture()
+                        clock.return_value = 10.49
+                        self.assertEqual(stream.get_latest_cube().timestamp_s, 10.48)
+                        generation = stream._exclusion_generation
+                        if stage == "detect":
+                            detect.side_effect = resume_during_detection
+                        else:
+                            inject_in_read = True
+                        stream._stop.clear()
+                        stream._capture()
+                        self.assertIsNone(stream._error)
+                        self.assertGreater(stream._exclusion_generation, generation)
+                        self.assertIsNone(stream.get_latest_cube())
+                        if stage == "read":
+                            detect.assert_called_once()
+                        detect.side_effect = None
+                        inject_in_read = False
+                        clock.return_value = 10.54
+                        stream._stop.clear()
+                        stream._capture()
+                        self.assertEqual(stream.get_latest_cube().timestamp_s, 10.54)
+
+    def test_capture_skips_stale_pose_and_never_publishes_pre_enable_result(self):
+        stream = Gemini305Stream(self.cfg)
+        stream.K, stream.dist = np.eye(3), np.zeros(5)
+        stream.roi = np.ones((4, 6), np.uint8)
+        frame = (np.zeros((4, 6, 3), np.uint8), np.ones((4, 6)), 2.)
+        cube = ExternalCubeEstimate(np.array([230., 0., 40.]), 40., 400, 1., 1., (0, 0, 4, 4))
+        entered, resume = Event(), Event()
+
+        def once():
+            stream._stop.set()
+            return frame
+
+        def pending(*args, **kwargs):
+            entered.set()
+            resume.wait(3.)
+            return cube
+
+        stream._read_frame = once
+        module = "task2_visual_servoing.perception.gemini305_rgbd"
+        with (patch(module + ".detect_blue_cube_from_rgbd", side_effect=pending) as detect,
+              patch(module + ".project_robot_exclusion_mask", return_value=stream.roi) as project):
+            worker = Thread(target=stream._capture)
+            worker.start()
+            self.assertTrue(entered.wait(2.))
+            stream.update_robot_pose(1., np.zeros(5))
+            stream.enable_robot_exclusion(self.kin)
+            resume.set()
+            worker.join(2.)
+            self.assertFalse(worker.is_alive())
+            self.assertIsNone(stream._latest)
+            stream._stop.clear()
+            stream._capture()
+            detect.assert_called_once()
+            project.assert_not_called()
+            self.assertIsNone(stream._latest)
+            stream.update_robot_pose(2., np.zeros(5))
+            stream._stop.clear()
+            stream._capture()
+            self.assertIsNone(stream._error)
+            self.assertEqual(stream._latest.timestamp_s, 2.)
+            self.assertIs(detect.call_args.kwargs["ignore_mask"], stream.roi)
+            self.assertEqual(detect.call_args.kwargs["max_top_z_mm"], 115.)
+            self.assertEqual(detect.call_args.kwargs["max_footprint_mm"], 85.)
+            self.assertEqual(detect.call_args.kwargs["cube_edge_mm"], 40.)
+            # 反馈仍新鲜但当前帧已完全遮挡时，不应沿用上一帧中心。
+            detect.side_effect = None
+            detect.return_value = None
+            stream._stop.clear()
+            stream._capture()
+            self.assertIsNone(stream._error)
+            self.assertIsNone(stream._latest)
 
     def test_gemini_startup_keeps_ae_awb_enabled_and_restores_on_close(self):
         for plane_frames, skip_plane_check in ((15, False), (1, False), (15, True)):
@@ -930,6 +1432,26 @@ class M21Test(unittest.TestCase):
         self.assertIn("--save-overlay", output.getvalue())
         for mocked in (arm, wrist, gemini, destroy):
             mocked.assert_not_called()
+
+    def test_overlay_skips_overflow_and_nonfinite_markers(self):
+        last_q = np.array([-38.81, 31.08, -35.78, 83.74, -90.51])
+        z_top = 185.
+        uv = self.kin.desired_wrist_feature(last_q, z_top).uv_dist
+        self.assertGreater(np.max(np.abs(uv)), 2**31)
+        frame = np.zeros((720, 1280, 3), np.uint8)
+        obs = SimpleNamespace(uv=np.array([np.nan, np.inf]), partial_occlusion=True)
+        canvas = _annotated_overlay(frame, 30., self.kin, last_q, z_top, obs, "ACQUIRE_HOVER")
+        self.assertTrue(canvas.any())
+        self.assertFalse(frame.any())
+        with patch("cv2.drawMarker") as draw:
+            for bad in (uv, obs.uv, [1], [1, 2, 3], [-1281, 1], [0, 2001], [2561, 0], [1, -np.inf]):
+                _draw_marker_safe(frame, bad, (0, 0, 0))
+            draw.assert_not_called()
+            obs.uv = np.array([31.6, 45.2])
+            _annotated_overlay(frame, 30., self.kin, last_q, z_top, obs, "ACQUIRE_HOVER")
+            draw.assert_called_once()
+            self.assertEqual(draw.call_args.args[1:], ((32, 45), (0, 200, 255)))
+            self.assertTrue(all(type(n) is int for n in draw.call_args.args[1]))
 
     def test_save_overlay_writes_png_headlessly(self):
         with TemporaryDirectory() as directory:

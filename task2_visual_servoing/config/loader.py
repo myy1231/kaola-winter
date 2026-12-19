@@ -169,7 +169,8 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     _validate_motion(cfg["motion"])
     _validate_gripper(cfg.get("gripper_ticks"))
     _validate_wrist_yolo_gate(cfg["wrist_tracker"], defaults["wrist_tracker"])
-    for key in ("green_hsv", "green_min_saturation", "cube_edge_mm", "offline_camera_models"):
+    for key in ("green_hsv", "green_min_saturation", "cube_edge_mm", "offline_camera_models",
+                "max_cube_top_z_mm", "max_cube_footprint_mm", "robot_mask_dilate_px", "robot_pose_max_age_s"):
         gemini.setdefault(key, defaults["gemini305"][key])
     gemini.setdefault("startup_plane_frames", defaults["gemini305"]["startup_plane_frames"])
     if type(gemini["startup_plane_frames"]) is not int or not 1 <= gemini["startup_plane_frames"] <= 30:
@@ -191,6 +192,12 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
         raise ValueError("green_min_saturation requires an integer")
     _number(gemini["green_min_saturation"], "green_min_saturation", 0, 255)
     _number(gemini["cube_edge_mm"], "cube_edge_mm", 1)
+    _number(gemini["max_cube_top_z_mm"], "max_cube_top_z_mm", geometry["table_z_mm"] + 20., 180.)
+    _number(gemini["max_cube_footprint_mm"], "max_cube_footprint_mm", gemini["cube_edge_mm"] * 1.4, 160.)
+    if type(gemini["robot_mask_dilate_px"]) is not int:
+        raise ValueError("robot_mask_dilate_px requires an integer")
+    _number(gemini["robot_mask_dilate_px"], "robot_mask_dilate_px", 0, 25)
+    _number(gemini["robot_pose_max_age_s"], "robot_pose_max_age_s", 0.05, 5.)
     if "gravity_compliance_deg_per_nm" in geometry:
         compliance = geometry["gravity_compliance_deg_per_nm"]
         if not isinstance(compliance, list) or len(compliance) != 5:

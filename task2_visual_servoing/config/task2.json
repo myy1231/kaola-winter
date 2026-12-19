@@ -179,6 +179,10 @@
       1400
     ],
     "roi_top_mm": 100.0,
+    "max_cube_top_z_mm": 115.0,
+    "max_cube_footprint_mm": 85.0,
+    "robot_mask_dilate_px": 4,
+    "robot_pose_max_age_s": 0.5,
     "blue_hsv": [
       [
         [

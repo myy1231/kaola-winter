@@ -92,20 +92,30 @@ def _dry_run(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> None:
     print(f"Offline preflight passed. Search hover motor angles {np.round(waypoint, 3).tolist()}")
 
 
+def _draw_marker_safe(canvas: np.ndarray, uv: np.ndarray, color: tuple[int, int, int]) -> None:
+    """跳过非有限或远离画面的畸变投影，避免坐标溢出 OpenCV 的整数范围。"""
+    arr = np.asarray(uv, dtype=float).ravel()
+    if arr.shape != (2,) or not np.isfinite(arr).all():
+        return
+    h, w = canvas.shape[:2]
+    margin = max(w, h)
+    if -margin <= arr[0] <= w + margin and -margin <= arr[1] <= h + margin:
+        cv2.drawMarker(canvas, (int(round(float(arr[0]))), int(round(float(arr[1])))), color)
+
+
 def _annotated_overlay(frame: np.ndarray, fps: float, kin: SO101Kinematics, q: np.ndarray,
                        z_top: float | None, obs, state_name: str) -> np.ndarray:
     """在图像副本上标出观测点、遮挡状态和期望绿十字，供排查跟踪误差。"""
     canvas = frame.copy()
     if obs is not None:
-        point = tuple(np.rint(obs.uv).astype(int))
-        cv2.drawMarker(canvas, point, (0, 200, 255) if obs.partial_occlusion else (255, 255, 0))
+        _draw_marker_safe(canvas, obs.uv, (0, 200, 255) if obs.partial_occlusion else (255, 255, 0))
     if z_top is not None:
         try:
             desired = kin.desired_wrist_feature(q, z_top)
         except ValueError:
             pass
         else:
-            cv2.drawMarker(canvas, tuple(np.rint(desired.uv_dist).astype(int)), (0, 255, 0))
+            _draw_marker_safe(canvas, desired.uv_dist, (0, 255, 0))
     cv2.putText(canvas, f"{state_name}  {fps:.1f} FPS", (20, 30), cv2.FONT_HERSHEY_SIMPLEX,
                 0.7, (0, 255, 0), 2)
     return canvas

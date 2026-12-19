@@ -88,6 +88,7 @@ class SO101ServoBus:
         self.cfg = cfg
         self.kin = kin
         self._motion_logger = motion_logger
+        self._pose_listener: Callable[[float, np.ndarray], None] | None = None
         self.robot = None
         self._last_sent_q: np.ndarray | None = None
         self._last_sent_gripper: float | None = None
@@ -139,6 +140,7 @@ class SO101ServoBus:
 
     def disconnect(self, disable_torque: bool = False) -> None:
         """释放串口连接，保持当前舵机力矩设置。"""
+        self._pose_listener = None
         if disable_torque:
             raise ValueError("M2.1 disconnect requires retained torque")
         try:
@@ -197,13 +199,27 @@ class SO101ServoBus:
         self._check_ticks(ticks)
         return float(self._decode(ticks)[0])
 
+    def set_pose_listener(self, listener: Callable[[float, np.ndarray], None] | None) -> None:
+        """订阅每次同步读回的五轴角度（deg）和读数中点时刻（单调时钟 s）。"""
+        self._pose_listener = listener
+
     def motor_snapshot(self) -> tuple[np.ndarray, dict[str, int]]:
         """同步读取并验证六轴位置，返回解码反馈和原始 tick 字典。"""
+        before = time.monotonic()
         ticks = self.bus.sync_read("Present_Position", normalize=False)
+        after = time.monotonic()
         self._check_ticks(ticks)
         if set(ticks) != set(MOTORS):
             raise RuntimeError("Incomplete six-motor position readback")
-        return self._decode(ticks), ticks
+        decoded = self._decode(ticks)
+        listener = self._pose_listener
+        if listener is not None:
+            try:
+                listener(0.5 * (before + after), decoded[:5].copy())
+            except Exception:
+                # 视觉订阅失败由取流端按位姿过期处理，不能打断运动或异常冻结。
+                pass
+        return decoded, ticks
 
     def check_servo_health(self) -> None:
         """检查状态码、温度（°C）和臂轴负载幅值，超限即报错。

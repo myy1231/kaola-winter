@@ -522,6 +522,11 @@ class TestM22(unittest.TestCase):
         devices.arm.motor_snapshot.return_value = np.r_[self.q, 50.], {"gripper": 2150}
 
         def pick(*_args):
+            devices.arm.set_pose_listener.assert_called_once_with(devices.gemini.update_robot_pose)
+            devices.gemini.update_robot_pose.assert_called_once()
+            np.testing.assert_array_equal(devices.gemini.update_robot_pose.call_args.args[1], self.q)
+            devices.gemini.enable_robot_exclusion.assert_called_once_with(self.kin, open_gripper=True)
+            devices.gemini.disable_robot_exclusion.assert_not_called()
             timeouts = [call.args[0] for call in devices.wrist.read_latest.call_args_list]
             self.assertEqual(len(timeouts), cfg["camera_warmup_frames"])
             self.assertGreaterEqual(timeouts[0], 5.)
@@ -531,6 +536,8 @@ class TestM22(unittest.TestCase):
 
         def stack(_cfg, _kin, live, _gemini, completed_pick):
             self.assertIs(completed_pick, devices.pick)
+            devices.arm.set_pose_listener.assert_called_with(None)
+            devices.gemini.disable_robot_exclusion.assert_called_once_with()
             devices.wrist.close.assert_called_once_with()
             devices.yolo.close.assert_called_once_with()
             live.completed = True
@@ -575,6 +582,8 @@ class TestM22(unittest.TestCase):
         devices.arm.configure_servo_mode.assert_called_once_with(self.cfg["motion"]["acceleration"],
                                                                  preserve_gripper_goal=False)
         devices.pick.assert_called_once()
+        devices.arm.set_pose_listener.assert_called_with(None)
+        devices.gemini.disable_robot_exclusion.assert_called_once_with()
         self.assertLess(next(i for i, call in enumerate(devices.mock_calls) if call[0] == "arm.configure_servo_mode"),
                         next(i for i, call in enumerate(devices.mock_calls) if call[0] == "pick"))
         devices.arm.disconnect.assert_called_once_with()
@@ -1536,6 +1545,7 @@ class TestM22(unittest.TestCase):
                       self.assertRaisesRegex(RuntimeError, expected_pattern) as raised):
                     runner._run_live(self.cfg, self.kin, args)
                 self.assertIs(raised.exception.__cause__, failure)
+                self.assertIsNone(arm._pose_listener)
                 self.assertEqual([values for register, values in bus.writes if register == "Torque_Enable"],
                                  [{"shoulder_pan": 1}, {"shoulder_lift": 1}])
                 self.assertEqual(goals.call_count, 2)
@@ -1852,7 +1862,7 @@ class TestM22(unittest.TestCase):
             self.assertEqual(wrist.read_latest.call_count, reads)
             self.assertEqual(tracker.observe.call_count, observations)
             self.assertEqual(arm.motor_snapshot.call_count - snapshots, 2 if plunge else 0)
-            self.assertEqual(gemini.get_latest_cube.call_count - external_reads, 2)
+            self.assertEqual(gemini.get_latest_cube.call_count - external_reads, 4)
 
         arm.move_smooth_to.side_effect = move
         with (patch.object(runner, "time", clock), patch.object(runner, "_pick_machine", return_value=machine),
@@ -1866,6 +1876,81 @@ class TestM22(unittest.TestCase):
         for call in machine.final_grasp_observation_ok.call_args_list:
             self.assertIsNone(call.args[2])
             self.assertIs(call.args[3], external)
+
+    def test_pick_rechecks_changed_gemini_cache_before_motion_and_first_closure_write(self):
+        for phase in ("hover", "stream", "plunge", "close"):
+            for change in ("lost", "shifted", "z_shifted", "expired", "unstamped"):
+                with self.subTest(phase=phase, change=change):
+                    self._check_pick_cache_change(phase, change)
+
+    def _check_pick_cache_change(self, phase, change):
+        clock = self._clock()
+        bus = EncoderBus(self.q, gripper_tick=self.cfg["gripper_ticks"]["open_tick"])
+        arm = bus.arm(self.cfg, self.kin)
+        pose, initial = arm.motor_snapshot()
+        live = SimpleNamespace(arm=arm, bounds=self.kin.bounds, args=runner._arguments(["--pick-only"]),
+                               poll=lambda: False)
+        machine = runner._pick_machine(self.cfg, self.kin, live.bounds, False)
+        machine._plunge_xy = self.kin.forward_tcp(pose[:5])[:2, 3]
+        target = np.r_[machine._plunge_xy, 40.]
+        machine.z_top_mm = 40.
+        machine._descent_external = target
+        goal = pose[:5] + [.30, 0., 0., 0., 0.]
+        if phase == "hover":
+            machine.state = PickState.ACQUIRE_HOVER
+            action = PickStateAction(PickAction.SMOOTH_MOVE, goal, reason="Initial hover",
+                                     target_source="external", target_xy_mm=target[:2])
+        elif phase == "stream":
+            machine.state = PickState.IBVS_DESCENT
+            action = PickStateAction(PickAction.STREAM_JOINTS, goal)
+        else:
+            machine.state = PickState.FINAL_GRASP
+            action = PickStateAction(PickAction.EXECUTE_GRASP, goal)
+        machine.step = Mock(side_effect=(action, PickStateAction(PickAction.DONE)))
+        machine.complete_action = Mock()
+        gemini, wrist, tracker = Mock(), Mock(), Mock()
+        wrist.read_latest.return_value = SimpleNamespace(bgr=None, timestamp_s=clock.now)
+        tracker.observe.return_value = SimpleNamespace(timestamp_s=clock.now)
+        cube = ExternalCubeEstimate(target, 40., 400, 1., 1., (0, 0, 20, 20), clock.now)
+        gemini.get_latest_cube.return_value = cube
+        replacement = {
+            "lost": None, "shifted": replace(cube, center_xyz_base_mm=target + [10., 0., 0.]),
+            "z_shifted": replace(cube, center_xyz_base_mm=target + [0., 0., 10.], top_z_base_mm=50.),
+            "expired": replace(cube, timestamp_s=clock.now - .3), "unstamped": replace(cube, timestamp_s=None),
+        }[change]
+        quantize, write = arm._quantized_goal, bus.write
+
+        def change_after_quantization(*args, **kwargs):
+            result = quantize(*args, **kwargs)
+            if phase != "close":
+                gemini.get_latest_cube.return_value = replacement
+            return result
+
+        def change_before_closure(register, motor, value):
+            write(register, motor, value)
+            if phase == "close" and register == "Torque_Limit":
+                gemini.get_latest_cube.return_value = replacement
+
+        if phase == "close":
+            arm.move_smooth_to = Mock()  # 跳过下探，保留真实的保持写入和首步闭爪守卫。
+        with (patch.object(runner, "time", clock), patch.object(servo_module, "time", clock),
+              patch.object(runner, "_pick_machine", return_value=machine),
+              patch.object(runner, "WristBlueTracker", return_value=tracker),
+              patch.object(arm, "_quantized_goal", side_effect=change_after_quantization),
+              patch.object(bus, "write", side_effect=change_before_closure), redirect_stdout(io.StringIO())):
+            self.assertIs(runner._run_pick(self.cfg, self.kin, live, gemini, wrist), machine)
+        self.assertIs(gemini.get_latest_cube.return_value, replacement)
+        # 守卫取消后只允许按实测位置冻结。闭爪前另有一次五轴保持，禁止任何推进或闭合。
+        goals = [ticks for _, ticks in self._goal_writes(bus)]
+        expected = [initial]
+        if phase == "close":
+            expected.insert(0, {name: initial[name] for name in JOINTS})
+        self.assertEqual(goals, expected)
+        if phase != "stream":
+            machine.complete_action.assert_called_once()
+            self.assertFalse(machine.complete_action.call_args.args[2])
+            self.assertTrue(machine.complete_action.call_args.kwargs["interrupted"])
+            self.assertIn("Observation expired before", machine.complete_action.call_args.args[3])
 
     def test_hover_cancels_and_replans_when_its_source_expires_or_shifts(self):
         for state, source, shifted in (

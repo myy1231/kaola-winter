@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, replace
 from importlib import import_module
 from pathlib import Path
 import sys
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 import time
 import warnings
 
 import cv2
 import numpy as np
+
+from ..core.kinematics import SO101Kinematics
 
 
 @dataclass(frozen=True)
@@ -195,6 +198,26 @@ def build_workspace_roi_mask(image_shape: tuple, K: np.ndarray, dist: np.ndarray
     return mask
 
 
+def project_robot_exclusion_mask(image_shape: tuple, K: np.ndarray, dist: np.ndarray,
+                                 T_base_ext: np.ndarray, kin: SO101Kinematics, q_deg: np.ndarray, *,
+                                 include_cube_region: bool = False, dilate_px: int = 2,
+                                 cube_edge_mm: float = 40.0, open_gripper: bool = False) -> np.ndarray:
+    """按部件分别投影 FK 包络，避免一个大凸包遮掉夹指间的蓝块。"""
+    mask = np.zeros(image_shape[:2], np.uint8)
+    groups = kin.arm_gripper_points_base_mm(q_deg, include_cube_region=include_cube_region,
+                                            cube_edge_mm=cube_edge_mm, open_gripper=open_gripper)
+    zero = np.zeros(3)
+    for points in groups:
+        camera = (points - T_base_ext[:3, 3]) @ T_base_ext[:3, :3]
+        if np.any(camera[:, 2] <= 1):
+            continue
+        xy = cv2.projectPoints(camera, zero, zero, K, dist)[0]
+        cv2.fillConvexPoly(mask, cv2.convexHull(np.rint(xy).astype(np.int32)), 255)
+    if dilate_px:
+        mask = cv2.dilate(mask, np.ones((2*dilate_px+1,)*2, np.uint8))
+    return mask
+
+
 def color_mask(bgr: np.ndarray, hsv_ranges: list, *, min_saturation: int = 0) -> np.ndarray:
     """把 BGR 转 HSV，合并颜色阈值区间。"""
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
@@ -226,21 +249,37 @@ def detect_blue_cube_from_rgbd(rgb_bgr: np.ndarray, depth_corr_mm: np.ndarray, K
                               blue_hsv: list, table_z_mm: float, erode_px: int = 3,
                               top_percentile: float = 75.0, *,
                               workspace_xy_mm: np.ndarray | None = None,
+                              ignore_mask: np.ndarray | None = None,
+                              max_top_z_mm: float | None = None,
+                              max_footprint_mm: float | None = None,
+                              cube_edge_mm: float = 40.0,
                               ) -> ExternalCubeEstimate | None:
     """从 D2C 对齐的 BGR 图与已校正深度（mm）提取蓝块顶面。
 
     K、dist 属于 Gemini RGB，T_base_ext 将 camera 点变换到 base，table_z_mm
     和可选工作区多边形也用 base 系 mm。erode_px 是掩膜内缩半径（px），
-    top_percentile 是顶面高度分位数（0–100）。返回最佳顶面估计或 None。
+    top_percentile 是顶面高度分位数（0–100）。可排除机器人像素、限制绝对
+    顶高和顶面薄层的 XY 跨度。单侧被机器人遮挡时按边长 cube_edge_mm 补偿
+    中心并降低置信度。返回最佳顶面估计或 None。
     """
     if rgb_bgr.shape[:2] != depth_corr_mm.shape or roi_mask.shape != depth_corr_mm.shape:
         raise ValueError("Gemini RGB, aligned depth and ROI sizes disagree")
+    if ignore_mask is not None and ignore_mask.shape != depth_corr_mm.shape:
+        raise ValueError("Gemini ignore_mask and aligned depth sizes disagree")
     # 冷光灯下深色背景会泛蓝，提高饱和度下限并用投影 ROI 排除工作区外的干扰。
     mask = blue_mask(rgb_bgr, blue_hsv, min_saturation=165) & np.where(roi_mask, 255, 0).astype(np.uint8)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * erode_px + 1,) * 2)
     # 闭运算连回铅笔纹理造成的小裂缝，再恢复 ROI 边界。
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
     mask[roi_mask == 0] = 0
+    occ_near = occ_touch = None
+    if ignore_mask is not None:
+        ign = (ignore_mask != 0).astype(np.uint8)
+        mask[ign != 0] = 0
+        # 在深度过滤前判断轮廓是否贴靠遮罩，边缘深度空洞不能抹掉遮挡证据。
+        occ_touch = cv2.dilate(ign, np.ones((5, 5), np.uint8)) != 0
+        # 越过轮廓内缩的距离，标出紧贴机器人遮罩的第一圈测深像素。
+        occ_near = cv2.dilate(ign, np.ones((2 * erode_px + 3,) * 2, np.uint8)) != 0
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     best = None
     best_score = 0.0
@@ -250,37 +289,99 @@ def detect_blue_cube_from_rgbd(rgb_bgr: np.ndarray, depth_corr_mm: np.ndarray, K
         if area < 64:
             continue
         component = cv2.drawContours(np.zeros_like(mask), [contour], -1, 255, cv2.FILLED)
+        touches_ignore = bool(occ_touch is not None and np.any((component != 0) & occ_touch))
         # 内缩去掉边缘容易混入背景视差的像素，有效深度过少的轮廓直接舍弃。
         core = (cv2.erode(component, kernel) != 0) & (roi_mask != 0)
+        if ignore_mask is not None:
+            # RETR_EXTERNAL 填充轮廓时会填回内部空洞，测深前再次排除。
+            core &= ignore_mask == 0
         valid = core & valid_map
         ratio = np.count_nonzero(valid) / max(1, np.count_nonzero(core))
         if ratio < 0.3:
             continue
         points = _backproject(depth_corr_mm, valid, K, dist)
         base = points @ T_base_ext[:3, :3].T + T_base_ext[:3, 3]
+        keep = base[:, 2] >= table_z_mm + 10.0
+        if max_top_z_mm is not None:
+            keep &= base[:, 2] <= max_top_z_mm
         if workspace_xy_mm is not None:
             # 同一像素射线可能穿过 ROI 内外，反投影后用 base XY 再裁剪一遍。
             polygon = np.asarray(workspace_xy_mm, dtype=float)
             edges = np.roll(polygon, -1, axis=0) - polygon
             relative = base[:, None, :2] - polygon
             crosses = edges[:, 0] * relative[:, :, 1] - edges[:, 1] * relative[:, :, 0]
-            base = base[(crosses >= 0).all(axis=1) | (crosses <= 0).all(axis=1)]
-        base = base[base[:, 2] >= table_z_mm + 10.0]
+            keep &= (crosses >= 0).all(axis=1) | (crosses <= 0).all(axis=1)
+        base = base[keep]
         if len(base) < 25:
             continue
         # 默认取 Z 的 75% 分位作为顶面高度，减小低处立面点和零星高飞点的影响。
         top = float(np.percentile(base[:, 2], top_percentile))
-        top_slice = base[(base[:, 2] >= top - 10) & (base[:, 2] <= top + 4)]
+        in_slice = (base[:, 2] >= top - 10) & (base[:, 2] <= top + 4)
+        top_slice = base[in_slice]
         if len(top_slice) < 20:
             continue
         # 宽带筛过后只用 [top - 3, top + 4] mm 薄层估计 XY，减轻 45° 斜拍时
         # 近侧立面造成的 +X 偏移。用 5% 和 95% 分位中点抑制孤立飞点。
-        upper = top_slice[top_slice[:, 2] >= top - 3]
+        in_upper = top_slice[:, 2] >= top - 3
+        upper = top_slice[in_upper]
         if len(upper) < 20:
             continue
+        if max_footprint_mm is not None and np.any(np.ptp(upper[:, :2], axis=0) > max_footprint_mm):
+            continue
         low, high = np.percentile(upper[:, :2], [5, 95], axis=0)
-        center = np.r_[0.5 * (low + high), top]
-        confidence = float(ratio * min(1.0, len(upper) / 120))
+        xy = 0.5 * (low + high)
+        vis_factor = 1.0
+        ambiguous = False
+        if occ_near is not None:
+            # 布尔索引与 _backproject 的 np.nonzero 顺序相同，复用各层筛选保持点与标记对应。
+            occ_up = occ_near[valid][keep][in_slice][in_upper]
+            occ_count = int(np.count_nonzero(occ_up))
+            spans = high - low
+            anchored = [False, False]
+            expected_span = 0.9 * cube_edge_mm
+            min_side_pts = max(3, int(round(0.4 * np.sqrt(len(upper)))))
+            if occ_count > 0:
+                occ_xy = upper[occ_up, :2]
+                min_anchor_span = 0.30 * cube_edge_mm
+                # 遮挡边的点数随边长增长。要求至少半数遮挡点靠近该侧，避免角点触发垂直轴补偿。
+                side_thresh = max(min_side_pts, int(np.ceil(0.5 * occ_count)))
+                for axis in (0, 1):
+                    span = float(spans[axis])
+                    if span >= expected_span:
+                        continue
+                    # 可见条带过窄或两侧均被夹住时，无法从可见边可靠反推中心。
+                    if span < min_anchor_span and occ_count >= min_side_pts:
+                        ambiguous = True
+                        break
+                    # 两侧判定带之间至少留出 30% 的跨度，避免重复统计同一遮挡点。
+                    tol = min(max(4.0, 0.25 * span), 0.35 * span)
+                    low_cnt = int(np.count_nonzero(occ_xy[:, axis] <= low[axis] + tol))
+                    high_cnt = int(np.count_nonzero(occ_xy[:, axis] >= high[axis] - tol))
+                    mid_cnt = occ_count - low_cnt - high_cnt
+                    if (low_cnt >= min_side_pts and high_cnt >= min_side_pts
+                            and low_cnt + high_cnt >= side_thresh and mid_cnt < min_side_pts):
+                        ambiguous = True
+                        break
+                    low_occ = low_cnt >= side_thresh and high_cnt < min_side_pts
+                    high_occ = high_cnt >= side_thresh and low_cnt < min_side_pts
+                    # 仅一侧有遮挡证据时，从对侧可见边反推中心，保留真实推移。
+                    if low_occ == high_occ:
+                        continue
+                    xy[axis] = high[axis] - 0.5 * expected_span if low_occ else low[axis] + 0.5 * expected_span
+                    anchored[axis] = True
+                    vis_factor = min(vis_factor, max(0.4, span / expected_span))
+            if not ambiguous and touches_ignore:
+                # 包围、旋转斜切或边缘缺深度时排除无锚点残条；minAreaRect 对任意旋转角保持宽度不变。
+                min_rot_span = float(min(cv2.minAreaRect(upper[:, :2].astype(np.float32))[1]))
+                if (any(not anchored[a] and float(spans[a]) < 0.68 * expected_span for a in (0, 1))
+                        or (not any(anchored) and min_rot_span < 0.68 * expected_span)):
+                    ambiguous = True
+                elif occ_count >= min_side_pts and not any(anchored) and float(np.min(spans)) < 0.85 * expected_span:
+                    ambiguous = True
+        if ambiguous:
+            continue
+        center = np.r_[xy, top]
+        confidence = float(ratio * min(1.0, len(upper) / 120) * vis_factor)
         score = len(upper) * confidence
         if score > best_score:
             best = ExternalCubeEstimate(center, top, area, ratio, confidence, cv2.boundingRect(contour))
@@ -332,6 +433,97 @@ class Gemini305Stream:
         self._streaming = False
         self._auto_ids = ()
         self.plane_report = None
+        self._pose_lock = Lock()
+        self._pose_history: deque[tuple[float, np.ndarray]] = deque(maxlen=64)
+        self._exclusion_generation = 0
+        self.disable_robot_exclusion()
+
+    def enable_robot_exclusion(self, kin: SO101Kinematics, *, open_gripper: bool = True,
+                               dilate_px: int | None = None, max_pose_age_s: float | None = None,
+                               latency_s: float = 0.03) -> None:
+        """启用 M2.1 自身遮挡剔除，保留连接后已写入的首个位姿。"""
+        if dilate_px is None:
+            dilate_px = self.cfg.get("robot_mask_dilate_px", 4)
+        if max_pose_age_s is None:
+            max_pose_age_s = self.cfg.get("robot_pose_max_age_s", 0.5)
+        with self._pose_lock:
+            self._exclusion_kin = kin
+            self._exclusion_open_gripper = open_gripper
+            self._exclusion_dilate_px = dilate_px
+            self._exclusion_max_age_s = max_pose_age_s
+            self._exclusion_latency_s = latency_s
+            self._exclusion_generation += 1
+            self._pose_epoch_s = -np.inf
+            self._latest = None
+
+    def disable_robot_exclusion(self) -> None:
+        """离开抓取阶段时清空关节历史，叠放阶段独立按持物包络投影。"""
+        with self._pose_lock:
+            self._exclusion_kin = None
+            self._exclusion_open_gripper = False
+            self._exclusion_dilate_px = 0
+            self._exclusion_max_age_s = self._exclusion_latency_s = 0.0
+            self._pose_history.clear()
+            self._exclusion_generation += 1
+            self._pose_epoch_s = -np.inf
+            self._latest = None
+
+    def update_robot_pose(self, timestamp_s: float, q_deg: np.ndarray) -> None:
+        """记录单调时钟下的五轴实测角度，忽略无效或乱序反馈。"""
+        q = np.array(q_deg, dtype=float, copy=True)
+        if q.shape != (5,) or not np.isfinite(q).all() or not np.isfinite(timestamp_s):
+            return
+        with self._pose_lock:
+            if self._pose_history and timestamp_s <= self._pose_history[-1][0]:
+                return
+            # 即使断档期间无人读取，也不能让恢复前的缓存或在途结果重新生效。
+            if (self._exclusion_kin is not None and self._pose_history
+                    and timestamp_s - self._pose_history[-1][0] > self._exclusion_max_age_s):
+                self._latest = None
+                self._exclusion_generation += 1
+                self._pose_epoch_s = timestamp_s
+            self._pose_history.append((timestamp_s, q))
+
+    def _robot_exclusion_mask(self, frame_shape: tuple, timestamp_s: float) -> tuple[bool, np.ndarray | None]:
+        """用曝光估计时刻和接收时刻的 FK 掩膜覆盖快速摆动，反馈过期时跳过检测。"""
+        with self._pose_lock:
+            kin = self._exclusion_kin
+            if kin is None:
+                return True, None
+            max_age = self._exclusion_max_age_s
+            if not self._pose_history or abs(timestamp_s - self._pose_history[-1][0]) > max_age:
+                return False, None
+            history = tuple(self._pose_history)
+            latency = self._exclusion_latency_s
+            dilate = self._exclusion_dilate_px
+            open_gripper = self._exclusion_open_gripper
+
+        # 锁外插值和投影，避免阻塞舵机读回。超出采样区间时只沿用足够新的端点。
+        def sample(t: float) -> np.ndarray | None:
+            right = None
+            for stamp, q in reversed(history):
+                if stamp <= t:
+                    if t - stamp > max_age:
+                        break
+                    if right is None or right[0] - t > max_age:
+                        return q
+                    return q + (right[1] - q) * ((t - stamp) / (right[0] - stamp))
+                right = stamp, q
+            return right[1] if right is not None and right[0] - t <= max_age else None
+
+        q_lat, q_now = sample(timestamp_s - latency), sample(timestamp_s)
+        if q_lat is None or q_now is None:
+            return False, None
+        pixels = max(1, int(round(dilate * self.width / 848.0))) if dilate > 0 else 0
+
+        def project(q: np.ndarray) -> np.ndarray:
+            return project_robot_exclusion_mask(frame_shape, self.K, self.dist, self.T_base_ext,
+                                                kin, q, dilate_px=pixels, open_gripper=open_gripper)
+
+        mask = project(q_now)
+        if float(np.max(np.abs(q_now - q_lat))) > 0.8:
+            mask |= project(q_lat)
+        return True, mask
 
     def _set_automation(self, enabled: bool) -> None:
         errors = []
@@ -536,20 +728,39 @@ class Gemini305Stream:
         """后台消费 RGB-D 帧并发布最近一次顶面估计，供控制循环读取。"""
         try:
             while not self._stop.is_set():
+                with self._pose_lock:
+                    generation = self._exclusion_generation
                 frame = self._read_frame()
                 if frame is None:
                     continue
                 rgb, depth, timestamp = frame
                 self._latest_frame = frame
+                with self._pose_lock:
+                    if generation != self._exclusion_generation or timestamp < self._pose_epoch_s:
+                        continue
+                ready, robot_mask = self._robot_exclusion_mask(rgb.shape, timestamp)
+                if not ready:
+                    with self._pose_lock:
+                        if generation == self._exclusion_generation:
+                            self._latest = None
+                    continue
                 cube = detect_blue_cube_from_rgbd(
                     rgb, depth, self.K, self.dist, self.T_base_ext, self.roi,
                     self.cfg["blue_hsv"], self.calibration["table_z_mm"], self.cfg["erode_px"],
                     self.cfg["top_percentile"], workspace_xy_mm=self.calibration["workspace_xy_mm"],
+                    ignore_mask=robot_mask, max_top_z_mm=self.cfg.get("max_cube_top_z_mm"),
+                    max_footprint_mm=self.cfg.get("max_cube_footprint_mm"),
+                    cube_edge_mm=self.cfg.get("cube_edge_mm", 40.0),
                 )
-                if cube is not None:
-                    cube = replace(cube, timestamp_s=timestamp)
-                if cube is not None:
-                    self._latest = cube
+                with self._pose_lock:
+                    # 采集或检测期间可能切换遮挡状态或跨过位姿断档，禁止旧纪元结果回写。
+                    if generation != self._exclusion_generation or timestamp < self._pose_epoch_s:
+                        continue
+                    if cube is not None:
+                        self._latest = replace(cube, timestamp_s=timestamp)
+                    elif self._exclusion_kin is not None:
+                        # 下探时当前帧已无法定位蓝块，不让控制端继续使用遮挡前的中心。
+                        self._latest = None
         except Exception as error:
             self._latest = None
             self._latest_frame = None
@@ -565,11 +776,18 @@ class Gemini305Stream:
         return None
 
     def get_latest_cube(self) -> ExternalCubeEstimate | None:
-        """返回尚未过期的蓝块估计，无新鲜观测时返回 None。"""
+        """读取时复核蓝块和遮挡位姿的时效，避免两帧之间沿用过期反馈。"""
         if self._error is not None:
             raise RuntimeError("Gemini capture failed") from self._error
-        cube = self._latest
-        if cube is not None and time.monotonic() - cube.timestamp_s <= self._max_age_s:
+        now = time.monotonic()
+        with self._pose_lock:
+            if self._exclusion_kin is not None:
+                if not self._pose_history or abs(now - self._pose_history[-1][0]) > self._exclusion_max_age_s:
+                    self._latest = None
+                    self._exclusion_generation += 1
+                    return None
+            cube = self._latest
+        if cube is not None and 0 <= now - cube.timestamp_s <= self._max_age_s:
             return cube
         return None
 
@@ -604,4 +822,5 @@ class Gemini305Stream:
                         self._streaming = False
                         self._auto_ids = ()
                         self._context = None
+                        self.disable_robot_exclusion()
                         self._latest = self._latest_frame = None

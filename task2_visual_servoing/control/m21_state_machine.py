@@ -65,6 +65,8 @@ class M21StateMachine:
                  poll_fn: Callable[[], None] | None = None):
         """绑定运动学与控制器，可指定 base 顶面 Z（mm）或仅跟踪模式。"""
         self.cfg = cfg["state_machine"]
+        self._min_external_z_mm = float(cfg["geometry"]["table_z_mm"]) + 10.0
+        self._max_external_z_mm = float(cfg.get("gemini305", {}).get("max_cube_top_z_mm", 115.0))
         self.kin = kin
         self.controller = controller
         self.track_only = track_only
@@ -146,8 +148,10 @@ class M21StateMachine:
         return StateAction(ActionType.ABORT, reason=reason)
 
     def _external(self, now: float, ext: ExternalCubeEstimate | None) -> ExternalCubeEstimate | None:
-        """筛掉过期、低置信度或中心越出工作区的外置估计。"""
+        """筛掉过期、低置信度、坐标无效或超出工作区和高度范围的外置估计。"""
         if (ext is not None and ext.confidence >= self.cfg["min_external_confidence"]
+                and np.isfinite(ext.center_xyz_base_mm).all() and np.isfinite(ext.top_z_base_mm)
+                and self._min_external_z_mm <= ext.top_z_base_mm <= self._max_external_z_mm
                 and (ext.timestamp_s is None or 0 <= now - ext.timestamp_s <= self.cfg["external_max_age_s"])
                 and self.kin.point_in_workspace(ext.center_xyz_base_mm[:2])):
             return ext
