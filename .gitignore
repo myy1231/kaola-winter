@@ -6,3 +6,4 @@ __pycache__/
 /outputs/task1-so101-runs/
 /outputs/yolo-pose/
 /outputs/yolo-seg/
+/outputs/task2-sim-jaw/
