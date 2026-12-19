@@ -68,3 +68,17 @@ class TimingTest(unittest.TestCase):
             else:
                 self.assertIn("frozen_frame", [r["wrist_velocity_status"] for r in row["trace"]])
                 self.assertNotEqual(row["outcome"], "FINAL_GRASP")
+
+    def test_low_plunge_separates_occlusion_and_mask_failures(self):
+        from task2_visual_servoing.scripts.check_plunge_visibility import inspect_plunge
+
+        cases = inspect_plunge()["cases"]
+        self.assertEqual(cases["light_no_fk"]["rejected"], 0)
+        self.assertEqual(cases["mesh_no_fk"]["first_rejected"]["reason"], "shift")
+        for name in ("light_fk", "mesh_fk"):
+            failure = cases[name]["first_rejected"]
+            self.assertEqual(failure["reason"], "no_detection")
+            self.assertAlmostEqual(failure["tcp_z_mm"], 32.78, places=2)
+        last = cases["mesh_fk"]["rows"][-1]
+        self.assertEqual(last["blue"], last["remaining"] + last["hidden"] + last["masked_visible"])
+        self.assertLess(last["remaining"], .1*last["blue"])

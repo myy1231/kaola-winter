@@ -19,7 +19,8 @@ class Cameras:
             raise ValueError(backend)
         if backend != "light":
             from .scene import Layout, load_scene
-            self.model, self.data = load_scene(cfg, kin, "848x530", Layout(source=None))
+            profile = f"{self.gem.width}x{self.gem.height}"
+            self.model, self.data = load_scene(cfg, kin, profile, Layout(source=None))
         self.stats = []
 
     def _forward(self, q):
@@ -37,7 +38,9 @@ class Cameras:
         return camera_pose(self.data, "wrist_cam")
 
     def wrist(self, q, target, offset):
-        return render_top(self, q, target, self.cfg["image_size"], yaw_deg=self.yaw, jitter_px=offset)
+        # 分叉时的轻量渲染器尚无 jitter_px 参数。带抖动对照在 P0 归档内运行。
+        options = {"jitter_px": offset} if np.any(offset) else {}
+        return render_top(self, q, target, self.cfg["image_size"], yaw_deg=self.yaw, **options)
 
     def _occlude(self, q, rgb, depth, v, u):
         """仅向蓝块像素发射射线。前方网格形成空洞，不额外合成夹指色。"""
@@ -56,7 +59,7 @@ class Cameras:
         depth[v[hidden], u[hidden]] = 0
         return hidden
 
-    def external(self, stamp, target, actual, measured):
+    def external(self, stamp, target, actual, measured, *, diagnostic_without_mask=False):
         cam, gem = self.gem, self.cfg["gemini305"]
         # 仅合成蓝块和桌面。深度为几何光轴距离，已经是 mm，不做第二次视差校正。
         rgb, depth, _ = cam.render(None, observation(target, self.yaw), stamp=stamp, noise=False)
@@ -64,16 +67,18 @@ class Cameras:
         hidden = np.zeros(len(v), bool)
         if self.backend == "mesh" and len(v):
             hidden = self._occlude(actual, rgb, depth, v, u)
-        mask = project_robot_exclusion_mask(
-            rgb.shape, cam.K, cam.dist, cam.T_base_ext, self.kin, measured,
-            open_gripper=True, dilate_px=round(gem["robot_mask_dilate_px"]*cam.width/848))
+        mask = None
+        if not diagnostic_without_mask:
+            mask = project_robot_exclusion_mask(
+                rgb.shape, cam.K, cam.dist, cam.T_base_ext, self.kin, measured,
+                open_gripper=True, dilate_px=round(gem["robot_mask_dilate_px"]*cam.width/848))
         est = detect_blue_cube_from_rgbd(
             rgb, depth, cam.K, cam.dist, cam.T_base_ext, cam.roi, gem["blue_hsv"], cam.table_z,
             gem["erode_px"], gem["top_percentile"], workspace_xy_mm=self.cfg["geometry"]["workspace_xy_mm"],
             ignore_mask=mask, max_top_z_mm=gem["max_cube_top_z_mm"],
             max_footprint_mm=gem["max_cube_footprint_mm"], cube_edge_mm=cam.edge)
         usable = ~hidden & (cam.roi[v, u] != 0)
+        removed = 0 if mask is None else int((usable & (mask[v, u] != 0)).sum())
         self.stats.append(dict(stamp_s=stamp, blue=len(v), hidden=int(hidden.sum()),
-                               masked_visible=int((usable & (mask[v, u] != 0)).sum()),
-                               remaining=int((usable & (mask[v, u] == 0)).sum()), detected=est is not None))
+                               masked_visible=removed, remaining=int(usable.sum())-removed, detected=est is not None))
         return None if est is None else replace(est, timestamp_s=stamp)
