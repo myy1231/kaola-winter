@@ -2,7 +2,8 @@
 
 ## 共享进度 · 仿真平台（2026-12-20）
 
-- **远伸实录**　[同步配对](#sim-sync-replay)复现 717/717 个唯一外置帧。[659 帧留出](#sim-sync-methods)顶面和无先验轮廓均在窗内，低位自由估高轮廓仅 489 帧。实拍最低 87.486 mm。按 18:49 日志合成未复现两次缺测，但有 1 个 8 mm 顶面漏检。已核对 `task2@0ef5f8a`，未合并。
+- **远伸实录**　[同步配对](#sim-sync-replay)复现 717/717 个唯一外置帧。[659 帧留出](#sim-sync-methods)顶面和无先验轮廓均在窗内，低位自由估高轮廓仅 489 帧。实拍最低 87.486 mm。按 18:49 日志合成未复现两次缺测，但有 1 个 8 mm 顶面漏检。
+- **新版检测器**　[单独复核 task2@feafd60](#sim-pick-contour)，实拍留出 657/659 在窗内，另两帧残差超限。18:42 摆位旧路径合成静止 92/149，异常漏过 1/299（291 号 −X 移 8 mm）。未合并，未检验新版单抓路径。
 - **设备已交还组长**　[18:40–18:44 只读复测](#sim-live)使用 `task2@133ffe6`，空桌与双块各 5/5 通过。摆块法向差最大 0.976°。腕部独立约 30 Hz。[静臂联采](#sim-live-blocks)在折叠位被工作区检查拦截（0/360）。无运动、力矩写入，已释放串口和相机。
 - **优先复核**　[按本次摆位合成 RGB-D](#sim-live-guard)，`task2@133ffe6` 的下探观测检查静止通过 56/149，299 个异常中 8 个未拦截，均为 8 mm 移块。轮廓候选静止 149/149，异常误放行 0/299，未接入实机。暂缓该摆位自动下探，先做静态与已知位移对照。
 - **复现入口**　[快速测试](../README.md#从仿真工作树开始)与[模块指南](../task2_visual_servoing/README.md)已按 `f9093bf` 核对，[47 项测试及示例](#sim-guide)复现下述基线。实机与 P0 进度以 `task2` 分支为准。
@@ -20,7 +21,7 @@
 
 - **从这里开始**　[复现入口与示例结果](#sim-guide) · [工作树与分叉基线](#sim-worktree) · [P2 验收口径](#sim-criteria)
 - **当前交接**　[现场恢复与空桌](#sim-live) · [摆块与起姿拦截](#sim-live-blocks) · [实拍投影、离线边界与真机待办](#sim-handoff) · [时标、夹持与实拍落点](#sim-real-load)
-- **远伸静止蓝块**　[同步实录配对](#sim-sync-replay) · [四法实拍与缺测姿态合成](#sim-sync-methods)
+- **远伸静止蓝块**　[同步实录配对](#sim-sync-replay) · [四法实拍与缺测姿态合成](#sim-sync-methods) · [新版检测器复核](#sim-pick-contour)
 - **12 月 20 日现场数据回放**　[框壁间隙和桌面法向](#sim-live-layout) · [低位观测与位移反例](#sim-live-guard) · [撤离与落稳对照](#sim-live-stack)
 - **P2 动力学**　[自由块转运、释放](#sim-stack) · [闭爪与松爪残差](#sim-contact) · [夹爪响应](#sim-drive) · [五轴响应与冻结反例](#sim-response)
 - **定位与保护**　[完整 FK 优先与反馈错位](#sim-bounded)
@@ -641,6 +642,17 @@ T=task2_visual_servoing
   "$O"/run-20261220-184914-* "$T"/sim/data/empty_jaw_20261220.json > render.json
 "$P" -B -m unittest $T.tests.test_sync_low_view $T.tests.test_low_view
 ```
+
+<a id="sim-pick-contour"></a>
+
+## 2026-12-20 实机分支更新后的同图复核
+
+任务期间 `task2` 新增 `feafd60`。采集时的顶面法、上节仿真树的无先验轮廓和实机新启用的 `fit_contour=True` 是三条不同路径。按 `git show feafd60:task2_visual_servoing/perception/<模块>.py` 单独装载 `gemini305_rgbd` 与 `cube_model_rgbd`，沿用上节数据和判定，只替换离线检测函数，启用新轮廓。未合并该分支的单抓可见路径或 F5 保护。
+
+- 新版静臂锚为 (317.68, 140.09, 38.12) mm。18:56 为 603/605，18:58 为 54/54，合计 657/659 在窗内。有解帧三维偏移中位 / P95 / 最大为 0.922 / 2.465 / 4.626 mm。18:56 第 254、263 周期在约 100 mm 高处无解。两者轮廓 IoU 均超过 0.91，全内缩点表面残差中位 3.035、3.171 mm，被 3 mm 检查拒绝。这两帧在实机分支取的最后 250 帧以外，与该分支 250/250 结果一致。保留门限。
+- 另取 `190909-SCqi3q` 静臂 90 周期，以同一方法去重，外置独立帧 68/68 复现当时的 XYZ 日志。18:49 姿态合成对照中新版静止 89/89、异常误放行 0/46。仅覆盖几何和单帧判据，未验证实机运动。
+- **跨摆位反例**　沿用[18:42 摆位](#sim-live-guard)的旧几何路径和观测判据，单独替换为 `feafd60` 检测器。静止通过 92/149，另 57 点无解。异常中 1/299 落窗，索引 291 沿基座 −X 平移 8 mm，测得 7.482 mm，置信度 0.511，同点静止为 0.111 mm。原先的 8 个反例均已拒绝。新反例仅比门限小 0.018 mm，应保留原保护和已知位移实测，不能当成新版单抓规划会执行此步的证据。
+- **复现记录**　本机 `outputs/task2-sim-jaw/session-20261220-p1/` 中 `latest.py`、`reject.py`、`field.py` 分别复现同图检测、两帧残差和跨摆位反例。输入为上节 `sync.json`、同名原始记录及隔离目录 `feafd60/` 下从该提交只读提取的两模块。根目录设 `W=$PWD/outputs/task2-sim-jaw/session-20261220-p1`、`O=$PWD/../kaola-winter/outputs/task2-so101-runs` 和 `PYTHONPATH=$PWD` 并导出，依次用相邻树 Python 运行 `"$W/latest.py" sync`、`"$W/latest.py" render`、`"$W/reject.py"`、`"$W/field.py"`。结果在 `sync-feafd60.json`、`render-feafd60.json`、`reject.log` 和 `field-feafd60.json`。后两份合成 JSON 沿用旧的字段名 `top` 或评分字段，实际检测器为新版。
 
 <a id="sim-live"></a>
 
