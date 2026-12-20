@@ -1395,6 +1395,49 @@ class M21Test(unittest.TestCase):
                 else:
                     self.fail("Static target never reached pregrasp")
 
+    def test_relax_hover_xy_is_per_pick_and_does_not_relax_pregrasp(self):
+        from task2_visual_servoing.scripts.run_task2_pick_stack import _arguments, _pick_machine
+
+        args = _arguments(["--pick-only", "--relax-hover-xy"])
+        self.assertTrue(args.relax_hover_xy)
+        self.assertFalse(_arguments(["--pick-only"]).relax_hover_xy)
+        for mode in ([], ["--m22-only"], ["--pick-only", "--track-only"], ["--pick-only", "--dry-run"],
+                     ["--pick-only", "--observe-samples", "10", "--motion-log", "unused.jsonl"]):
+            with self.subTest(mode=mode), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                _arguments([*mode, "--relax-hover-xy"])
+
+        q = self.pose((230., -20., 105.))
+        tcp = self.kin.forward_tcp(q)[:3, 3]
+        rotation = self.kin.forward_tool(q)
+        yaw = np.degrees(np.arctan2(-rotation[0, 1], rotation[1, 1])) % 90.
+        obs = replace(self.observe(q, np.r_[tcp[:2], 40.]), base_yaw_deg=yaw, orientation_valid=True,
+                      velocity_valid=True, target_speed_mm_s=0., s_dot_ext=np.zeros(2))
+        for relax, offset, expected in ((True, 2.5, State.IBVS_DESCENT), (True, 2.51, State.IBVS_TRACK),
+                                        (False, 2.3, State.IBVS_TRACK), (False, 2., State.IBVS_DESCENT)):
+            machine = _pick_machine(self.cfg, self.kin, self.kin.bounds, False, table_z_mm=0.,
+                                    relax_hover_xy=relax)
+            machine.state = State.IBVS_TRACK
+            cube = np.r_[tcp[0] + offset, tcp[1], 40.]
+
+            def step(t, pose):
+                ext = ExternalCubeEstimate(cube, 40., 1700, .98, .98, (320, 240, 45, 45), t)
+                return machine.step(t, pose, np.zeros(5), replace(obs, center_base_mm=cube, timestamp_s=t), ext)
+
+            for i in range(14):
+                step(1. + i * .05, q)
+                if i < 12:
+                    self.assertEqual(machine.state, State.IBVS_TRACK)
+            self.assertEqual(machine.state, expected)
+            if relax and expected == State.IBVS_DESCENT:
+                # 预抓位仍有 2.5 mm 偏心，即使测速、姿态及高度都合格也不能开始下探。
+                pre = self.pose((tcp[0], tcp[1], 65.))
+                machine._descent_z = 65.
+                for i in range(10):
+                    self.assertEqual(step(1.7 + i * .05, pre).kind, ActionType.STREAM_JOINTS)
+                    self.assertEqual(machine.state, State.IBVS_DESCENT)
+                self.assertIsNone(machine._stable_since)
+        self.assertEqual(self.cfg["state_machine"]["settle_xy_mm"], 2.)
+
     def test_table_pick_keeps_z_fixed_but_tracks_xy_and_yaw(self):
         from task2_visual_servoing.scripts.run_task2_pick_stack import _pick_machine
 

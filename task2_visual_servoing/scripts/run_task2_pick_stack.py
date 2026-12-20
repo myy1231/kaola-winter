@@ -54,6 +54,7 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
     for key, help_text in (
         ("dry-run", "Offline IK and clearance preflight"),
         ("track-only", "Track at hover without initiating grasp or release"),
+        ("relax-hover-xy", "Pick only: allow an extra 0.5 mm XY error to start descent for this run"),
         ("disable-hand-guard", "Disable RGB-D hand intrusion detection (only with --dry-run or --pick-only)"),
         ("no-yolo-gate", "Disable wrist YOLO-Seg semantic gate and fall back to HSV + polygon + workspace filtering"),
         ("show", "Show live overlay, Esc/Q to stop"),
@@ -74,6 +75,9 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--sdk-path")
     parser.add_argument("--config", type=Path)
     args = parser.parse_args(argv)
+    if args.relax_hover_xy and (not args.pick_only or args.track_only or args.observe_samples is not None
+                                or args.dry_run):
+        parser.error("--relax-hover-xy requires a live --pick-only grasp")
     if args.compare_frames:
         if not args.observe_samples or args.observe_samples < 8 or args.observe_samples % 4:
             parser.error("--compare-frames requires --observe-samples divisible by four, at least 8")
@@ -97,15 +101,19 @@ def _pick_table_z_mm(cfg: dict, report: PlaneCheck | None) -> float:
 
 
 def _pick_machine(cfg: dict, kin: SO101Kinematics, bounds: Bounds, track_only: bool,
-                  poll_fn: Callable[[], None] | None = None, table_z_mm: float | None = None) -> M21StateMachine:
+                  poll_fn: Callable[[], None] | None = None, table_z_mm: float | None = None,
+                  relax_hover_xy: bool = False) -> M21StateMachine:
     stack = cfg["m22_stack"]
     # 已知平放在桌面，只固定几何高度。XY 和偏航仍来自实时观测，外置保护始终启用。
     top = None if table_z_mm is None else table_z_mm + stack["cube_edge_mm"]
-    return M21StateMachine(
+    machine = M21StateMachine(
         cfg, kin, StackedIBVSController(cfg, kin, bounds), track_only,
         fixed_top_z_mm=top, require_external=True,
         grasp_tilt_deg=stack["pick_grasp_tilt_deg"],
         grasp_tilt_fallbacks_deg=tuple(stack["pick_grasp_tilt_fallbacks_deg"]), poll_fn=poll_fn)
+    if relax_hover_xy:
+        machine.hover_settle_xy_mm += .5
+    return machine
 
 
 def _stack_controller(cfg: dict, kin: SO101Kinematics, bounds: Bounds,
@@ -432,7 +440,8 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             last_plan_sample = now
 
     table_z = getattr(live, "pick_table_z_mm", None)
-    machine = _pick_machine(cfg, kin, live.bounds, live.args.track_only, poll_planning, table_z)
+    relax_hover_xy = getattr(live.args, "relax_hover_xy", False)
+    machine = _pick_machine(cfg, kin, live.bounds, live.args.track_only, poll_planning, table_z, relax_hover_xy)
     if isinstance(getattr(gemini, "roi", None), np.ndarray):
         camera = cfg["gemini305"]
         dilation = camera["robot_mask_dilate_px"]
@@ -462,6 +471,12 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
     observe_samples = getattr(live.args, "observe_samples", None)
     compare = getattr(live.args, "compare_frames", False)
     log = getattr(live, "motion_log", None)
+    if relax_hover_xy:
+        print(f"M2.1 本轮悬停对中 ≤{machine.hover_settle_xy_mm:g} mm，预抓仍 ≤{settings['settle_xy_mm']:g} mm",
+              flush=True)
+        if log is not None:
+            log({"event": "pick_hover_tolerance", "hover_settle_xy_mm": machine.hover_settle_xy_mm,
+                 "settle_xy_mm": settings["settle_xy_mm"]})
 
     def observe(timeout: float = .01, *, show: bool = True) -> tuple:
         nonlocal obs, recovery_source, sample_id, timing

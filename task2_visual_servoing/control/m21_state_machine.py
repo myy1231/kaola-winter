@@ -68,6 +68,8 @@ class M21StateMachine:
                  poll_fn: Callable[[], None] | None = None):
         """绑定运动学与控制器，可指定 base 顶面 Z（mm）或仅跟踪模式。"""
         self.cfg = cfg["state_machine"]
+        # 仅悬停切入缓降可做单轮对照，预抓到位始终读取原 settle_xy_mm。
+        self.hover_settle_xy_mm = self.cfg["settle_xy_mm"]
         self._min_external_z_mm = float(cfg["geometry"]["table_z_mm"]) + 10.0
         self._max_external_z_mm = float(cfg.get("gemini305", {}).get("max_cube_top_z_mm", 115.0))
         self.kin = kin
@@ -636,7 +638,7 @@ class M21StateMachine:
             not self.track_only and not obs.partial_occlusion and obs.orientation_valid
             and obs.velocity_valid and obs.target_speed_mm_s <= cfg["settle_speed_mm_s"]
             and (not self.require_external or ext is not None)
-            and error <= cfg["settle_xy_mm"] and height_error < 1.5
+            and error <= self.hover_settle_xy_mm and height_error < 1.5
             and abs(self.controller.roll_error(q, obs)) <= 3.0
             and self.kin.workspace_signed_margin_mm(obs.center_base_mm[:2]) >= cfg["min_grasp_margin_mm"]
         )

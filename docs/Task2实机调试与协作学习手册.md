@@ -6,6 +6,8 @@
 >
 > **当前入口**　空爪先到[观察位 1](#observation-1)，每轮[实测桌面](#pick-table)。[低位单肩起身](#low-start)和[末段反馈](#plunge-feedback)只通过离线回归，须独立受监护验收。
 >
+> **单次对照**　[单抓悬停对中 2.5 mm](#hover-xy-trial)须显式指定，预抓仍为 2 mm，未实机验证。
+>
 > **22:22–22:23 更新**　[远伸悬停排查](#hover-pitch-limit)已完成离线对照，后续[低位启动](#low-start)因关节差超限拒绝。现场先核对空爪起姿与净空。
 >
 > **2026-12-20 交接**　[启动测深、运动双 RGB](#pick-rgb-status)及 `20:55` FIFO 排空与下探守卫已在 `213912` 实机验证通过（`pick_plunge_guard 94/94 ok=True`）；`21:39` 第 43 步远伸肩轴预紧余量不足与饱和代偿死锁已离线修复并加固分方向原始 tick 包络，待受监护复测单抓闭爪、已知位移拦截与持物切回同步 RGB-D。
@@ -22,7 +24,7 @@
 
 - [第 0 章：全局地图与四步渐进式真机开跑](#第-0-章全局地图与四步渐进式真机开跑)
   - [空爪启动与第一观察位](#observation-1) · [低位条件](#low-start) · [每轮桌高与容差](#pick-table)
-  - [首拍超时、回抬与远伸悬停](#hover-pitch-limit)
+  - [首拍超时、回抬与远伸悬停](#hover-pitch-limit) · [临时放宽对中](#hover-xy-trial)
   - [双 RGB 取流、移位与联动切换验收](#pick-rgb-status) · [WSLg 窗口自检](#wslg-show) · [从臂串口](#wsl-serial)
 - [第 1 章（详讲）：M2.1 腕部 IBVS 闭环伺服与调参实战](#第-1-章详讲m21-腕部-ibvs-闭环伺服与调参实战)
 - [第 2 章（详讲）：状态机门限、遮挡判定与盲区下探抓取](#第-2-章详讲状态机门限遮挡判定与盲区下探抓取)
@@ -94,6 +96,10 @@ flowchart TD
 <a id="hover-pitch-limit"></a>
 
 **首拍超时与悬停掉高**　`wrist observation expired before stream write` 后先查下一条 `pick_stream.sent`。恢复后若有 `Below hover floor source=None`，核对实测 TCP Z、F4 目标是否持续顶限、F2 预紧和腕部 XY 误差。[22:22 实录](Task2视觉伺服与深度感知规划.md#hover-pitch-limit)里两种保护先后出现。确认空爪起姿、净空、机位及设备独占后，先受监护做 `pick --track-only`，检查实测高度误差 <1.5 mm、XY ≤2 mm、偏航误差 ≤3° 能否持续 0.6 s。该模式不会进入缓降。若反复回抬、持续失配或路径规划拒绝，停止并保留日志。
+
+<a id="hover-xy-trial"></a>
+
+**临时放宽悬停对中**　确认起姿、净空、机位及跟踪通过后，受监护单抓对照用 `scripts/task2-so101-save pick --sync-frames --relax-hover-xy`。本次进入缓降的 XY 容差从 2.0 加到 2.5 mm，连续稳定时间仍为 0.6 s。预抓仍须对中到 2.0 mm 内。下一轮去掉该参数即恢复默认。仅单抓可用，禁止与只读、仅跟踪或联动混用。对比[日志项](Task2腕部时序与缓降对照.md#hover-xy-trial)和首次缓降前后误差。低位启动或路径拒绝时该选项无效。
 
 <a id="pick-rgb-status"></a>
 
