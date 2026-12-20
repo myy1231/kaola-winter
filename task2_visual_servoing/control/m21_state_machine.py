@@ -65,6 +65,7 @@ class M21StateMachine:
                  track_only: bool = False, fixed_top_z_mm: float | None = None,
                  *, require_external: bool | None = None, grasp_tilt_deg: float | None = None,
                  grasp_tilt_fallbacks_deg: tuple[float, ...] = (),
+                 check_plunge_shift: bool = True,
                  poll_fn: Callable[[], None] | None = None):
         """绑定运动学与控制器，可指定 base 顶面 Z（mm）或仅跟踪模式。"""
         self.cfg = cfg["state_machine"]
@@ -77,6 +78,7 @@ class M21StateMachine:
         self.track_only = track_only
         self.fixed_z = fixed_top_z_mm
         self.require_external = fixed_top_z_mm is None if require_external is None else require_external
+        self.check_plunge_shift = check_plunge_shift
         self.nominal_dt = 1.0 / cfg["ibvs"]["control_hz"]
         self.state = State.ACQUIRE_HOVER
         self.z_top_mm = fixed_top_z_mm
@@ -293,13 +295,15 @@ class M21StateMachine:
                                    ext: ExternalCubeEstimate | None) -> bool:
         """检查盲区下探能否继续，输入单调时间（s）、五轴角度（deg）和两路观测。
 
-        先验证 open_tcp 是否留在锁定的 base XY 通道（mm），再用新鲜 Gemini
-        观测确认目标未移位。固定高度且无需外置观测时沿用腕部门限。
+        始终复核锁定的 base XY 通道（mm）。外置移位检查可在末段单独关闭，
+        相机在线与帧龄由实机入口独立检查。无需外置观测时沿用腕部门限。
         """
         if not self.plunge_corridor_ok(q):
             return False
         if not self.require_external:
             return self.grasp_observation_ok(now, q, obs, ext)
+        if not self.check_plunge_shift:
+            return True
         external = self._external(now, ext)
         return (external is not None and self._descent_external is not None
                 and guarded_shift_mm(external, self._descent_external)

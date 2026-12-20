@@ -1162,7 +1162,9 @@ class M21Test(unittest.TestCase):
         self.assertTrue(any(r["event"] == "hold" and "8.00 mm" in r["reason"] for r in records))
 
     def test_descent_fault_identifies_drift_push_and_loss(self):
-        machine = M21StateMachine(self.cfg, self.kin, StackedIBVSController(self.cfg, self.kin))
+        from task2_visual_servoing.scripts.run_task2_pick_stack import _pick_machine
+        machine = _pick_machine(self.cfg, self.kin, self.kin.bounds, False)
+        self.assertFalse(machine.check_plunge_shift)  # 末段选项不得影响缓降双路移位检查。
         q = np.array([-48.48, 17.71, -20.75, 72.84, -112.92])
         point = np.array([273.28, 191.01, 37.])
         machine._descent_anchor = point[:2]
@@ -1478,6 +1480,10 @@ class M21Test(unittest.TestCase):
         machine._plunge_xy = self.kin.forward_tcp(q)[:2, 3]
         machine._descent_external = ext.center_xyz_base_mm
         moved = replace(ext, center_xyz_base_mm=ext.center_xyz_base_mm + [8., 0., 0.])
+        self.assertFalse(machine.check_plunge_shift)
+        self.assertTrue(machine.final_grasp_observation_ok(stamp, q, obs, None))
+        self.assertTrue(machine.final_grasp_observation_ok(stamp, q, obs, moved))
+        machine.check_plunge_shift = True
         self.assertTrue(machine.final_grasp_observation_ok(stamp, q, obs, ext))
         self.assertFalse(machine.final_grasp_observation_ok(stamp, q, obs, None))
         self.assertFalse(machine.final_grasp_observation_ok(stamp, q, obs, moved))
@@ -1503,10 +1509,16 @@ class M21Test(unittest.TestCase):
             self.assertEqual(load_config(config)["state_machine"]["blue_height_tol_mm"], 4.2)
             del cfg["state_machine"]["blue_height_tol_mm"]
             del cfg["state_machine"]["blue_on_table"]
+            cfg["state_machine"]["check_plunge_shift"] = "false"
+            config.write_text(json.dumps(cfg))
+            with self.assertRaisesRegex(ValueError, "check_plunge_shift"):
+                load_config(config)
+            del cfg["state_machine"]["check_plunge_shift"]
             config.write_text(json.dumps(cfg))
             legacy = load_config(config)
             self.assertFalse(legacy["state_machine"]["blue_on_table"])
             machine = _pick_machine(legacy, self.kin, self.kin.bounds, False)
+            self.assertTrue(machine.check_plunge_shift)
             self.assertIsNone(machine.fixed_z)
             self.assertTrue(machine.require_external)
         self.assertTrue(self.cfg["state_machine"]["blue_on_table"])

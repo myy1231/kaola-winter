@@ -1959,6 +1959,7 @@ class TestM22(unittest.TestCase):
         live = SimpleNamespace(arm=arm, bounds=self.kin.bounds, args=runner._arguments(["--pick-only"]),
                                poll=lambda: False)
         machine = runner._pick_machine(self.cfg, self.kin, live.bounds, False)
+        machine.check_plunge_shift = True  # 保留开启末段移位保护时的缓存复核回归。
         machine._plunge_xy = self.kin.forward_tcp(pose[:5])[:2, 3]
         target = np.r_[machine._plunge_xy, 40.]
         machine.z_top_mm = 40.

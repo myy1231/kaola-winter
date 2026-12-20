@@ -42,10 +42,12 @@ class PlungeBlindGuardTest(unittest.TestCase):
         state.sleep = lambda dt: setattr(state, "now", state.now + max(0.0, float(dt)))
         return state
 
-    def _setup_stack_plunge(self, clock):
+    def _setup_stack_plunge(self, clock, *, use_default=False):
         bus = EncoderBus(self.q_pregrasp, gripper_tick=self.cfg["gripper_ticks"]["open_tick"])
         arm = bus.arm(self.cfg, self.kin)
         machine = runner._pick_machine(self.cfg, self.kin, self.kin.bounds, False, None, self.table_z)
+        if not use_default:
+            machine.check_plunge_shift = True
         machine.state = PickState.FINAL_GRASP
         tcp = self.kin.forward_tcp(self.q_pregrasp)[:3, 3]
         final_z = machine.z_top_mm - machine.cfg["grasp_depth_mm"]
@@ -68,6 +70,41 @@ class PlungeBlindGuardTest(unittest.TestCase):
                                poll=lambda: False, holding_ok=lambda *_a: True,
                                pick_table_z_mm=self.table_z, motion_log=None)
         return clock, bus, arm, machine, action, gemini, wrist, live
+
+    def test_static_plunge_ignores_cube_but_keeps_frame_corridor_and_closure_checks(self):
+        for fault in ("missing", "shifted", "stale", "disconnect", "xy", "z"):
+            with self.subTest(fault=fault):
+                clock = self._clock()
+                _, bus, arm, machine, action, gemini, wrist, live = self._setup_stack_plunge(clock, use_default=True)
+                self.assertFalse(machine.check_plunge_shift)
+                shifted = ExternalCubeEstimate(self.cube_xyz + [12., 0., 0.], self.cube_xyz[2],
+                                               2100, None, .85, (429, 336, 46, 58), yaw_deg=self.yaw_deg)
+                gemini.get_latest_cube = lambda: None
+
+                def detection():
+                    image = SimpleNamespace(timestamp_s=clock.now - (.3 if fault == "stale" else 0.))
+                    cube = replace(shifted, timestamp_s=clock.now) if fault == "shifted" else None
+                    return cube, image
+
+                gemini.get_latest_detection = detection
+                gemini.has_fresh_detection_frame = lambda _t: fault != "disconnect"
+
+                def closure(*args, before_write_cancel, **kwargs):
+                    self.assertFalse(before_write_cancel())
+                    if fault in ("xy", "z"):
+                        bus.position["shoulder_pan" if fault == "xy" else "shoulder_lift"] += 24
+                        self.assertTrue(before_write_cancel())
+                        raise servo_bus.MotionCanceled("closure drift")
+                    return False, 1792, 0
+
+                with (patch.object(runner, "time", clock), patch.object(servo_bus, "time", clock),
+                      patch.object(runner, "_pick_machine", return_value=machine),
+                      patch.object(arm, "close_gripper_and_verify", side_effect=closure) as close,
+                      redirect_stdout(io.StringIO())):
+                    runner._run_pick(self.cfg, self.kin, live, gemini, wrist)
+                self.assertEqual(close.called, fault not in ("stale", "disconnect"))
+                self.assertEqual(machine.complete_action.call_args.kwargs.get("interrupted", False),
+                                 fault not in ("missing", "shifted"))
 
     def test_upright_stack_plunge_passes_fk_self_occlusion_when_stream_is_fresh(self):
         clock = self._clock()
