@@ -560,7 +560,8 @@ class SO101Kinematics:
 
     def topdown_ik(self, target_xyz_mm: np.ndarray, tilt_deg: float, target_yaw_deg: float | None,
                    *, tcp_mm: np.ndarray | None = None, bounds: Bounds | None = None,
-                   seed: np.ndarray | None = None, exact_yaw: bool = False) -> np.ndarray:
+                   seed: np.ndarray | None = None, exact_yaw: bool = False,
+                   single_roll_branch: bool = False) -> np.ndarray:
         """为悬停、恢复和下探求受限俯视 IK，返回五轴标定电机角（deg）。
 
         目标是 base 系 TCP 位置（mm）、俯角和可选平面偏航（deg）。TCP 偏置
@@ -581,9 +582,11 @@ class SO101Kinematics:
         start = np.clip(initial if seed is None else seed, low, high)
         # 方块边与夹爪对齐有 90° 等价解，从安全解中选更靠近种子的姿态。
         rolls = [None] if target_yaw_deg is None else [target_yaw_deg + delta for delta in (0, 90, -90, 180)]
-        if exact_yaw and target_yaw_deg is not None:
+        if (exact_yaw or single_roll_branch) and target_yaw_deg is not None:
             seed_yaw = self.tool_yaw_deg(start)
             rolls.sort(key=lambda value: abs((value-seed_yaw+180.) % 360.-180.))
+            if single_roll_branch:
+                rolls = [rolls[0]]
         solutions = []
         for yaw in rolls:
             closing = None

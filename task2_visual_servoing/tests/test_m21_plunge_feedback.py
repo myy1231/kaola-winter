@@ -193,6 +193,36 @@ class PlungeFeedbackTest(unittest.TestCase):
         for row in self.moves():
             self.assertLessEqual(max(abs(np.array(row["sent"]) - row["intended"])), 3.5)
 
+    def test_streaming_four_degree_gravity_preload_neither_collapses_nor_drops_at_closure(self):
+        # 复现 205521 实机流式末拍：肩轴带 -45 tick (-3.96°) 重力静差预紧，且真实 P 控制随 Goal 动态下垂。
+        self.arm._last_sent_q = self.previous.copy()
+        biases = (5, 45, 6, 6, -3)
+        history = []
+
+        def write(register, values, **kwargs):
+            EncoderBus.sync_write(self.bus, register, values, **kwargs)
+            if register == "Goal_Position" and JOINTS[1] in values:
+                history.append(dict(self.bus.goal))
+                ref = history[-2] if len(history) >= 2 else history[-1]
+                for name, bias in zip(JOINTS, biases, strict=True):
+                    self.bus.position[name] = ref[name] + bias
+
+        for name, bias in zip(JOINTS, biases, strict=True):
+            self.bus.goal[name] = self.bus.position[name] - bias
+        self.bus.sync_write = write
+        self.plunge()
+        self.assertLess(max(e["plunge_xy_error_mm"] for e in self.moves()), 1.2)
+        self.assertEqual(self.events[-1]["event"], "smooth_done")
+        actual = self.arm.motor_snapshot()[0][:5]
+        for settle_row in (e for e in self.events if e["event"] == "smooth_settling"):
+            self.assertLessEqual(np.max(np.abs(np.array(settle_row["actual"][:5]) - settle_row["sent"])),
+                                 servo_bus.PLUNGE_PRELOAD_TOL_DEG)
+        self.assertTrue(self.arm._hold_settled_preload(self.path[-1], actual, self.kin.bounds, None))
+        # 下一次常规平滑运动消费掉本次下探预紧后，恢复默认 3.5° 门限。
+        lift_target = self.path[-1] + np.array([0., -4., -4., 0., 0.])
+        self.arm.move_smooth_to(lift_target, None, self.kin.bounds, fine=True)
+        self.assertEqual(self.arm._last_settled_tol_deg, servo_bus.PRELOAD_GOAL_TOL_DEG)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -404,6 +404,19 @@ def _fit_patch(mask: np.ndarray, ignored: np.ndarray, origin: np.ndarray, seed: 
     return xyz, yaw, overlap, rmse, visible, rotation, surface_median
 
 
+def _cube_visible_against_mask(hidden: np.ndarray, poly: np.ndarray, top: np.ndarray) -> bool:
+    u, v = np.rint(_sample_perimeter(poly)).astype(int).T
+    if np.any((u < 0) | (v < 0) | (u >= hidden.shape[1]) | (v >= hidden.shape[0])):
+        return False
+    near = cv2.dilate(hidden.astype(np.uint8), np.ones((3, 3), np.uint8))
+    if np.mean(near[v, u] == 0) < .4:
+        return False
+    # 仅剩立面时，75% 高分位不再能代表顶面。保留足够顶面用于内缩测深。
+    face = np.zeros(hidden.shape, np.uint8)
+    cv2.fillConvexPoly(face, np.rint(top).astype(np.int32), 1)
+    return np.count_nonzero(face & ~hidden) >= .4 * max(1, np.count_nonzero(face))
+
+
 def pick_target_visible(q_deg: np.ndarray, top_xyz_mm: np.ndarray, yaw_deg: float, *,
                         kin: SO101Kinematics, K: np.ndarray, dist: np.ndarray, T: np.ndarray,
                         roi: np.ndarray, edge_mm: float, dilate_px: int) -> bool:
@@ -411,17 +424,19 @@ def pick_target_visible(q_deg: np.ndarray, top_xyz_mm: np.ndarray, yaw_deg: floa
     robot = project_robot_exclusion_mask(roi.shape, K, dist, T, kin, q_deg,
                                          open_gripper=True, dilate_px=dilate_px)
     poly, top = project_cube_silhouette(top_xyz_mm, yaw_deg, K, dist, T, cube_edge_mm=edge_mm)
-    u, v = np.rint(_sample_perimeter(poly)).astype(int).T
-    if np.any((u < 0) | (v < 0) | (u >= roi.shape[1]) | (v >= roi.shape[0])):
+    return _cube_visible_against_mask((robot != 0) | (roi == 0), poly, top)
+
+
+def pick_target_self_occluded(q_deg: np.ndarray, top_xyz_mm: np.ndarray, yaw_deg: float, *,
+                              kin: SO101Kinematics, K: np.ndarray, dist: np.ndarray, T: np.ndarray,
+                              roi: np.ndarray, edge_mm: float, dilate_px: int) -> bool:
+    """仅当目标本身在画面与工作区 ROI 内可见、且确因当前张爪 FK 遮罩覆盖才不可见时返回 True。"""
+    poly, top = project_cube_silhouette(top_xyz_mm, yaw_deg, K, dist, T, cube_edge_mm=edge_mm)
+    if not _cube_visible_against_mask(roi == 0, poly, top):
         return False
-    hidden = (robot != 0) | (roi == 0)
-    near = cv2.dilate(hidden.astype(np.uint8), np.ones((3, 3), np.uint8))
-    if np.mean(near[v, u] == 0) < .4:
-        return False
-    # 仅剩立面时，75% 高分位不再能代表顶面。保留足够顶面用于内缩测深。
-    face = np.zeros(roi.shape, np.uint8)
-    cv2.fillConvexPoly(face, np.rint(top).astype(np.int32), 1)
-    return np.count_nonzero(face & ~hidden) >= .4 * max(1, np.count_nonzero(face))
+    robot = project_robot_exclusion_mask(roi.shape, K, dist, T, kin, q_deg,
+                                         open_gripper=True, dilate_px=dilate_px)
+    return not _cube_visible_against_mask((robot != 0) | (roi == 0), poly, top)
 
 
 def fit_pick_patch(component: np.ndarray, unknown: np.ndarray, bbox: tuple[int, int, int, int],
@@ -474,52 +489,83 @@ def detect_blue_cube_from_rgb(rgb_bgr: np.ndarray, K: np.ndarray, dist: np.ndarr
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
     mask[unknown] = 0
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not contours:
+    candidates = sorted((c for c in contours if cv2.contourArea(c) >= 64), key=cv2.contourArea, reverse=True)
+    if not candidates:
         return None
-    contour = max(contours, key=cv2.contourArea)
-    area = cv2.contourArea(contour)
-    # 蓝爪的遮罩外可能残留小色块。若另有面积相近的候选，禁止在两者间跳转。
-    if area < 64 or any(c is not contour and cv2.contourArea(c) >= .5 * area for c in contours):
-        return None
-    bbox = cv2.boundingRect(contour)
-    x, y, w, h = bbox
-    pixel = np.array([[[x + (w-1)/2, y + (h-1)/2]]])
-    uv = cv2.undistortPoints(pixel, K, dist)[0, 0]
-    ray = T_base_ext[:3, :3] @ np.r_[uv, 1.]
+    near_ignore = (cv2.dilate((ignore_mask != 0).astype(np.uint8), np.ones((5, 5), np.uint8)) != 0
+                   if ignore_mask is not None else None)
     origin = T_base_ext[:3, 3]
-    if abs(ray[2]) < 1e-8:
+    frame_limit = np.array(roi_mask.shape[::-1]) - 1
+    valid_estimates: list[tuple[ExternalCubeEstimate, float]] = []
+    unattached_non_cube_areas: list[float] = []
+    # 蓝色从臂遮罩边缘可能漏出细长色条。贴靠机器人遮罩的非立方体漏边允许剔除；
+    # 遍历全部 >=64 px 连通域，独立于遮罩的大面积未知蓝块或多个合法方块一律按歧义拒绝。
+    for contour in candidates:
+        area = float(cv2.contourArea(contour))
+        bbox = cv2.boundingRect(contour)
+        x, y, w, h = bbox
+        component = np.zeros_like(mask)
+        cv2.drawContours(component, [contour], 0, 255, -1)
+        touches_robot = bool(near_ignore is not None and np.any((component != 0) & near_ignore))
+        pixel = np.array([[[x + (w-1)/2, y + (h-1)/2]]])
+        uv = cv2.undistortPoints(pixel, K, dist)[0, 0]
+        ray = T_base_ext[:3, :3] @ np.r_[uv, 1.]
+        if abs(ray[2]) < 1e-8:
+            if not touches_robot:
+                unattached_non_cube_areas.append(area)
+            continue
+        distance = (table_z_mm + cube_edge_mm/2 - origin[2]) / ray[2]
+        if not (np.isfinite(distance) and distance > 0):
+            if not touches_robot:
+                unattached_non_cube_areas.append(area)
+            continue
+        seed = origin + distance * ray
+        seed[2] = table_z_mm + cube_edge_mm
+        fit = fit_pick_patch(component, unknown, bbox, seed, None, K, dist, T_base_ext, cube_edge_mm)
+        if fit is None or not _in_workspace(fit.center_xyz_base_mm[None, :2], workspace_xy_mm)[0]:
+            if not touches_robot:
+                unattached_non_cube_areas.append(area)
+            continue
+        # 用原掩膜复核顶面和整个可见投影，防止填外轮廓掩盖大块内部缺失。
+        xyz = fit.center_xyz_base_mm
+        poly, top = project_cube_silhouette(xyz, fit.yaw_deg, K, dist, T_base_ext, cube_edge_mm=cube_edge_mm)
+        if np.any(poly < 0.) or np.any(poly >= frame_limit):
+            if not touches_robot:
+                unattached_non_cube_areas.append(area)
+            continue
+        face = np.zeros_like(mask)
+        cv2.fillConvexPoly(face, np.rint(top).astype(np.int32), 1)
+        if np.count_nonzero(face & mask) < .4 * max(1, np.count_nonzero(face)):
+            if not touches_robot:
+                unattached_non_cube_areas.append(area)
+            continue
+        cv2.fillConvexPoly(face, np.rint(poly).astype(np.int32), 1)
+        if np.count_nonzero(face & mask) < .76 * max(1, np.count_nonzero(face & ~unknown)):
+            if not touches_robot:
+                unattached_non_cube_areas.append(area)
+            continue
+        # 锚点、当前帧各预留横纵半像素的量化误差。用局部投影最不敏感方向换算为
+        # mm，交给守卫加在位移上。此余量不涵盖标定偏差、误分割或物块离桌。
+        center = xyz - np.array([0., 0., cube_edge_mm/2])
+        pixels = _project(center + np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]), K, dist, T_base_ext)
+        scale = np.linalg.svd(pixels[1:] - pixels[0], compute_uv=False)[-1]
+        if not scale > 1e-8:
+            if not touches_robot:
+                unattached_non_cube_areas.append(area)
+            continue
+        valid_estimates.append((
+            ExternalCubeEstimate(xyz, fit.top_z_mm, int(area), None, fit.confidence, bbox,
+                                 yaw_deg=fit.yaw_deg, shift_margin_mm=float(np.sqrt(2.) / scale)),
+            area,
+        ))
+        if len(valid_estimates) > 1:
+            return None
+    if len(valid_estimates) != 1:
         return None
-    distance = (table_z_mm + cube_edge_mm/2 - origin[2]) / ray[2]
-    if not (np.isfinite(distance) and distance > 0):
+    chosen, chosen_area = valid_estimates[0]
+    if any(other_area >= .5 * chosen_area for other_area in unattached_non_cube_areas):
         return None
-    seed = origin + distance * ray
-    seed[2] = table_z_mm + cube_edge_mm
-    component = np.zeros_like(mask)
-    cv2.drawContours(component, [contour], 0, 255, -1)
-    fit = fit_pick_patch(component, unknown, bbox, seed, None, K, dist, T_base_ext, cube_edge_mm)
-    if fit is None or not _in_workspace(fit.center_xyz_base_mm[None, :2], workspace_xy_mm)[0]:
-        return None
-    # 用原掩膜复核顶面和整个可见投影，防止填外轮廓掩盖大块内部缺失。
-    xyz = fit.center_xyz_base_mm
-    poly, top = project_cube_silhouette(xyz, fit.yaw_deg, K, dist, T_base_ext, cube_edge_mm=cube_edge_mm)
-    if np.any(poly < 0.) or np.any(poly >= np.array(roi_mask.shape[::-1]) - 1):
-        return None
-    face = np.zeros_like(mask)
-    cv2.fillConvexPoly(face, np.rint(top).astype(np.int32), 1)
-    if np.count_nonzero(face & mask) < .4 * max(1, np.count_nonzero(face)):
-        return None
-    cv2.fillConvexPoly(face, np.rint(poly).astype(np.int32), 1)
-    if np.count_nonzero(face & mask) < .76 * max(1, np.count_nonzero(face & ~unknown)):
-        return None
-    # 锚点、当前帧各预留横纵半像素的量化误差。用局部投影最不敏感方向换算为
-    # mm，交给守卫加在位移上。此余量不涵盖标定偏差、误分割或物块离桌。
-    center = xyz - np.array([0., 0., cube_edge_mm/2])
-    pixels = _project(center + np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]), K, dist, T_base_ext)
-    scale = np.linalg.svd(pixels[1:] - pixels[0], compute_uv=False)[-1]
-    if not scale > 1e-8:
-        return None
-    return ExternalCubeEstimate(xyz, fit.top_z_mm, int(area), None, fit.confidence, bbox,
-                                yaw_deg=fit.yaw_deg, shift_margin_mm=float(np.sqrt(2.) / scale))
+    return chosen
 
 
 def fit_cube_pose_rgbd(rgb_bgr: np.ndarray, depth_corr_mm: np.ndarray, K: np.ndarray,

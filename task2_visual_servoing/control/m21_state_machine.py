@@ -92,6 +92,8 @@ class M21StateMachine:
         self._last_descent_velocity_s = None
         self._plunge_xy = None
         self._grasp_tries = 0
+        self._plunge_interrupts = 0
+        self.max_plunge_interrupts = max(1, int(self.cfg.get("max_plunge_interrupts", 3)))
         self._pending = None
         self._search_done = False
         self._verify_retreat = False
@@ -107,6 +109,7 @@ class M21StateMachine:
         self._lift_path: tuple[np.ndarray, ...] = ()
         self.poll_fn = poll_fn
         self.plunge_visible: Callable[[np.ndarray, np.ndarray, float], bool] | None = None
+        self.target_self_occluded: Callable[[np.ndarray, np.ndarray, float], bool] | None = None
 
     def _poll(self) -> None:
         if self.poll_fn is not None:
@@ -137,8 +140,14 @@ class M21StateMachine:
         self._last_step = now_s
         if action.kind == ActionType.EXECUTE_GRASP:
             if interrupted:
-                self._transition(State.IBVS_TRACK, now_s, reason or "Final plunge interrupted")
+                self._plunge_interrupts += 1
+                if not self.track_only and self._plunge_interrupts >= self.max_plunge_interrupts:
+                    self._abort(now_s, f"Final plunge interrupted {self._plunge_interrupts} times: "
+                                       f"{reason or 'Final plunge interrupted'}")
+                else:
+                    self._transition(State.IBVS_TRACK, now_s, reason or "Final plunge interrupted")
             elif success:
+                self._plunge_interrupts = 0
                 self._transition(State.DONE, now_s, "Grasp verified and lifted")
             elif self._grasp_tries < self.cfg["max_grasp_retries"]:
                 self._grasp_tries += 1
@@ -261,6 +270,23 @@ class M21StateMachine:
             return f"wrist speed {obs.target_speed_mm_s:.2f} mm/s (limit {cfg['push_speed_mm_s']:g})"
         return None
 
+    def plunge_corridor_ok(self, q: np.ndarray) -> bool:
+        """检查实测 open_tcp 是否保持在锁定的 base XY 下探通道内。"""
+        if self.state != State.FINAL_GRASP or self._plunge_xy is None:
+            return False
+        tcp = self.kin.forward_tcp(q)[:3, 3]
+        return bool(np.linalg.norm(tcp[:2] - self._plunge_xy) <= self.cfg["max_descent_error_mm"])
+
+    def is_plunge_self_occluded(self, q: np.ndarray) -> bool:
+        """仅在具备正向 FK 自遮挡判定器且确认目标因机器人自身遮罩不可见时返回 True。"""
+        if (self.state != State.FINAL_GRASP or self.target_self_occluded is None
+                or self._descent_external is None or self.last_grasp_yaw_deg is None):
+            return False
+        target = self._descent_external
+        if self.fixed_z is not None:
+            target = np.r_[target[:2], self.fixed_z]
+        return bool(self.target_self_occluded(q, target, self.last_grasp_yaw_deg))
+
     def final_grasp_observation_ok(self, now: float, q: np.ndarray, obs: WristObservation | None,
                                    ext: ExternalCubeEstimate | None) -> bool:
         """检查盲区下探能否继续，输入单调时间（s）、五轴角度（deg）和两路观测。
@@ -268,10 +294,7 @@ class M21StateMachine:
         先验证 open_tcp 是否留在锁定的 base XY 通道（mm），再用新鲜 Gemini
         观测确认目标未移位。固定高度且无需外置观测时沿用腕部门限。
         """
-        if self.state != State.FINAL_GRASP or self._plunge_xy is None:
-            return False
-        tcp = self.kin.forward_tcp(q)[:3, 3]
-        if np.linalg.norm(tcp[:2] - self._plunge_xy) > self.cfg["max_descent_error_mm"]:
+        if not self.plunge_corridor_ok(q):
             return False
         if not self.require_external:
             return self.grasp_observation_ok(now, q, obs, ext)
@@ -305,35 +328,50 @@ class M21StateMachine:
         if visibility_target is not None and self.fixed_z is not None:
             visibility_target = np.r_[visibility_target[:2], self.fixed_z]
         segments = max(4, int(np.ceil((tcp[2] - final_z) / 6.0)))
-        for tilt in (self.grasp_tilt_deg, *self.grasp_tilt_fallbacks_deg):
-            self._poll()
-            path = []
-            prev = q
-            try:
-                for t in np.linspace(0, 1, segments + 1)[1:]:
-                    self._poll()
-                    goal = self.kin.topdown_ik(
-                        np.r_[tcp[:2], tcp[2] + t * (final_z - tcp[2])],
-                        start_tilt + t * (tilt - start_tilt), yaw_deg, bounds=bounds, seed=prev)
-                    # 正方形的 90° 等价解不等于夹爪能在贴近物块时切换抓取方向。
-                    if abs(goal[4] - prev[4]) >= 45.:
-                        raise ValueError("Wrist roll branch change during plunge")
-                    if (self.plunge_visible is not None and visibility_target is not None
-                            and not self.plunge_visible(goal, visibility_target, yaw_deg)):
-                        raise ValueError("Gemini view obstructed during plunge")
-                    self.kin.check_step_safety(prev, goal, bounds=bounds,
-                                               max_step_deg=float(max(abs(goal - prev))))
-                    path.append(goal)
-                    prev = goal
-                lift_path = self._plan_closed_lift(prev, tilt, yaw_deg, final_z)
-            except ValueError:
-                continue
-            self._lift_path = lift_path
-            self.last_grasp_tilt_deg = float(tilt)
-            self.last_grasp_yaw_deg = float(yaw_deg)
-            self.last_grasp_q_deg = prev.copy()
-            self.last_grasp_top_z_mm = float(final_z + self.cfg["grasp_depth_mm"])
-            return tuple(path)
+        candidates = (self.grasp_tilt_deg, *self.grasp_tilt_fallbacks_deg)
+        has_vis = self.plunge_visible is not None and visibility_target is not None
+        passes = ((True, True), (True, False), (False, True), (False, False)) if has_vis else ((False, True), (False, False))
+        for check_vis, fast_screen in passes:
+            for tilt in candidates:
+                self._poll()
+                if fast_screen:
+                    # 先做终点可达与可见性快筛，跳过注定失败的俯角，避免在 8 段细分上耗费数秒。
+                    try:
+                        end_goal = self.kin.topdown_ik(
+                            np.r_[tcp[:2], final_z], tilt, yaw_deg, bounds=bounds, seed=q,
+                            single_roll_branch=True)
+                    except ValueError:
+                        continue
+                    if abs(end_goal[4] - q[4]) >= 45.:
+                        continue
+                    if check_vis and not self.plunge_visible(end_goal, visibility_target, yaw_deg):
+                        continue
+                path = []
+                prev = q
+                try:
+                    for t in np.linspace(0, 1, segments + 1)[1:]:
+                        self._poll()
+                        goal = self.kin.topdown_ik(
+                            np.r_[tcp[:2], tcp[2] + t * (final_z - tcp[2])],
+                            start_tilt + t * (tilt - start_tilt), yaw_deg, bounds=bounds, seed=prev)
+                        # 正方形的 90° 等价解不等于夹爪能在贴近物块时切换抓取方向。
+                        if abs(goal[4] - prev[4]) >= 45.:
+                            raise ValueError("Wrist roll branch change during plunge")
+                        if check_vis and not self.plunge_visible(goal, visibility_target, yaw_deg):
+                            raise ValueError("Gemini view obstructed during plunge")
+                        self.kin.check_step_safety(prev, goal, bounds=bounds,
+                                                   max_step_deg=float(max(abs(goal - prev))))
+                        path.append(goal)
+                        prev = goal
+                    lift_path = self._plan_closed_lift(prev, tilt, yaw_deg, final_z)
+                except ValueError:
+                    continue
+                self._lift_path = lift_path
+                self.last_grasp_tilt_deg = float(tilt)
+                self.last_grasp_yaw_deg = float(yaw_deg)
+                self.last_grasp_q_deg = prev.copy()
+                self.last_grasp_top_z_mm = float(final_z + self.cfg["grasp_depth_mm"])
+                return tuple(path)
         raise ValueError("No safe grasp tilt for both plunge and lift")
 
     def _plan_closed_lift(self, grasp: np.ndarray, grasp_tilt: float, yaw_deg: float,

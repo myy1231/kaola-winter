@@ -2,6 +2,7 @@
 
 ## 当前摘要与记录导航
 
+- **12 月 20 日 21:35**　排查 `205521-rCYrLX` 末段前外置观测消失与反复回抬，接入 [Orbbec FIFO 积压排空、流式 3.96° 重力预紧承接、遮罩边缘漏色几何过滤与正向 FK 自遮挡盲区守卫](#plunge-feedback)。`205521` 外置彩色 `236/236` 帧离线重放通过（抖动 P95 `0.491 mm`，加余量位移最大 `2.260 mm`），待实机复测。
 - **12 月 20 日 20:51**　[从臂 USB/IP 断线与恢复](#serial-exclusion)已完成只读核验。启动最多恢复一次，运动中不重连。
 - **生效基线（2026-12-20）**：默认启用 `56 ms` 腕部延迟补偿、三帧联合测速 + 暂停复核（`descent_speed_review`）、逐像素去重与全帧 64-bit CRC32 双层冻结防护、Linux 串口设备互斥锁及 YOLO CUDA Graph 加速（静臂实测 `19.46 → 28.93 Hz`，组合同步巡检与后台叠加待实机复测）。
 - **12 月 20 日晚**　[静止蓝块缓降](#gemini-pick)两轮到预抓位。19:33 横偏 5.055 mm 未闭爪。[末段反馈](#plunge-feedback)与低位起身已离线回归，未实机复测。
@@ -31,7 +32,7 @@
 
 主入口的 `EXECUTE_GRASP.target_xy_mm` 为锁定的基座 XY，`move_smooth_to` 新增可选 `plunge_xy_mm`（mm）、`max_step_deg`（仅收紧）和 `shoulder_lift_start`（首写前核验）。旧调用不传时不启用这些行为。仿真树未改。
 
-查看 `label="M2.1 plunge"` 的 `smooth_start` 和 `smooth_moving`。前者的 `origin` 取实测，后者新增 `plunge_xy_error_mm`（距锁定线）、`plunge_z_error_mm`（实测减上一个物理参考点，负值表示偏低）与 `plunge_paused`。暂停时 `step` 可为 0 或重复，仍会发送受限纠偏，勿按步号去重。保持和首次闭爪前再次读反馈并复核同一截止时间。低位 `M2.1 Shoulder lift` 只应改变 F2 目标。旧日志缺少新字段，复现实录所需样本和独立回归见[规划](Task2视觉伺服与深度感知规划.md#pick-feedback)。
+查看 `label="M2.1 plunge"` 的 `smooth_start` 和 `smooth_moving`。前者的 `origin` 取实测，后者新增 `plunge_xy_error_mm`（距锁定线）、`plunge_z_error_mm`（实测减上一个物理参考点，负值表示偏低）与 `plunge_paused`。暂停时 `step` 可为 0 或重复，仍会发送受限纠偏，勿按步号去重。流式切入下探时按起始 `|sent - start|` 动态承接预紧上限（最高 `5.0°`，无起始预紧仍限 `3.5°`），到位微调、闭爪保持和紧随抬升沿用该容差后恢复 `3.5°`。`pick_plunge_guard` 新增 `ok`、`self_occluded` 与 `reason` 字段；连续 `3` 次下探守卫取消将终止本轮抓取并输出具体原因。低位 `M2.1 Shoulder lift` 只应改变 F2 目标。旧日志缺少新字段，复现实录所需样本和独立回归见[规划](Task2视觉伺服与深度感知规划.md#plunge-bobbing-fix)。
 
 <a id="rgb-guard"></a>
 
@@ -40,7 +41,7 @@
 - **接口**　主入口按 `state_machine.blue_on_table` 选择启动自检后的彩色管线。旧配置缺项和直接调用 `start()` 均保留同步 RGB-D。`pick_rgb=True` 禁止跳过裸桌自检。纯彩色时 `get_latest_frame()` 不提供深度帧对，`get_latest_detection()` 仍同锁返回估计和检测帧。此时 `DetectionFrame.depth_mm`、`ExternalCubeEstimate.valid_depth_ratio` 为 `None`。新增 `shift_margin_mm`（旧估计默认 0）。仿真树未集成，旧构造调用可继续使用。
 - **时间戳**　彩色帧用主机单调秒，取接收时刻和设备微秒时间加本次流最小观测时差的较早者，扣除相对排队延迟。无法确定首帧固定传输延迟。重复图像、倒序或非有限设备时钟、读帧失败、超龄及断档不续用检测。恢复 RGB-D 重置时钟和缓存，沿用同步对的接收时刻。假管线覆盖过期、丢持物、首轮平面失败和无深度取彩色。
 - **存档**　`pick_recording.gemini_mode` 为 `rgb` 或 `rgbd`，缺省按旧 RGB-D 检查。双 RGB 的 `pick_table` 记本轮桌高、中心、顶面及净空，省去 `height_tol_mm`。同步存图的外置 NPZ 只有 `bgr`、`robot_mask` 和 `timestamp_s`。末段 `pick_plunge_guard` 复用决策编号，记录每次检测帧、对应五轴角和队列状态。补检新增 `rgb_recovery`、`wrist_gate=gemini_rgb`，周期含 `gemini_shift_margin_mm`。联动切回记录 `stack_rgbd_ready.frame_s`。
-- **移位判据**　同一相机的原始位移另加 `√2 / σ_min` mm。σ_min 为物块中心高度处 XY 到像素投影局部雅可比的最小奇异值（px/mm）。按锚点与当前各横纵半像素估算，19:33 约加 1.44 mm，原始定位保持不变。余量仅覆盖局部量化估计，不能担保标定、遮挡、离桌或误分割误差。可见轮廓 IoU ≥0.76、边缘 RMSE ≤2 px、可见比例 ≥0.4，另核对实色顶面覆盖 ≥40%、未遮挡投影覆盖 ≥76%。第二候选面积达主候选一半即拒绝。
+- **移位判据**　同一相机的原始位移另加 `√2 / σ_min` mm。σ_min 为物块中心高度处 XY 到像素投影局部雅可比的最小奇异值（px/mm）。按锚点与当前各横纵半像素估算，19:33 约加 1.44 mm，原始定位保持不变。余量仅覆盖局部量化估计，不能担保标定、遮挡、离桌或误分割误差。可见轮廓 IoU ≥0.76、边缘 RMSE ≤2 px、可见比例 ≥0.4，另核对实色顶面覆盖 ≥40%、未遮挡投影覆盖 ≥76%。遍历全部 `>=64 px` 候选，贴靠机器人遮罩的非立方体漏条不触发歧义否决，多个合法立方体或远离遮罩的 `>=50%` 面积未知蓝块即拒绝。后台取流在帧龄超过 1.5 个帧周期时主动排空 Orbbec FIFO 队列并跳过准过期尾帧。
 - **复现**　在仓库根目录运行以下命令。两轮各 96 / 121 帧全部检出，相对各轮第一帧加余量的位移最大 2.297 / 2.409 mm，抖动 P95 与[原始对照](#pick-rgb-replay)一致。仍沿用同机位 848×530 档和实录 FK 遮罩，未重新校正历史深度。
 
 ```bash

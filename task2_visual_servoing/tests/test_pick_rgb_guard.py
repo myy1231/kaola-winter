@@ -86,3 +86,29 @@ class PickRGBGuardTest(unittest.TestCase):
         self.assertIsNone(self.detect(bgr))
         cv2.rectangle(bgr, (420, 339), (490, 359), (255, 0, 0), -1)
         self.assertIsNone(self.detect(bgr))
+
+    def test_blue_forearm_leak_touching_robot_mask_does_not_veto_cube(self):
+        bgr = self.image(self.xyz)
+        mask = np.zeros_like(self.roi)
+        # 模拟下探时夹爪遮住蓝块上半部，且机器人遮罩右侧边缘漏出大面积细长蓝色前臂条带。
+        mask[:352, 410:495] = 255
+        mask[180:250, 485:508] = 255
+        cv2.rectangle(bgr, (508, 185), (528, 245), (255, 0, 0), -1)  # 1200 px > 0.5 * 可见蓝块面积
+        est = self.detect(bgr, mask)
+        self.assertIsNotNone(est)
+        self.assertLess(np.linalg.norm(est.center_xyz_base_mm - self.xyz), 1.5)
+        # 远离机器人遮罩的同等面积未知蓝色物块仍须按歧义拒绝。
+        unattached = self.image(self.xyz)
+        cv2.rectangle(unattached, (508, 185), (528, 245), (255, 0, 0), -1)
+        only_cube_occ = np.zeros_like(self.roi)
+        only_cube_occ[:352, 410:495] = 255
+        self.assertIsNone(self.detect(unattached, only_cube_occ))
+        # 即使超过 6 个贴边小碎片，排在第 7 位的大面积独立未知蓝块也不可漏过歧义检查。
+        many = self.image(self.xyz)
+        many_mask = only_cube_occ.copy()
+        for idx in range(6):
+            y0 = 140 + idx * 32
+            many_mask[y0:y0+24, 480:495] = 255
+            cv2.rectangle(many, (495, y0), (535, y0+22), (255, 0, 0), -1)  # 贴边大碎片
+        cv2.rectangle(many, (280, 220), (315, 250), (255, 0, 0), -1)  # 第 7+ 个独立未知蓝块 >= 50%
+        self.assertIsNone(self.detect(many, many_mask))

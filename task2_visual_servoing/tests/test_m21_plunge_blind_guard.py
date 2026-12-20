@@ -1,0 +1,155 @@
+"""M2.1 末段 FK 自遮挡盲区下探守卫与防死循环中断上限回归。"""
+
+from dataclasses import replace
+import io
+from contextlib import redirect_stdout
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+from task2_visual_servoing.config.loader import load_config
+from task2_visual_servoing.control.m21_state_machine import ActionType as PickAction, State as PickState, StateAction
+from task2_visual_servoing.core import servo_bus
+from task2_visual_servoing.core.kinematics import SO101Kinematics
+from task2_visual_servoing.perception.gemini305_rgbd import ExternalCubeEstimate, build_workspace_roi_mask
+from task2_visual_servoing.scripts import run_task2_pick_stack as runner
+from task2_visual_servoing.scripts.test_task2_pbvs_sim_offline import EncoderBus
+
+
+class PlungeBlindGuardTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.cfg = load_config()
+        cls.kin = SO101Kinematics(cls.cfg)
+        cam = cls.cfg["gemini305"]
+        cal = cam["calibration"]
+        model = cam["offline_camera_models"]["848x530"]
+        cls.K = np.asarray(model["K"], dtype=float)
+        cls.dist = np.asarray(model["dist"], dtype=float)
+        cls.T_base_ext = np.asarray(cal["T_base_ext"], dtype=float)
+        cls.roi = build_workspace_roi_mask((530, 848), cls.K, cls.dist, cls.T_base_ext,
+                                           cal["workspace_xy_mm"], (cal["table_z_mm"], cam["roi_top_mm"]))
+        cls.table_z = -1.221478
+        cls.q_pregrasp = np.array([-34.6813187, 24.1318681, -19.8681319, 70.3736264, -111.8681319])
+        cls.cube_xyz = np.array([316.315, 139.645, cls.table_z + 40.0])
+        cls.yaw_deg = 4.09
+
+    def _clock(self):
+        state = SimpleNamespace(now=10.0)
+        state.monotonic = lambda: state.now
+        state.sleep = lambda dt: setattr(state, "now", state.now + max(0.0, float(dt)))
+        return state
+
+    def _setup_stack_plunge(self, clock):
+        bus = EncoderBus(self.q_pregrasp, gripper_tick=self.cfg["gripper_ticks"]["open_tick"])
+        arm = bus.arm(self.cfg, self.kin)
+        machine = runner._pick_machine(self.cfg, self.kin, self.kin.bounds, False, None, self.table_z)
+        machine.state = PickState.FINAL_GRASP
+        tcp = self.kin.forward_tcp(self.q_pregrasp)[:3, 3]
+        final_z = machine.z_top_mm - machine.cfg["grasp_depth_mm"]
+        machine._descent_external = self.cube_xyz.copy()
+        path = machine._plan_plunge(tcp, final_z, self.q_pregrasp, self.yaw_deg)
+        self.assertEqual(machine.last_grasp_tilt_deg, 10.0)
+        machine._plunge_xy = tcp[:2].copy()
+        action = StateAction(PickAction.EXECUTE_GRASP, path[-1], machine._lift_path[-1],
+                             fine=True, via_deg=path[:-1], lift_via_deg=machine._lift_path[:-1],
+                             target_xy_mm=machine._plunge_xy.copy())
+        machine.step = Mock(side_effect=(action, StateAction(PickAction.DONE)))
+        machine.complete_action = Mock()
+        gemini = SimpleNamespace(
+            K=self.K, dist=self.dist, T_base_ext=self.T_base_ext, roi=self.roi, width=848,
+            get_latest_cube=None, has_fresh_detection_frame=lambda _t: True,
+        )
+        wrist = Mock()
+        wrist.read_latest.side_effect = TimeoutError()
+        live = SimpleNamespace(arm=arm, bounds=self.kin.bounds, args=runner._arguments([]),
+                               poll=lambda: False, holding_ok=lambda *_a: True,
+                               pick_table_z_mm=self.table_z, motion_log=None)
+        return clock, bus, arm, machine, action, gemini, wrist, live
+
+    def test_upright_stack_plunge_passes_fk_self_occlusion_when_stream_is_fresh(self):
+        clock = self._clock()
+        _, bus, arm, machine, action, gemini, wrist, live = self._setup_stack_plunge(clock)
+        base_cube = ExternalCubeEstimate(self.cube_xyz, self.cube_xyz[2], 2100, None, 0.85,
+                                         (429, 336, 46, 58), yaw_deg=self.yaw_deg, shift_margin_mm=1.45)
+
+        def latest_cube():
+            pose = arm.motor_snapshot()[0][:5]
+            if machine.is_plunge_self_occluded(pose):
+                return None
+            return replace(base_cube, timestamp_s=clock.now)
+
+        gemini.get_latest_cube = latest_cube
+        with (patch.object(runner, "time", clock), patch.object(servo_bus, "time", clock),
+              patch.object(runner, "_pick_machine", return_value=machine),
+              patch.object(arm, "close_gripper_and_verify", return_value=(False, 1792, 0)) as close_call,
+              redirect_stdout(io.StringIO())):
+            runner._run_pick(self.cfg, self.kin, live, gemini, wrist)
+        close_call.assert_called_once()
+        machine.complete_action.assert_called_once_with(clock.now, action, False)
+
+    def test_self_occlusion_still_cancels_on_initial_missing_dead_stream_or_shifted_cube(self):
+        for fault_mode in ("missing_at_start", "dead_stream_in_blind_zone", "shifted_in_blind_zone"):
+            with self.subTest(fault_mode=fault_mode):
+                clock = self._clock()
+                _, _, arm, machine, action, gemini, wrist, live = self._setup_stack_plunge(clock)
+                base_cube = ExternalCubeEstimate(self.cube_xyz, self.cube_xyz[2], 2100, None, 0.85,
+                                                 (429, 336, 46, 58), yaw_deg=self.yaw_deg, shift_margin_mm=1.45)
+
+                def latest_cube():
+                    if fault_mode == "missing_at_start":
+                        return None
+                    pose = arm.motor_snapshot()[0][:5]
+                    if machine.is_plunge_self_occluded(pose):
+                        if fault_mode == "shifted_in_blind_zone":
+                            return replace(base_cube, center_xyz_base_mm=self.cube_xyz + [9.0, 0.0, 0.0],
+                                           timestamp_s=clock.now)
+                        return None
+                    return replace(base_cube, timestamp_s=clock.now)
+
+                gemini.get_latest_cube = latest_cube
+                if fault_mode == "dead_stream_in_blind_zone":
+                    gemini.has_fresh_detection_frame = lambda _t: False
+                with (patch.object(runner, "time", clock), patch.object(servo_bus, "time", clock),
+                      patch.object(runner, "_pick_machine", return_value=machine),
+                      patch.object(arm, "close_gripper_and_verify") as close_call,
+                      redirect_stdout(io.StringIO())):
+                    runner._run_pick(self.cfg, self.kin, live, gemini, wrist)
+                close_call.assert_not_called()
+                machine.complete_action.assert_called_once()
+                self.assertFalse(machine.complete_action.call_args.args[2])
+                self.assertTrue(machine.complete_action.call_args.kwargs["interrupted"])
+
+    def test_repeated_plunge_guard_cancellations_abort_instead_of_infinite_bobbing(self):
+        machine = runner._pick_machine(self.cfg, self.kin, self.kin.bounds, False, None, self.table_z)
+        action = StateAction(PickAction.EXECUTE_GRASP, self.q_pregrasp)
+        for attempt in range(1, machine.max_plunge_interrupts + 1):
+            machine.state = PickState.FINAL_GRASP
+            machine._issue(action)
+            machine.complete_action(float(attempt), action, False, "Gemini target missing at plunge check",
+                                    interrupted=True)
+            if attempt < machine.max_plunge_interrupts:
+                self.assertEqual(machine.state, PickState.IBVS_TRACK)
+            else:
+                self.assertEqual(machine.state, PickState.ABORTED)
+                self.assertIn("interrupted 3 times", machine._abort_reason)
+
+    def test_out_of_roi_target_is_never_classified_as_robot_self_occlusion(self):
+        from functools import partial
+        from task2_visual_servoing.perception.cube_model_rgbd import pick_target_self_occluded
+
+        machine = runner._pick_machine(self.cfg, self.kin, self.kin.bounds, False, None, self.table_z)
+        machine.state = PickState.FINAL_GRASP
+        machine.last_grasp_yaw_deg = self.yaw_deg
+        machine.target_self_occluded = partial(
+            pick_target_self_occluded, kin=self.kin, K=self.K, dist=self.dist,
+            T=self.T_base_ext, roi=self.roi, edge_mm=40.0, dilate_px=4)
+        # ROI 外的坐标虽不可见，但并非由机器人自身 FK 包络遮挡，绝不能放行盲区下探。
+        machine._descent_external = np.array([600.0, 400.0, self.cube_xyz[2]])
+        self.assertFalse(machine.is_plunge_self_occluded(self.q_pregrasp))
+
+
+if __name__ == "__main__":
+    unittest.main()

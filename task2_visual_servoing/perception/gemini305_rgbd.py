@@ -589,6 +589,7 @@ class Gemini305Stream:
         self._last_color_us = None
         self._color_clock_offset_s = np.inf
         self._last_color = None
+        self._dropped_stale_color = False
         self._auto_ids = ()
         self.plane_report = None
         self.plane_samples: BareTableSamples | None = None
@@ -799,6 +800,7 @@ class Gemini305Stream:
             self.pipeline.stop()
             self._streaming = False
         self.latest_depth_scale_mm = self._last_color_us = self._last_color = None
+        self._dropped_stale_color = False
         self._color_clock_offset_s = np.inf
         self.pipeline = ob.Pipeline(self.device)
         config = ob.Config()
@@ -879,32 +881,38 @@ class Gemini305Stream:
             (self.calibration["table_z_mm"], self.cfg["roi_top_mm"]),
         )
 
+    def _decode_color_frameset(self, frames, timestamp: float) -> tuple | None:
+        """校验并解码单彩色帧，标记因 FIFO 排队超龄被丢弃的旧帧。"""
+        color = None if frames is None else frames.get_color_frame()
+        if color is None:
+            return None
+        # 用本次开流以来最小的主机与设备时差估计接收时刻，扣除相对排队时间。
+        # 第一次接收仍有未知传输时延，此时间戳不是绝对曝光时刻。
+        stamp_us = color.get_timestamp_us()
+        if (not np.isfinite(stamp_us) or stamp_us < 0
+                or (self._last_color_us is not None and stamp_us <= self._last_color_us)):
+            return None
+        self._last_color_us = stamp_us
+        device_s = stamp_us * 1e-6
+        self._color_clock_offset_s = min(self._color_clock_offset_s, timestamp - device_s)
+        stamp = min(timestamp, device_s + self._color_clock_offset_s)
+        if timestamp - stamp > self._max_age_s:
+            self._dropped_stale_color = True
+            return None
+        rgb = cv2.imdecode(np.frombuffer(color.get_data(), dtype=np.uint8), cv2.IMREAD_COLOR)
+        if (rgb is None or rgb.shape[:2] != (self.height, self.width)
+                or (self._last_color is not None and np.array_equal(rgb, self._last_color))):
+            return None
+        self._last_color = rgb
+        return rgb, None, stamp
+
     def _read_frame(self) -> tuple | None:
         """返回 BGR、校正深度（mm，纯彩色为 None）及接收时刻（s），无合格帧时返回 None。"""
+        self._dropped_stale_color = False
         frames = self.pipeline.wait_for_frames(150)
         timestamp = time.monotonic()
         if self._rgb_table_z_mm is not None:
-            color = None if frames is None else frames.get_color_frame()
-            if color is None:
-                return None
-            # 用本次开流以来最小的主机与设备时差估计接收时刻，扣除相对排队时间。
-            # 第一次接收仍有未知传输时延，此时间戳不是绝对曝光时刻。
-            stamp_us = color.get_timestamp_us()
-            if (not np.isfinite(stamp_us) or stamp_us < 0
-                    or (self._last_color_us is not None and stamp_us <= self._last_color_us)):
-                return None
-            self._last_color_us = stamp_us
-            device_s = stamp_us * 1e-6
-            self._color_clock_offset_s = min(self._color_clock_offset_s, timestamp - device_s)
-            stamp = min(timestamp, device_s + self._color_clock_offset_s)
-            if timestamp - stamp > self._max_age_s:
-                return None
-            rgb = cv2.imdecode(np.frombuffer(color.get_data(), dtype=np.uint8), cv2.IMREAD_COLOR)
-            if (rgb is None or rgb.shape[:2] != (self.height, self.width)
-                    or (self._last_color is not None and np.array_equal(rgb, self._last_color))):
-                return None
-            self._last_color = rgb
-            return rgb, None, stamp
+            return self._decode_color_frameset(frames, timestamp)
         if frames is None or frames.get_depth_frame() is None or frames.get_color_frame() is None:
             return None
         aligned = self._align.process(frames)
@@ -980,13 +988,45 @@ class Gemini305Stream:
         if not self.plane_report.passed:
             raise RuntimeError(f"Gemini bare-table self-check failed: {self.plane_report}")
 
+    def _read_latest_capture_frame(self) -> tuple | None:
+        """后台取流时排空 Orbbec FIFO 积压旧帧，避免在临近过期的帧上耗时拟合导致活锁。"""
+        frame = self._read_frame()
+        if self._rgb_table_z_mm is None:
+            return frame
+        # 规划或 GIL 争用后队头可能连续积压 >250 ms 旧帧，立即排空直到拿到有效帧或确认断流。
+        drains = 0
+        while frame is None and self._dropped_stale_color and not self._stop.is_set() and drains < 16:
+            drains += 1
+            frame = self._read_frame()
+        if frame is None or self.pipeline is None or self._stop.is_set():
+            return frame
+        fresh_budget_s = 1.5 / max(1, int(self.fps))
+        while time.monotonic() - frame[2] > fresh_budget_s and not self._stop.is_set() and drains < 16:
+            drains += 1
+            self._dropped_stale_color = False
+            queued = self.pipeline.wait_for_frames(1)
+            if queued is None:
+                break
+            newer = self._decode_color_frameset(queued, time.monotonic())
+            if newer is not None:
+                frame = newer
+        # 若排空队列后手头帧已逼近时效上限（剩余寿命不足一次检测耗时），再阻塞等待下一帧新图，绝不发布准过期观测。
+        min_detect_headroom_s = min(0.07, 0.3 * self._max_age_s)
+        if (not self._stop.is_set()
+                and time.monotonic() - frame[2] > max(fresh_budget_s, self._max_age_s - min_detect_headroom_s)):
+            replacement = self._read_frame()
+            if replacement is None:
+                return None
+            frame = replacement
+        return frame
+
     def _capture(self) -> None:
         """彩色模式只发布同帧检测。同步 RGB-D 另向 M2.2 发布原始帧对。"""
         try:
             while not self._stop.is_set():
                 with self._pose_lock:
                     generation = self._exclusion_generation
-                frame = self._read_frame()
+                frame = self._read_latest_capture_frame()
                 if frame is None:
                     if self._rgb_table_z_mm is not None:
                         with self._pose_lock:
@@ -1068,6 +1108,35 @@ class Gemini305Stream:
         if cube is not None and 0 <= now - cube.timestamp_s <= self._max_age_s:
             return cube, frame
         return None, frame
+
+    def has_fresh_detection_frame(self, now: float | None = None) -> bool:
+        """确认相机取流与机器人 FK 遮罩均在有效期内（用于区分盲区自遮挡与相机断流/卡死）。"""
+        if self._error is not None:
+            raise RuntimeError("Gemini capture failed") from self._error
+        t = time.monotonic() if now is None else now
+        with self._pose_lock:
+            if self._exclusion_kin is not None:
+                if not self._pose_history or abs(t - self._pose_history[-1][0]) > self._exclusion_max_age_s:
+                    return False
+            frame = self._detection_frame
+        return frame is not None and 0 <= t - frame.timestamp_s <= self._max_age_s
+
+    def wait_for_fresh_cube(self, max_wait_s: float, *,
+                            min_remaining_s: float = 0.08,
+                            poll: Callable[[], None] | None = None) -> ExternalCubeEstimate | None:
+        """长耗时规划后在静止起步前短暂等待后台排空积压并发布新鲜观测。"""
+        deadline = time.monotonic() + max(0., max_wait_s)
+        while True:
+            if poll is not None:
+                poll()
+            cube = self.get_latest_cube()
+            now = time.monotonic()
+            if (cube is not None and cube.timestamp_s is not None
+                    and 0 <= now - cube.timestamp_s <= max(0., self._max_age_s - min_remaining_s)):
+                return cube
+            if now >= deadline:
+                return cube
+            time.sleep(min(0.01, max(0., deadline - now)))
 
     def close(self) -> None:
         """停止后台线程和管线，退出时尝试恢复彩色与深度 AE 及彩色 AWB。"""

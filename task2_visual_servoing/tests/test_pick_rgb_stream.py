@@ -156,3 +156,85 @@ class PickStreamTests(unittest.TestCase):
         stream._latest = replace(cube, timestamp_s=frame[2]-1.)
         self.assertIsNone(stream.get_latest_cube())
         self.assertIsNone(stream.get_latest_frame())
+
+    def test_capture_drains_fifo_backlog_to_newest_frame_after_planning_stall(self):
+        stream = self.stream
+        stream._rgb_table_z_mm = -1.2
+        stream.K = stream.dist = stream.roi = None
+        stream.enable_robot_exclusion(Mock())
+        mask = np.zeros(self.image.shape[:2], np.uint8)
+        cube = camera.ExternalCubeEstimate(np.array([316., 139., 38.8]), 38.8, 2100, None, .85, (429, 336, 46, 58),
+                                           yaw_deg=4.1, shift_margin_mm=1.45)
+        # 首帧在 t=10.0 建立零排队时钟偏置；随后模拟 3.5 s 规划后 FIFO 积压 6 帧旧图 + 1 帧新图。
+        stamps_us = [1_000_000, 4_160_000, 4_200_000, 4_240_000, 4_310_000, 4_380_000, 4_485_000]
+        encoded = [cv2.imencode(".jpg", self.image + (i * 3))[1] for i in range(len(stamps_us))]
+        framesets = []
+        for us, jpg in zip(stamps_us, encoded, strict=True):
+            c = Mock()
+            c.get_timestamp_us.return_value = us
+            c.get_data.return_value = jpg
+            fs = Mock()
+            fs.get_color_frame.return_value = c
+            framesets.append(fs)
+        stream.pipeline = Mock()
+        with patch.object(camera.time, "monotonic", return_value=10.0):
+            stream.pipeline.wait_for_frames.return_value = framesets[0]
+            self.assertAlmostEqual(stream._read_frame()[2], 10.0)
+        queue = list(framesets[1:])
+
+        def pop_fifo(_timeout):
+            if queue:
+                item = queue.pop(0)
+                if not queue:
+                    stream._stop.set()
+                return item
+            stream._stop.set()
+            return None
+
+        stream.pipeline.wait_for_frames.side_effect = pop_fifo
+        stream.update_robot_pose(13.5, np.zeros(5))
+        with (patch.object(camera.time, "monotonic", return_value=13.5),
+              patch.object(stream, "_robot_exclusion_mask", return_value=(True, mask)),
+              patch.object(cube_model_rgbd, "detect_blue_cube_from_rgb", return_value=cube) as detector):
+            stream._capture()
+            self.assertEqual(detector.call_count, 1)
+            target, detection = stream.get_latest_detection()
+            self.assertIsNotNone(target)
+            self.assertIsNotNone(detection)
+            self.assertAlmostEqual(target.timestamp_s, 13.485)
+            self.assertTrue(stream.has_fresh_detection_frame(13.5))
+        # 若队列中间夹杂重复帧，且队尾帧已逼近 250 ms 时效上限，须继续读下一帧新图而不发布准过期观测。
+        stream._last_color = None
+        stream._last_color_us = 1_000_000
+        dup_and_near_expiry = [
+            (4_280_000, cv2.imencode(".jpg", self.image + 31)[1]),
+            (4_280_000, cv2.imencode(".jpg", self.image + 31)[1]),  # 重复时间戳不应提前中断排空
+            (4_300_000, cv2.imencode(".jpg", self.image + 35)[1]),  # age=0.20s 逼近过期，触发重读下一帧
+        ]
+        fresh_follow = (4_490_000, cv2.imencode(".jpg", self.image + 40)[1])
+        q2 = []
+        for us, jpg in dup_and_near_expiry:
+            c = Mock(get_timestamp_us=Mock(return_value=us), get_data=Mock(return_value=jpg))
+            q2.append(Mock(get_color_frame=Mock(return_value=c)))
+        cf = Mock(get_timestamp_us=Mock(return_value=fresh_follow[0]), get_data=Mock(return_value=fresh_follow[1]))
+        fresh_fs = Mock(get_color_frame=Mock(return_value=cf))
+        calls = 0
+
+        def pop_near_expiry(timeout):
+            nonlocal calls
+            calls += 1
+            if timeout == 1:
+                return q2.pop(1) if len(q2) > 1 else None
+            if q2:
+                return q2.pop(0)
+            stream._stop.set()
+            return fresh_fs
+
+        stream._stop.clear()
+        stream.pipeline.wait_for_frames.side_effect = pop_near_expiry
+        with (patch.object(camera.time, "monotonic", return_value=13.5),
+              patch.object(stream, "_robot_exclusion_mask", return_value=(True, mask)),
+              patch.object(cube_model_rgbd, "detect_blue_cube_from_rgb", return_value=cube) as detector2):
+            stream._capture()
+            self.assertEqual(detector2.call_count, 1)
+            self.assertAlmostEqual(stream.get_latest_cube().timestamp_s, 13.49)

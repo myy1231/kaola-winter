@@ -36,7 +36,8 @@ from ..core.servo_bus import PLUNGE_Z_TOL_MM, MotionCanceled, SO101ServoBus, loa
 from ..core.wrist_stream import WristCameraStream
 from ..perception.cube_model_rgbd import (
     CubePoseEstimate, HandStatus, detect_hand_intrusion_rgbd, detect_held_blue_cube_rgbd, draw_cube_wireframe,
-    fit_cube_pose_rgbd, pick_target_visible, project_cube_silhouette, project_fk_exclusion_mask, verify_stacked_cubes_rgbd,
+    fit_cube_pose_rgbd, pick_target_self_occluded, pick_target_visible, project_cube_silhouette,
+    project_fk_exclusion_mask, verify_stacked_cubes_rgbd,
 )
 from ..perception.gemini305_rgbd import (
     Gemini305Stream, PlaneCheck, build_workspace_roi_mask, color_mask, guarded_shift_mm, measured_table_z_mm,
@@ -432,14 +433,17 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
 
     table_z = getattr(live, "pick_table_z_mm", None)
     machine = _pick_machine(cfg, kin, live.bounds, live.args.track_only, poll_planning, table_z)
-    if getattr(live.args, "pick_only", False) and isinstance(getattr(gemini, "roi", None), np.ndarray):
-        # 单独夹取允许从已配置的候选俯角中选择可见路径，联动叠放仍优先竖直。
+    if isinstance(getattr(gemini, "roi", None), np.ndarray):
         camera = cfg["gemini305"]
         dilation = camera["robot_mask_dilate_px"]
-        machine.plunge_visible = partial(
-            pick_target_visible, kin=kin, K=gemini.K, dist=gemini.dist, T=gemini.T_base_ext, roi=gemini.roi,
+        vis_kwargs = dict(
+            kin=kin, K=gemini.K, dist=gemini.dist, T=gemini.T_base_ext, roi=gemini.roi,
             edge_mm=camera["cube_edge_mm"],
             dilate_px=max(1, round(dilation * gemini.width / 848)) if dilation else 0)
+        machine.target_self_occluded = partial(pick_target_self_occluded, **vis_kwargs)
+        if getattr(live.args, "pick_only", False):
+            # 单独夹取优先从候选俯角中选择全程可见路径，联动叠放仍优先竖直并由末段自遮挡守卫衔接。
+            machine.plunge_visible = partial(pick_target_visible, **vis_kwargs)
     tracker = WristBlueTracker(cfg, kin) if yolo_gate is None else WristBlueTracker(cfg, kin, yolo_gate=yolo_gate)
     settings = cfg["state_machine"]
     history = deque(maxlen=14)
@@ -750,71 +754,143 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                      "tilt_deg": getattr(machine, "last_grasp_tilt_deg", None)})
             observation_deadline: float | None = None
             observation_source = observation_q = None
+            observation_self_occluded = False
+            last_visible_stamp: float | None = None
+            plunge_fault = ""
+            blind_max_s = 2.5
+
+            def blind_self_occlusion_ok(t: float, q5: np.ndarray, image=None) -> bool:
+                """仅当进入盲区前已确认目标静止、相机帧实时在线且当前姿态确属 FK 自遮挡时放行末段盲区。"""
+                if (not machine.require_external
+                        or last_visible_stamp is None
+                        or not 0. <= t - last_visible_stamp <= blind_max_s):
+                    return False
+                if not (callable(getattr(machine, "plunge_corridor_ok", None))
+                        and machine.plunge_corridor_ok(q5) is True):
+                    return False
+                if not (callable(getattr(machine, "is_plunge_self_occluded", None))
+                        and machine.is_plunge_self_occluded(q5) is True):
+                    return False
+                if image is not None:
+                    return image.timestamp_s is not None and 0. <= t - image.timestamp_s <= settings["external_max_age_s"]
+                has_fresh = getattr(gemini, "has_fresh_detection_frame", None)
+                return callable(has_fresh) and has_fresh(t) is True
 
             def cancel_plunge() -> bool:
                 nonlocal observation_deadline, observation_source, observation_q
+                nonlocal observation_self_occluded, last_visible_stamp, plunge_fault
                 observation_deadline = observation_source = observation_q = None
+                observation_self_occluded = False
                 live.poll()
+                image = None
                 if machine.require_external:
                     actual, _ = live.arm.motor_snapshot()
                     if external_frames is not None:
                         external, image = gemini.get_latest_detection()
                         path = external_frames.submit(image) if image is not None else None
-                        log({"event": "pick_plunge_guard", "sample_id": sample_id,
-                             "joint_deg": actual[:5].tolist(),
-                             "gemini_s": None if external is None else external.timestamp_s,
-                             "gemini_frame_s": None if image is None else image.timestamp_s,
-                             "gemini_npz": path, "gemini_queue_full": image is not None and path is None})
                     else:
                         external = gemini.get_latest_cube()
+                        path = None
                     t, wrist_check = time.monotonic(), None
                 else:
                     t, actual, _, wrist_check, external = observe(.006, show=False)
-                if not machine.final_grasp_observation_ok(t, actual[:5], wrist_check, external):
-                    return True
-                source, max_age = ((external, settings["external_max_age_s"]) if machine.require_external
-                                   else (wrist_check, settings["wrist_max_age_s"]))
-                stamp = None if source is None else source.timestamp_s
-                if stamp is None or not 0. <= t-stamp <= max_age:
-                    return True
-                observation_deadline = stamp + max_age
-                observation_source = external
-                observation_q = actual[:5].copy()
-                return False
+                    path = None
+                ok = machine.final_grasp_observation_ok(t, actual[:5], wrist_check, external)
+                if ok:
+                    source, max_age = ((external, settings["external_max_age_s"]) if machine.require_external
+                                       else (wrist_check, settings["wrist_max_age_s"]))
+                    stamp = None if source is None else source.timestamp_s
+                    if stamp is None or not 0. <= t - stamp <= max_age:
+                        ok = False
+                        plunge_fault = "plunge observation timestamp missing or expired"
+                    else:
+                        observation_deadline = stamp + max_age
+                        observation_source = external
+                        observation_q = actual[:5].copy()
+                        if machine.require_external:
+                            last_visible_stamp = stamp
+                        plunge_fault = ""
+                elif external is None and blind_self_occlusion_ok(t, actual[:5], image):
+                    ok = True
+                    observation_self_occluded = True
+                    frame_stamp = t if image is None or image.timestamp_s is None else image.timestamp_s
+                    observation_deadline = min(frame_stamp + settings["external_max_age_s"],
+                                               last_visible_stamp + blind_max_s)
+                    observation_source = None
+                    observation_q = actual[:5].copy()
+                    plunge_fault = ""
+                else:
+                    plunge_fault = ("Gemini target missing at plunge check" if external is None
+                                    else "Gemini shift or TCP XY corridor violated during plunge")
+                if machine.require_external and external_frames is not None and log is not None:
+                    log({"event": "pick_plunge_guard", "sample_id": sample_id,
+                         "joint_deg": actual[:5].tolist(),
+                         "gemini_s": None if external is None else external.timestamp_s,
+                         "gemini_frame_s": None if image is None else image.timestamp_s,
+                         "gemini_npz": path, "gemini_queue_full": image is not None and path is None,
+                         "ok": ok, "self_occluded": observation_self_occluded,
+                         "reason": "" if ok else plunge_fault})
+                return not ok
 
             def observation_expired() -> bool:
                 # 串口读回和目标量化期间可能换帧。写前只查缓存，复用已验证的关节反馈。
+                nonlocal plunge_fault
                 t = time.monotonic()
                 if observation_deadline is None or t > observation_deadline:
+                    plunge_fault = "plunge observation deadline expired"
                     return True
                 if machine.require_external:
                     latest = gemini.get_latest_cube()
                     if latest is None:
+                        if observation_self_occluded and blind_self_occlusion_ok(t, observation_q):
+                            return False
+                        plunge_fault = "Gemini target lost before plunge write"
                         return True
                     if latest is not observation_source:
-                        return (latest.timestamp_s is None
-                                or not 0. <= t - latest.timestamp_s <= settings["external_max_age_s"]
-                                or not machine.final_grasp_observation_ok(t, observation_q, None, latest))
+                        expired = (latest.timestamp_s is None
+                                   or not 0. <= t - latest.timestamp_s <= settings["external_max_age_s"]
+                                   or not machine.final_grasp_observation_ok(t, observation_q, None, latest))
+                        if expired:
+                            plunge_fault = "updated Gemini estimate expired or shifted before plunge write"
+                        return expired
                 return False
 
             def closure_expired() -> bool:
                 # 保持五轴和首次闭爪前都重新读反馈。即使图像未换帧，TCP 也可能继续漂移。
+                nonlocal last_visible_stamp, plunge_fault
                 if not machine.require_external:
                     return observation_expired()
                 pose_now, _ = live.arm.motor_snapshot()
                 if action.target_xy_mm is not None:
                     dz = kin.forward_tcp(pose_now[:5])[2, 3] - kin.forward_tcp(action.q_deg)[2, 3]
                     if not abs(dz) < PLUNGE_Z_TOL_MM:
+                        plunge_fault = f"closure TCP Z error {dz:+.2f} mm exceeds tolerance"
                         return True
                 latest = gemini.get_latest_cube()
                 now = time.monotonic()
-                return (observation_deadline is None or now > observation_deadline
-                        or latest is None or latest.timestamp_s is None
+                if observation_deadline is None or now > observation_deadline:
+                    plunge_fault = "closure observation deadline expired"
+                    return True
+                if latest is None:
+                    if blind_self_occlusion_ok(now, pose_now[:5]):
+                        return False
+                    plunge_fault = "Gemini target missing before gripper closure"
+                    return True
+                if (latest.timestamp_s is None
                         or not 0 <= now - latest.timestamp_s <= settings["external_max_age_s"]
-                        or not machine.final_grasp_observation_ok(now, pose_now[:5], None, latest))
+                        or not machine.final_grasp_observation_ok(now, pose_now[:5], None, latest)):
+                    plunge_fault = "Gemini estimate expired or shifted before gripper closure"
+                    return True
+                last_visible_stamp = latest.timestamp_s
+                return False
 
             try:
                 live.poll()
+                if machine.require_external and isinstance(gemini, Gemini305Stream):
+                    # 规划期间后台可能刚排空 FIFO 旧帧，静止起步前刷新位姿并等待一帧新鲜观测。
+                    live.arm.motor_snapshot()
+                    gemini.wait_for_fresh_cube(min(0.18, settings["external_max_age_s"]),
+                                               min_remaining_s=0.08, poll=live.poll)
                 live.arm.move_smooth_to(action.q_deg, gripper, live.bounds, fine=True,
                                         label="M2.1 plunge", z_dir=None,
                                         check_cancel=cancel_plunge, before_write_cancel=observation_expired,
@@ -828,7 +904,10 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 grasped, tick, load = live.arm.close_gripper_and_verify(
                     grasp_q, live.bounds, check_cancel=live.poll, before_write_cancel=closure_expired)
             except MotionCanceled as error:
-                machine.complete_action(time.monotonic(), action, False, str(error), interrupted=True)
+                detail = str(error)
+                if plunge_fault and plunge_fault not in detail and "Observation expired before" not in detail:
+                    detail = f"{detail} ({plunge_fault})"
+                machine.complete_action(time.monotonic(), action, False, detail, interrupted=True)
             else:
                 print(f"M2.1 grip tick={tick} load={load} holding={grasped}", flush=True)
                 if grasped:
