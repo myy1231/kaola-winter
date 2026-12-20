@@ -53,6 +53,11 @@ class PlaneCheck:
     rmse_mm: float
     fit_points: int | None = None
     roi_points: int | None = None
+    initial_normal_error_deg: float | None = None
+    initial_offset_error_mm: float | None = None
+    initial_inlier_ratio: float | None = None
+    effective_points: float | None = None
+    failed_checks: tuple[str, ...] = ()
 
 
 def apply_disparity_shift_mm(depth_raw_u16: np.ndarray, depth_scale_mm: float,
@@ -102,23 +107,54 @@ def temporal_median_depth(depth_frames: list[np.ndarray]) -> np.ndarray:
     return depth
 
 
+def _refine_plane(points: np.ndarray, normal: np.ndarray, offset: float,
+                  quality: np.ndarray | None = None) -> tuple[np.ndarray, float, np.ndarray, float]:
+    """Tukey 双权重精修，逐点观测质量独立于当前法向和封板参考。"""
+    for _ in range(5 if quality is None else 12):
+        u = (points @ normal + offset) / 5.0
+        weights = np.where(np.abs(u) < 1.0, (1.0 - u * u) ** 2, 0.0)
+        if quality is not None:
+            weights *= quality
+        weight_sum = weights.sum()
+        if np.count_nonzero(weights > 0) < 30 or weight_sum <= 1e-9:
+            raise ValueError("No dominant bare-table plane")
+        mean = (weights[:, None] * points).sum(axis=0) / weight_sum
+        centered = points - mean
+        covariance = (centered * weights[:, None]).T @ centered
+        eigenvalues, eigenvectors = np.linalg.eigh(covariance)
+        if eigenvalues[1] / weight_sum < 25.0:
+            raise ValueError("Bare-table inliers do not span a plane")
+        normal = eigenvectors[:, 0]
+        offset = float(-normal @ mean)
+    effective = float(weight_sum ** 2 / (weights @ weights))
+    return normal, offset, mean, effective
+
+
 def check_bare_table_plane(points_cam_mm: np.ndarray, ref_normal: np.ndarray, ref_offset_mm: float,
                            max_normal_deg: float = 1.0, max_offset_mm: float = 3.0, *,
-                           z_span_mm: tuple[float, float] | None = None) -> PlaneCheck:
+                           z_span_mm: tuple[float, float] | None = None,
+                           point_quality: np.ndarray | None = None) -> PlaneCheck:
     """对 Gemini RGB camera 系点云（mm）拟合桌面 n·p+d=0，再比对封板平面。
 
     z_span_mm 是当前分辨率棋盘格覆盖的光轴 Z 范围。仅用范围内的校正点拟合，
     仍对全部有效 ROI 采样点评分，避免滤除遮挡后虚高的内点率。
-    返回统一法向符号后的拟合结果、法向差（deg）、桌面质心处的偏移差（mm）、内点率和判定。
+    point_quality 与原点云逐行对应，仅影响多帧精修。高度差和内点率需在精修前后均达标。
     """
     roi = np.asarray(points_cam_mm, dtype=float)
-    roi = roi[np.isfinite(roi).all(axis=1)]
-    points = roi
+    finite = np.isfinite(roi).all(axis=1)
+    roi = roi[finite]
+    fit = np.ones(len(roi), dtype=bool)
     if z_span_mm is not None:
         near, far = z_span_mm
         if not 0 < near < far < np.inf:
             raise ValueError("Invalid calibrated Gemini z_span_mm")
-        points = roi[(roi[:, 2] >= near) & (roi[:, 2] <= far)]
+        fit = (roi[:, 2] >= near) & (roi[:, 2] <= far)
+    points = roi[fit]
+    if point_quality is not None:
+        quality = np.asarray(point_quality, dtype=float)
+        if quality.shape != finite.shape or not np.all(np.isfinite(quality) & (quality > 0) & (quality <= 1)):
+            raise ValueError("Expected one bare-table quality in (0, 1] per point")
+        quality = quality[finite][fit]
     if len(points) < 30:
         raise ValueError("Too few valid points for bare-table self-check")
     ref_normal = np.asarray(ref_normal, dtype=float)
@@ -153,22 +189,23 @@ def check_bare_table_plane(points_cam_mm: np.ndarray, ref_normal: np.ndarray, re
     if best_plane is None:
         raise ValueError("No dominant bare-table plane")
 
-    # 用 Tukey 双权重迭代精修；加权点云最小方差方向为法向。
-    normal, offset = best_plane
-    for _ in range(5):
-        u = (points @ normal + offset) / 5.0
-        weights = np.where(np.abs(u) < 1.0, (1.0 - u * u) ** 2, 0.0)
-        weight_sum = weights.sum()
-        if np.count_nonzero(weights > 0) < 30 or weight_sum <= 1e-9:
-            raise ValueError("No dominant bare-table plane")
-        mean = (weights[:, None] * points).sum(axis=0) / weight_sum
-        centered = points - mean
-        covariance = (centered * weights[:, None]).T @ centered
-        eigenvalues, eigenvectors = np.linalg.eigh(covariance)
-        if eigenvalues[1] / weight_sum < 25.0:
-            raise ValueError("Bare-table inliers do not span a plane")
-        normal = eigenvectors[:, 0]
-        offset = float(-normal @ mean)
+    # 先按原方法从全部标定范围内的点找主平面。观测质量不能参与初选，
+    # 避免边框、方块等少量高纹理点抢占桌面。无论初值是否通过都执行相同精修。
+    normal, offset, mean, _ = _refine_plane(points, *best_plane)
+    initial_angle = initial_offset = initial_ratio = effective = None
+    failures = []
+    if point_quality is not None:
+        initial_angle = float(np.rad2deg(np.arccos(np.clip(abs(normal @ ref_normal), 0., 1.))))
+        initial_offset = float(-ref_normal @ mean - ref_d)
+        initial_ratio = float((np.abs(roi @ normal + offset) < 3.).mean())
+        normal, offset, mean, effective = _refine_plane(points, normal, offset, quality)
+        if abs(initial_offset) > max_offset_mm:
+            failures.append("initial_offset")
+        if initial_ratio < .4:
+            failures.append("initial_inlier_ratio")
+        # 少量稳定像素集中过大权重时，不能代表整个工作区。
+        if effective < max(30, .1 * len(roi)):
+            failures.append("effective_points")
 
     if normal @ ref_normal < 0:
         normal = -normal
@@ -182,9 +219,14 @@ def check_bare_table_plane(points_cam_mm: np.ndarray, ref_normal: np.ndarray, re
     normal_error = float(np.rad2deg(np.arccos(np.clip(normal @ ref_normal, -1.0, 1.0))))
     # 在工作区桌面质心处比较高度，避免绕质心的法向误差被相机原点处的力臂放大。
     offset_error = float((-ref_normal @ mean) - ref_d)
-    passed = normal_error <= max_normal_deg and abs(offset_error) <= max_offset_mm and inlier_ratio >= 0.4
-    return PlaneCheck(passed, normal, offset, normal_error, offset_error, inlier_ratio, rmse_mm,
-                      len(points), len(roi))
+    if not normal_error <= max_normal_deg:
+        failures.append("normal")
+    if not abs(offset_error) <= max_offset_mm:
+        failures.append("offset")
+    if inlier_ratio < .4:
+        failures.append("inlier_ratio")
+    return PlaneCheck(not failures, normal, offset, normal_error, offset_error, inlier_ratio, rmse_mm,
+                      len(points), len(roi), initial_angle, initial_offset, initial_ratio, effective, tuple(failures))
 
 
 def build_workspace_roi_mask(image_shape: tuple, K: np.ndarray, dist: np.ndarray, T_base_ext: np.ndarray,
@@ -252,6 +294,57 @@ def _backproject(depth_mm: np.ndarray, select: np.ndarray, K: np.ndarray, dist: 
                                 (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 12, 1e-10))
     z = depth_mm[y, x].astype(float)
     return np.column_stack((xy.reshape(-1, 2) * z[:, None], z))
+
+
+@dataclass(frozen=True)
+class BareTableSamples:
+    """自检使用的稀疏点云、各帧已校正光轴深度（帧 × 点）和局部灰度标准差。"""
+
+    points_cam_mm: np.ndarray
+    depth_mm: np.ndarray
+    texture_std: np.ndarray
+
+    def quality(self) -> np.ndarray | None:
+        """用时域 MAD 和有界纹理权重估计可靠度，不使用参考平面或测得的倾角。"""
+        if len(self.depth_mm) < 3:
+            return None
+        valid = np.isfinite(self.depth_mm) & (self.depth_mm > 0)
+        deviations = np.abs(self.depth_mm - self.points_cam_mm[:, 2])
+        deviations[~valid] = np.nan
+        mad_mm = np.nanmedian(deviations, axis=0)
+        # 波动达到 1 mm 时权重减半。避免零 MAD 权重发散或高反差边缘主导拟合。
+        texture = np.clip(self.texture_std, 1., 5.) / 5.
+        return valid.mean(axis=0) * texture / (1. + mad_mm ** 2)
+
+
+def sample_bare_table(depth_frames: list[np.ndarray], bgr: np.ndarray | None, K: np.ndarray,
+                      dist: np.ndarray, calibration: dict) -> BareTableSamples:
+    """只融合投影桌面内区的采样像素，保持原 4 像素步长、半数有效和行优先顺序。"""
+    shape = depth_frames[0].shape
+    if len(shape) != 2 or any(frame.shape != shape for frame in depth_frames):
+        raise ValueError("Depth frames must have matching 2D shapes")
+    mask = build_workspace_roi_mask(shape, K, dist, np.asarray(calibration["T_base_ext"]),
+                                    calibration["workspace_xy_mm"], (calibration["table_z_mm"],))
+    mask = cv2.erode(mask, np.ones((9, 9), np.uint8))
+    sample = np.zeros(shape, dtype=bool)
+    sample[::4, ::4] = mask[::4, ::4] != 0
+    depths = np.stack([frame[sample] for frame in depth_frames])
+    median = temporal_median_depth([row[None, :] for row in depths])[0]
+    keep = np.isfinite(median) & (median > 0)
+    depth = np.zeros(shape, np.float32)
+    depth[sample] = median
+    selected = sample & (depth > 0) & np.isfinite(depth)
+    points = _backproject(depth, selected, K, dist)
+    texture = np.ones(len(points))
+    if bgr is not None and len(depth_frames) >= 3:
+        if bgr.shape != (*shape, 3):
+            raise ValueError("Bare-table RGB and depth must be aligned")
+        # 首帧 RGB 只用于估计局部纹理，两档取近似相同视角的邻域。
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        kernel = (11, 11) if shape[1] == 848 else (17, 17)
+        variance = cv2.blur(gray * gray, kernel) - cv2.blur(gray, kernel) ** 2
+        texture = np.sqrt(np.maximum(variance[selected], 0.))
+    return BareTableSamples(points, depths[:, keep], texture)
 
 
 def detect_blue_cube_from_rgbd(rgb_bgr: np.ndarray, depth_corr_mm: np.ndarray, K: np.ndarray,
@@ -443,6 +536,7 @@ class Gemini305Stream:
         self._streaming = False
         self._auto_ids = ()
         self.plane_report = None
+        self.plane_samples: BareTableSamples | None = None
         self._pose_lock = Lock()
         self._pose_history: deque[tuple[float, np.ndarray]] = deque(maxlen=64)
         self._exclusion_generation = 0
@@ -578,6 +672,7 @@ class Gemini305Stream:
             ob = _load_sdk(self.sdk_path)
             self._stop.clear()
             self._latest = self._detection_frame = self._latest_frame = self._error = self.plane_report = None
+            self.plane_samples = None
             # 提前解析属性 ID，确保选定设备后即使初始化失败也能恢复 AE/AWB。
             self._auto_ids = tuple(getattr(ob.OBPropertyID, "OB_PROP_" + p) for p in self.AUTO)
             self.latest_depth_scale_mm = None
@@ -633,14 +728,14 @@ class Gemini305Stream:
             frame = self._wait_valid_frame()
             if not skip_plane_check:
                 plane_frames = int(self.cfg.get("startup_plane_frames", 15))
-                plane_depth = frame[1]
+                first_bgr = frame[0]
+                depths = [frame[1]]
                 if plane_frames > 1:
                     deadline = time.monotonic() + self.cfg["startup_timeout_s"]
-                    frames = [frame]
-                    frames.extend(self._wait_valid_frame(deadline) for _ in range(plane_frames - 1))
-                    plane_depth = temporal_median_depth([item[1] for item in frames])
-                    frame = frames[-1]
-                self._check_startup_plane(plane_depth)
+                    for _ in range(plane_frames - 1):
+                        frame = self._wait_valid_frame(deadline)
+                        depths.append(frame[1])
+                self._check_startup_plane(depths, first_bgr)
             self._latest_frame = frame
             worker = Thread(target=self._capture, name="gemini305-rgbd", daemon=True)
             # 启动前先保存线程引用，使中途退出仍能清理取流线程。
@@ -713,7 +808,7 @@ class Gemini305Stream:
                 return frame
         raise RuntimeError("Gemini did not produce a synchronized frame with >=75% valid depth")
 
-    def _check_startup_plane(self, depth: np.ndarray) -> None:
+    def _check_startup_plane(self, depth: np.ndarray | list[np.ndarray], bgr: np.ndarray | None = None) -> None:
         """对校正后的 RGB 对齐深度（mm）做裸桌自检，失败时阻止启动。
 
         在工作区投影内采样，拟合 Gemini RGB camera 系平面，和封板记录比对。
@@ -721,16 +816,11 @@ class Gemini305Stream:
         沿桌面平移和面内偏航对该项检查不敏感，须配合物理机位标记。
         """
         ref = self.calibration["bare_table_plane_rgb_cam"]
-        floor = self.calibration["table_z_mm"]
-        mask = build_workspace_roi_mask(depth.shape, self.K, self.dist, self.T_base_ext,
-                                        self.calibration["workspace_xy_mm"], (floor,))
-        # 使用桌面截面的内区并稀疏采样，减少边缘杂点和拟合开销。
-        mask = cv2.erode(mask, np.ones((9, 9), np.uint8))
-        sample = np.zeros(depth.shape, dtype=bool)
-        sample[::4, ::4] = True
-        points = _backproject(depth, sample & (mask != 0) & (depth > 0), self.K, self.dist)
-        self.plane_report = check_bare_table_plane(points, ref["normal"], ref["offset_mm"],
-                                                   z_span_mm=self.z_span_mm)
+        depths = [depth] if isinstance(depth, np.ndarray) else depth
+        samples = sample_bare_table(depths, bgr, self.K, self.dist, self.calibration)
+        self.plane_samples = samples
+        self.plane_report = check_bare_table_plane(samples.points_cam_mm, ref["normal"], ref["offset_mm"],
+                                                   z_span_mm=self.z_span_mm, point_quality=samples.quality())
         if not self.plane_report.passed:
             raise RuntimeError(f"Gemini bare-table self-check failed: {self.plane_report}")
 

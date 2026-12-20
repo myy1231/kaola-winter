@@ -1811,7 +1811,7 @@ class M21Test(unittest.TestCase):
         automatic = {}
         events = []
         frame_count = 1 if skip_plane_check else plane_frames
-        frames = [(None, np.full((20, 20), 400 + i, dtype=np.float32), float(i))
+        frames = [(np.full((20, 20, 3), i, np.uint8), np.full((20, 20), 400 + i, dtype=np.float32), float(i))
                   for i in range(frame_count)]
         frame_iter = iter(frames)
         warmup_ticks = 0
@@ -1840,7 +1840,7 @@ class M21Test(unittest.TestCase):
               patch.object(stream, "_camera_model", side_effect=lambda: events.append("camera_model")),
               patch.object(stream, "_wait_valid_frame", side_effect=wait_valid_frame) as wait_valid,
               patch.object(stream, "_check_startup_plane",
-                           side_effect=lambda _: events.append("plane_check")) as plane_check):
+                           side_effect=lambda *_: events.append("plane_check")) as plane_check):
             stream.start(skip_plane_check=skip_plane_check)
             latest_frame = stream._latest_frame
             stream.close()
@@ -1860,10 +1860,9 @@ class M21Test(unittest.TestCase):
             plane_check.assert_not_called()
         else:
             plane_check.assert_called_once()
-            depth = plane_check.call_args.args[0]
-            np.testing.assert_array_equal(depth, frames[plane_frames // 2][1])
-            if plane_frames == 1:
-                self.assertIs(depth, frames[0][1])
+            depths, first_bgr = plane_check.call_args.args
+            self.assertIs(first_bgr, frames[0][0])
+            np.testing.assert_array_equal(depths, [frame[1] for frame in frames])
         device.get_int_property.assert_not_called()
         device.set_int_property.assert_not_called()
         self.assertEqual(ob.AlignFilter.return_value.set_config_value.call_count, 3)

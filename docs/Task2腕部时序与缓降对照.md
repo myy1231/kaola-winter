@@ -1,5 +1,9 @@
 # Task 2 腕部时序与缓降对照
 
+## 2026-12-20 裸桌自检日志补充
+
+[重放 03:16:53 和 03:20:23 两批同步数据](Task2视觉伺服与深度感知规划.md#table-replay)后，`run.log` 的 `PlaneCheck` 或 `bare_table_check` 增加精修前的 `initial_normal_error_deg`、`initial_offset_error_mm`、`initial_inlier_ratio`，以及最终权重的等效点数 `effective_points` 和失败项 `failed_checks`。角度单位为度，高度单位为 mm，比例为 0–1。旧日志可缺省，未启用多帧精修时初值和等效点数为空。未改运动时间戳、配对方式或 `motion.jsonl`。
+
 <a id="serial-exclusion"></a>
 
 ## 2026-12-20 串口并发排查
