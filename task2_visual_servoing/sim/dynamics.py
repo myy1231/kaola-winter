@@ -140,7 +140,8 @@ def checkpoint(model, data):
         body = data.body(color+"_cube")
         rot = body.xmat.reshape(3, 3)
         velocity = data.joint(color+"_cube_free").qvel
-        result[color] = dict(center_mm=(body.xpos*1000).tolist(),
+        result[color] = dict(center_mm=(body.xpos*1000).tolist(), quat_wxyz=body.xquat.tolist(),
+                             velocity_m_s=velocity[:3].tolist(), spin_local_rad_s=velocity[3:].tolist(),
                              yaw_deg=float(np.rad2deg(np.arctan2(rot[1, 0], rot[0, 0]))),
                              tilt_deg=float(np.rad2deg(np.arccos(np.clip(rot[2, 2], -1., 1.)))),
                              speed_mm_s=float(np.linalg.norm(velocity[:3])*1000),
