@@ -25,8 +25,12 @@ def main():
     parser.add_argument("--compute-ms", type=float, default=5.)
     parser.add_argument("--mesh", action="store_true", help="增加机械臂网格遮挡对照")
     parser.add_argument("--solid", action="store_true", help="增加工作区内机械臂同色前景和光轴深度")
+    parser.add_argument("--response", type=Path, help="fit_mujoco_response 输出，省略时使用原 38 ms 模型")
+    parser.add_argument("--feedforward", action="store_true", help="复用归档 P0 的保持重力前馈与限幅")
     parser.add_argument("--quantize", action="store_true", help="编码器按 4096 tick 量化")
     args = parser.parse_args()
+    if args.response is not None:
+        args.response = json.loads(args.response.read_text(encoding="utf-8"))["model"]
     for name in ("log", "output"):
         value = getattr(args, name)
         if value is not None:

@@ -67,7 +67,28 @@ class TimingTest(unittest.TestCase):
                 self.assertGreaterEqual(row["extra_down_mm"], 0.)
             else:
                 self.assertIn("frozen_frame", [r["wrist_velocity_status"] for r in row["trace"]])
+                self.assertTrue(any(p["frozen"] for p in row["restamp_motion"]))
                 self.assertNotEqual(row["outcome"], "FINAL_GRASP")
+
+    def test_recorded_plant_reaches_hover_and_checks_stream_freshness(self):
+        if not shutil.which("git") or subprocess.run(
+                ["git", "cat-file", "-e", P0], cwd=ROOT, capture_output=True).returncode:
+            self.skipTest("P0 commit unavailable")
+        profile = ROOT/"task2_visual_servoing/sim/data/encoder_response_20261220.json"
+        result = subprocess.run(
+            [sys.executable, "-B", "-E", "-m", "task2_visual_servoing.scripts.compare_mujoco_timing",
+             "--scenario", "static", "--scenario", "duplicate", "--response", str(profile), "--feedforward"],
+            cwd=ROOT, capture_output=True, text=True, timeout=180)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["parameters"]["response"], json.loads(profile.read_text())["model"])
+        self.assertTrue(all(pair["same_trace"] and pair["same_writes"] for pair in report["comparisons"]))
+        for row in report["results"]:
+            if row["scenario"] == "static":
+                self.assertEqual(row["outcome"], "FINAL_GRASP")
+            else:
+                self.assertGreater(row["duplicates"], 0)
+                self.assertIn("interrupted", row["outcome"])
 
     def test_low_plunge_separates_occlusion_and_mask_failures(self):
         from task2_visual_servoing.scripts.check_plunge_visibility import inspect_plunge

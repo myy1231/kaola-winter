@@ -1,0 +1,60 @@
+{
+  "angle_at_1800_deg": 20.36210129592441,
+  "slope_deg_per_tick": 0.08797862114416133,
+  "train_tick_bounds": [
+    1811.0,
+    2146.0
+  ],
+  "rows": [
+    {
+      "tick": 2146.0,
+      "nominal_deg": 39.70318324272438
+    },
+    {
+      "tick": 2054.0,
+      "nominal_deg": 33.027718640359026
+    },
+    {
+      "tick": 1954.0,
+      "nominal_deg": 25.771778855179296
+    },
+    {
+      "tick": 1890.0,
+      "nominal_deg": 21.127977392664267
+    },
+    {
+      "tick": 1873.0,
+      "nominal_deg": 19.894467629183712
+    },
+    {
+      "tick": 1835.0,
+      "nominal_deg": 17.13721051081541
+    },
+    {
+      "tick": 1811.0,
+      "nominal_deg": 15.395784962372272
+    },
+    {
+      "tick": 1826.0,
+      "nominal_deg": 16.484175930149235
+    },
+    {
+      "tick": 1867.0,
+      "nominal_deg": 19.459111242072925
+    },
+    {
+      "tick": 1946.0,
+      "nominal_deg": 25.191303672364917
+    },
+    {
+      "tick": 2046.0,
+      "nominal_deg": 32.44724345754465
+    },
+    {
+      "tick": 2146.0,
+      "nominal_deg": 39.70318324272438
+    }
+  ],
+  "training": "outputs/task2-sim-jaw/session-20261220-0300",
+  "scope": "Task 2 offline, empty jaw only, degrees and feedback ticks"
+}

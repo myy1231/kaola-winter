@@ -14,10 +14,11 @@ import numpy as np
 from ..config.loader import load_config
 from ..control.m21_state_machine import State
 from ..core.kinematics import SO101Kinematics
-from ..core.servo_bus import MotionCanceled, STREAM_FEEDBACK_LIMIT_DEG
+from ..core.servo_bus import MotionCanceled, SO101ServoBus, STREAM_FEEDBACK_LIMIT_DEG
 from ..core.wrist_stream import WristFrame
 from ..scripts import run_task2_pick_stack as pick
 from ..scripts.compare_ibvs_timing import Plant, SCENARIOS, read_log
+from .response import EncoderPlant, Response
 from .sensors import Cameras
 
 CASES = (*SCENARIOS, "duplicate", "write_stall")
@@ -41,7 +42,10 @@ class Trial:
         settings = cfg["state_machine"]
         q = kin.topdown_ik(np.r_[start, top+settings["hover_offset_mm"]], settings["tilt_deg"], None,
                            seed=np.asarray(cfg["home_deg"]))
-        self.plant = Plant(q)
+        if params.get("response") is None:
+            self.plant = Plant(q)
+        else:
+            self.plant = EncoderPlant(kin, q, Response.parse(params["response"]))
         self.previous = self.encoder(q)
         self.history = deque([(0., self.previous.copy())], maxlen=14)
         self.cube = np.r_[kin.forward_tcp(q)[:2, 3], top]
@@ -55,6 +59,8 @@ class Trial:
         self.image = self.ext = self.entered = None
         self.last_ext = -1.
         self.events = []
+        self.restamped = set()
+        self.changed = set()
         self.onset = np.inf
         self.speed = {"slow": 30., "push": 350.}.get(scenario, 0.)
 
@@ -96,6 +102,7 @@ class Trial:
         if 0 <= lag < window.get(self.scenario, 0.):
             if self.scenario == "restamp":
                 # 故意让上游漏过重复图，单测跟踪器的第二道防护。
+                self.restamped.add(self.seq)
                 return WristFrame(self.image, self.receive, self.seq, 1/dt)
             if self.scenario == "duplicate":
                 self.wrist.duplicate_frames += 1
@@ -104,6 +111,8 @@ class Trial:
         image = self.cam.wrist(self.plant.at(exposure), self.target(exposure), offset)
         if self.scenario == "miss" and first:
             image.fill(38)
+        if self.scenario == "restamp" and not np.array_equal(image, self.image):
+            self.changed.add(self.seq)
         self.image = image
         return WristFrame(image, self.receive, self.seq, 1/dt)
 
@@ -133,6 +142,15 @@ class Trial:
     def send_stream_goal(self, target, gripper, bounds, *, actual_pose, z_dir, max_step_deg, before_write_cancel):
         q = actual_pose[:5]
         goal = np.clip(target, self.previous-max_step_deg, self.previous+max_step_deg)
+        if self.params.get("feedforward"):
+            # 只复用纯计算，不构建设备。保留旧回放的可选反馈量化，未模拟寄存器写入。
+            limit = self.cfg["motion"]["gravity_feedforward_limit_deg"] if z_dir == "hold" else .2
+            corrected = SO101ServoBus._gravity_goal(self, target, z_dir, limit)
+            low = np.maximum.reduce((bounds[0], q-STREAM_FEEDBACK_LIMIT_DEG, self.previous-max_step_deg))
+            high = np.minimum.reduce((bounds[1], q+STREAM_FEEDBACK_LIMIT_DEG, self.previous+max_step_deg))
+            if np.any(low > high):
+                raise ValueError("No safe virtual streaming interval")
+            goal = np.clip(corrected, low, high)
         self.kin.check_step_safety(q, target, bounds=bounds, max_step_deg=STREAM_FEEDBACK_LIMIT_DEG)
         self.kin.check_step_safety(self.previous, goal, bounds=bounds, max_step_deg=max_step_deg)
         self.kin.check_step_safety(q, goal, bounds=bounds, max_step_deg=STREAM_FEEDBACK_LIMIT_DEG)
@@ -186,6 +204,24 @@ class Trial:
                 return self.score(str(result))
         raise RuntimeError("Unexpected end of trial")
 
+    def restamp_motion(self, samples):
+        """按实际交给跟踪器的历史插值角，量化重打时间戳期间的相机运动。"""
+        reference = None
+        rows = []
+        for sample in samples:
+            if sample["q_image_deg"] is None:
+                continue
+            camera = self.kin.forward_camera(np.asarray(sample["q_image_deg"]))
+            seq = sample["frame_seq"]
+            if seq in self.changed:
+                reference = camera
+            elif seq in self.restamped and reference is not None:
+                delta = reference[:3, :3].T @ camera[:3, :3]
+                rows.append(dict(seq=seq, translation_mm=float(np.linalg.norm(reference[:3, 3]-camera[:3, 3])),
+                                 rotation_deg=float(np.degrees(np.arccos(np.clip((np.trace(delta)-1)/2, -1, 1)))),
+                                 frozen=sample["wrist_velocity_status"] == "frozen_frame"))
+        return rows
+
     def score(self, outcome):
         decisions = [r for r in self.events if r["event"] == "pick_decision"]
         samples = [r for r in self.events if r["event"] in ("pick_sample", "descent")]
@@ -203,6 +239,7 @@ class Trial:
             z = self.kin.forward_tcp(self.plant.at(self.onset))[2, 3]
             extra = round(max(0., z-min(positions[np.array(times) >= self.onset, 2])), 3)
         return dict(backend=self.cam.backend, scenario=self.scenario, outcome=outcome, entered_s=self.entered,
+                    restamp_motion=self.restamp_motion(samples) if self.scenario == "restamp" else [],
                     elapsed_s=round(self.now, 4), skipped=self.skipped, duplicates=self.wrist.duplicate_frames,
                     holds=sum(r["action"] == "HOLD" for r in decisions),
                     vetoes=sum(not r["sent"] for r in writes),
