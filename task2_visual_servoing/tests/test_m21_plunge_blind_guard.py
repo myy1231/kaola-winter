@@ -90,6 +90,37 @@ class PlungeBlindGuardTest(unittest.TestCase):
         close_call.assert_called_once()
         machine.complete_action.assert_called_once_with(clock.now, action, False)
 
+    def test_fresh_occluded_frames_do_not_extend_last_visible_deadline(self):
+        for elapsed, allowed in ((3.425, True), (4., True), (4.001, False)):
+            with self.subTest(elapsed=elapsed):
+                clock = self._clock()
+                _, _, arm, machine, _, gemini, wrist, live = self._setup_stack_plunge(clock)
+                visible = ExternalCubeEstimate(self.cube_xyz, self.cube_xyz[2], 2100, None,
+                                               0.85, (429, 336, 46, 58), timestamp_s=clock.now, yaw_deg=self.yaw_deg,
+                                               shift_margin_mm=1.45)
+                gemini.get_latest_cube = lambda: visible
+
+                def plunge(*args, check_cancel, before_write_cancel, **kwargs):
+                    self.assertFalse(check_cancel())
+                    gemini.get_latest_cube = lambda: None
+                    machine.is_plunge_self_occluded = lambda _q: True
+                    clock.sleep(2.)
+                    self.assertFalse(check_cancel())
+                    self.assertFalse(before_write_cancel())
+                    clock.sleep(elapsed - 2.)
+                    self.assertEqual(check_cancel(), not allowed)
+                    if not allowed:
+                        raise servo_bus.MotionCanceled("expired")
+                    self.assertFalse(before_write_cancel())
+
+                with (patch.object(runner, "time", clock), patch.object(servo_bus, "time", clock),
+                      patch.object(runner, "_pick_machine", return_value=machine),
+                      patch.object(arm, "move_smooth_to", side_effect=plunge),
+                      patch.object(arm, "close_gripper_and_verify", return_value=(False, 1792, 0)) as close,
+                      redirect_stdout(io.StringIO())):
+                    runner._run_pick(self.cfg, self.kin, live, gemini, wrist)
+                self.assertEqual(close.called, allowed)
+
     def test_self_occlusion_still_cancels_on_initial_missing_dead_stream_or_shifted_cube(self):
         for fault_mode in ("missing_at_start", "dead_stream_in_blind_zone", "shifted_in_blind_zone"):
             with self.subTest(fault_mode=fault_mode):

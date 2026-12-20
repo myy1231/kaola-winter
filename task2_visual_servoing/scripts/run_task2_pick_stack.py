@@ -772,7 +772,9 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             observation_self_occluded = False
             last_visible_stamp: float | None = None
             plunge_fault = ""
-            blind_max_s = 2.5
+            # 15° 肩肘反向下探离线估计末段连续自遮挡含微调约 3.4 s。
+            # 从末次可见且通过移位检查的帧计时，遮挡帧不续期，单帧时效独立检查。
+            blind_max_s = 4.0
 
             def blind_self_occlusion_ok(t: float, q5: np.ndarray, image=None) -> bool:
                 """仅当进入盲区前已确认目标静止、相机帧实时在线且当前姿态确属 FK 自遮挡时放行末段盲区。"""

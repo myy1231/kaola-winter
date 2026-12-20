@@ -156,6 +156,22 @@ class PlungeFeedbackTest(unittest.TestCase):
             self.assertLess(error, 3.)
             self.assertTrue(paused)
 
+    def test_plunge_pause_boundary_is_independent_of_closure(self):
+        ref = self.path[3]
+        tcp = self.kin.forward_tcp(ref)[:3, 3]
+        self.assertEqual(servo_bus.PLUNGE_Z_TOL_MM, 3.)
+        for sign in (-1., 1.):
+            for gap, expected in ((3.34, False), (3.499, False), (3.5, True), (3.501, True)):
+                with self.subTest(dz=sign * gap):
+                    # 固定关节和 XY，只改变参考点高度。
+                    fb = servo_bus._PlungeFeedback(self.kin, tcp[:2], 5., ref, ref, 3.)
+                    transform = self.kin.forward_tcp(ref).copy()
+                    transform[2, 3] -= sign * gap
+                    with patch.object(self.kin, "forward_tcp", return_value=transform):
+                        paused, _, _, dz = fb.update(ref, ref, self.now)
+                    self.assertAlmostEqual(dz, sign * gap)
+                    self.assertEqual(paused, expected)
+
     def test_static_z_error_blocks_settling_even_within_joint_tolerance(self):
         # 肩轴只偏约一度，仍可能让 TCP 低于目标四毫米。微调后实测不变，不能放行闭爪。
         low = _PickEncoder(self.path[-1])
@@ -239,12 +255,17 @@ class PlungeFeedbackTest(unittest.TestCase):
         arm._last_sent_q = prev_sent.copy()
         return start, prev_sent, tcp, path, bus, arm, events
 
-    def _install_stiction_plant(self, bus, arm, start, prev_sent, *, frozen_axes=()):
+    def _install_stiction_plant(self, bus, arm, start, prev_sent, *, frozen_axes=(), delay=2,
+                                deadband=None):
         # 按 213912 Startup lift 与流式末拍实测拟合：重力静差 + 静摩擦死区 + 两拍通信/执行延迟。
         droop = np.array([0.18, 3.95, 2.38, -0.17, 0.09])
         stiction = np.array([0.20, 0.25, 0.25, 0.20, 0.20])
+        if deadband is not None:
+            low, high = deadband
+            droop = -(low + high) / 2.
+            stiction = (high - low) / 2.
         actual_q = start.copy()
-        cmd_history = [prev_sent.copy(), prev_sent.copy()]
+        cmd_history = [prev_sent.copy()] * delay
 
         def write(register, values, **kwargs):
             EncoderBus.sync_write(bus, register, values, **kwargs)
@@ -252,7 +273,7 @@ class PlungeFeedbackTest(unittest.TestCase):
                 return
             sent_q = arm._decode({m: bus.goal[m] for m in JOINTS})[:5]
             cmd_history.append(sent_q.copy())
-            eff = cmd_history[-3]
+            eff = cmd_history[-delay-1]
             eq = eff + droop
             for idx, name in enumerate(JOINTS):
                 if idx not in frozen_axes:
@@ -267,6 +288,52 @@ class PlungeFeedbackTest(unittest.TestCase):
         for idx, name in enumerate(JOINTS):
             bus.goal[name] = round(prev_sent[idx] / bus.degrees_per_tick + bus._zero(idx))
         bus.sync_write = write
+
+    def test_224245_release_shoulder_while_elbow_reverses(self):
+        # 176 号预抓姿态与实际起步相差一个 F3 tick。按实录固定 15° 分支。
+        tick = EncoderBus.degrees_per_tick
+        start = np.array([-440.5, 398.5, -434., 886.5, -1406.5]) * tick
+        lock = start.copy()
+        lock[2] -= tick
+        prev = start + np.array([-3, -45, -7, -9, 6]) * tick
+        tcp = self.kin.forward_tcp(lock)[:3, 3]
+        machine = _pick_machine(self.cfg, self.kin, self.kin.bounds, False)
+        machine.grasp_tilt_deg = 15.
+        path = machine._plan_plunge(tcp, 21.0073604, lock, 85.9192123)
+        np.testing.assert_allclose(path[-1], [-39.02, 50.17, -48.49, 79.56, -124.25], atol=.01)
+        # 非对称静摩擦区间为合成扰动，不能当作舵机标定。覆盖重载迟滞和真实卡死。
+        for down, up, delay, frozen in ((-.3, -2.38, 2, ()), (.4, -2.38, 3, ()),
+                                         (0., -2.9, 4, ()), (-.3, -2.38, 2, (1, 2))):
+            with self.subTest(down=down, up=up, delay=delay, frozen=frozen):
+                bus = _PickEncoder(start)
+                arm = bus.arm(self.cfg, self.kin)
+                arm._last_sent_q = prev.copy()
+                arm._motion_logger = self.events.append
+                self.events.clear()
+                low = np.array([-.45, -4.13, up, -.8, -.2])
+                high = np.array([.2, down, -.25, .05, .25])
+                self._install_stiction_plant(bus, arm, start, prev, delay=delay,
+                                              deadband=(low, high), frozen_axes=frozen)
+                def execute():
+                    arm.move_smooth_to(path[-1], None, self.kin.bounds, fine=True,
+                                       via_deg=path[:-1], plunge_xy_mm=tcp[:2])
+                if frozen:
+                    with self.assertRaisesRegex(RuntimeError, "failed to recover"):
+                        execute()
+                    self.assertEqual(self.events[-1]["event"], "freeze")
+                    continue
+                execute()
+                self.assertEqual(self.events[-1]["event"], "smooth_done")
+                moves = self.moves()
+                self.assertTrue(any(e["plunge_paused"] for e in moves))
+                self.assertLess(max(e["plunge_xy_error_mm"] for e in moves), 2.)
+                self.assertGreater(min(e["plunge_z_error_mm"] for e in moves), -3.)
+                actual = arm.motor_snapshot()[0][:5]
+                np.testing.assert_allclose(self.kin.forward_tcp(actual)[:3, 3],
+                                           self.kin.forward_tcp(path[-1])[:3, 3], atol=1.)
+                commands = np.vstack([prev, *(arm._decode(v)[:5] for r, v in bus.writes
+                                               if r == "Goal_Position" and all(m in v for m in JOINTS))])
+                self.assertLessEqual(np.max(abs(np.diff(commands, axis=0))), self.cfg["motion"]["fine_step_deg"])
 
     def test_213912_stiction_shoulder_lifts_cleanly_with_preload_headroom(self):
         start, prev_sent, tcp, path, bus, arm, events = self._setup_213912_plunge()

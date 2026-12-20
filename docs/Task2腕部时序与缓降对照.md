@@ -2,7 +2,7 @@
 
 ## 当前摘要与记录导航
 
-- **单抓临时对照**　[悬停对中选项与日志](#hover-xy-trial)仅放宽进入缓降的 XY 容差，单次生效，未实机验收。
+- **单抓临时对照**　[悬停对中选项与日志](#hover-xy-trial)仅放宽进入缓降的 XY 容差，单次生效。22:42 已进入下探，[第 12 步偏高冻结](#plunge-feedback)。途中高度暂停线改为 3.5 mm，确认自遮挡窗口改为 4 s，闭爪前仍 <3 mm。新控制仅离线通过。
 - **12 月 20 日 22:22**　[首个跟踪样本写前超时](#hover-expiry)仅 1 次，下一拍恢复。后续掉高回抬与持续失配见[悬停记录](Task2视觉伺服与深度感知规划.md#hover-pitch-limit)。F4 约束重解仅离线验证，未改时效和日志接口。
 - **12 月 20 日 22:15**　排查实机 `213912-VW8njt`（`IBVS_DESCENT 129/129` 零缺测、`pick_plunge_guard 94/94 ok=True`，第 `43/99` 步报 `Plunge feedback failed to recover within 1 s`），修复 [肩轴零上抬余量、饱和代偿死锁、分方向原始 tick 包络与任务空间到位微调](#plunge-feedback)，补齐 14 项下探回归测试并离线全通，待受监护实机复测。
 - **12 月 20 日 21:35**　排查 `205521-rCYrLX` 末段前外置观测消失与反复回抬，接入 [Orbbec FIFO 积压排空、流式 3.96° 重力预紧承接、遮罩边缘漏色几何过滤与正向 FK 自遮挡盲区守卫](#plunge-feedback)。`213912-VW8njt` 实机已验证 `pick_plunge_guard 94/94 ok=True`（零误取消）。
@@ -16,7 +16,7 @@
 | --- | --- |
 | [临时对中选项](#hover-xy-trial) | 单抓对照的两档门限与日志兼容 |
 | [悬停首拍与写前复核](#hover-expiry) | 区分采样帧龄、决策帧龄与写前否决 |
-| [末段反馈日志](#plunge-feedback) | 锁定线、实际高度差、暂停和首写时序 |
+| [末段反馈日志](#plunge-feedback) | 锁定线、22:42 肩肘反向、暂停与闭爪门限、自遮挡时限 |
 | [双 RGB 与移位保护](#rgb-guard) | 单彩色时间戳、切流、日志兼容和四摆位已知平移 |
 | [外置彩色图与 RGB-D 对照](#pick-rgb-replay) | 217 帧复算、单帧计算时间、合成平移与验证边界 |
 | [本轮桌高和容差](#pick-table) | `pick_table`、腕部偏航与独立测深 |
@@ -48,6 +48,8 @@
 <a id="plunge-feedback"></a>
 
 ## 2026-12-20 末段与低位起身日志
+
+**22:42 后的判读**　`224245-1MMeSR` 第 12 步重复记录是旧 3 mm 暂停线触发的反馈纠偏。比较 `actual`、`intended` 与 `sent` 的 F2/F3，区分上行预紧不足和下行卸载太慢。新版本途中 `abs(plunge_z_error_mm) >= 3.5` 暂停，终点和闭爪前仍须 <3 mm。按同轮 `smooth_start.steps` 判断进度，新旧路径细分数不同。自遮挡只按末次有效可见观测的单调时钟计算，最多 4 s，不能用新到的遮挡帧刷新该时间。相机帧时效仍为 250 ms。[复现和实机边界](Task2视觉伺服与深度感知规划.md#plunge-release)。
 
 主入口的 `EXECUTE_GRASP.target_xy_mm` 为锁定的基座 XY，`move_smooth_to` 新增可选 `plunge_xy_mm`（mm）、`max_step_deg`（仅收紧）和 `shoulder_lift_start`（首写前核验）。旧调用不传时不启用这些行为。仿真树未改。
 
