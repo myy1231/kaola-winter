@@ -1,5 +1,22 @@
 # Task 2 腕部时序与缓降对照
 
+## 当前摘要与记录导航
+
+- **生效基线（2026-12-20）**：默认启用 `56 ms` 腕部延迟补偿、三帧联合测速 + 暂停复核（`descent_speed_review`）、逐像素去重与全帧 64-bit CRC32 双层冻结防护、Linux 串口设备互斥锁及 YOLO CUDA Graph 加速（静臂实测 `19.46 → 28.93 Hz`，组合同步巡检与后台叠加待实机复测）。
+- **验证边界**：边界修复与全量单测、离线回放、只读静臂同步对照均已通过；**新版闭环实机验收仍待开展**（先核对机位与设备独占，再执行 `observe 180` 与 `check → pick --track-only → pick`）。
+
+| 锚点 / 章节 | 涵盖内容 |
+| --- | --- |
+| [裸桌自检日志补充](#2026-12-20-裸桌自检日志补充) | `PlaneCheck` 新增字段与 `startup_plane.npz` 存档格式 |
+| [`#serial-exclusion`](#serial-exclusion) | 03:33 串口并发排查与 `SO101ServoBus` 非阻塞文件锁 |
+| [`#pick-performance`](#pick-performance) | 静臂 180 周期耗时分解、YOLO CUDA Graph 与六轴同步巡检 |
+| [`#pick-recording`](#pick-recording) | 双路原图与日志配对检查、`observe 360 --compare-frames` 与新增日志字段 |
+| [`#speed-counts`](#speed-counts) | 棋盘格与旧日志按接收间隔分组的超速/中断统计 |
+| [三种缓降策略离线对照](#2026-12-20-三种缓降策略的离线对照26fae9f-历史基线) | `26fae9f` 两帧、三帧与暂停复核的离线对比与决策 |
+| [`#p0-review`](#p0-review) / [`#p0-fixes`](#p0-fixes) | `452a3df` 默认启用复核、冻结双层防护与三项边界修复回归 |
+
+---
+
 ## 2026-12-20 裸桌自检日志补充
 
 [重放 03:16:53 和 03:20:23 两批同步数据](Task2视觉伺服与深度感知规划.md#table-replay)后，`run.log` 的 `PlaneCheck` 或 `bare_table_check` 增加精修前的 `initial_normal_error_deg`、`initial_offset_error_mm`、`initial_inlier_ratio`，以及最终权重的等效点数 `effective_points` 和失败项 `failed_checks`。角度单位为度，高度单位为 mm，比例为 0–1。旧日志可缺省，未启用多帧精修时初值和等效点数为空。未改运动时间戳、配对方式或 `motion.jsonl`。
