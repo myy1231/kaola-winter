@@ -30,6 +30,73 @@ class RetreatTest(unittest.TestCase):
         self.assertGreater(row["f5_span_deg"], 90.)
         self.assertGreater(row["peak"]["depth_mm"], 10.)
 
+    def test_roll_hold_alone_does_not_resolve_interference(self):
+        row = scan.inspect(("field", scan.FIELD), offset_mm=0.)
+        self.assertEqual(row["max_f5_from_open_deg"], 0.)
+        self.assertEqual(row["status"], "contact")
+        self.assertLess(row["closest"]["fixed_finger"]["mm"], -1.)
+
+    def test_withdrawal_at_symmetry_boundary_keeps_both_fingers_clear(self):
+        layout = replace(scan.FIELD, green=(*scan.FIELD.green[:2], -45.))
+        row = scan.inspect(("field", layout), offset_mm=4.5)
+        self.assertEqual(row["status"], "clear")
+        self.assertFalse(row["other_forbidden_contacts"])
+        self.assertEqual(row["max_f5_from_open_deg"], 0.)
+        self.assertGreater(row["min_z_step_mm"], 0.)
+        self.assertLess(row["max_tcp_xy_from_open_mm"], 4.6)
+        self.assertGreater(row["closest"]["fixed_finger"]["mm"], .5)
+        self.assertGreater(row["closest"]["moving_finger"]["mm"], 10.)
+        self.assertGreater(row["after_7mm"]["fixed_finger"], 1.5)
+
+    def test_tick_replay_keeps_roll_at_in_range_tick(self):
+        layout = replace(scan.FIELD, green=(*scan.FIELD.green[:2], -45.))
+        row = scan.inspect(("field", layout), offset_mm=4.5, ticks=True)
+        self.assertEqual(row["status"], "clear")
+        self.assertEqual(row["f5_span_deg"], 0.)
+        self.assertLess(row["max_f5_from_open_deg"], 360./4095.)
+        self.assertLessEqual(row["max_joint_step_deg"], .55)
+        self.assertFalse(row["other_forbidden_contacts"])
+        self.assertGreater(row["closest"]["fixed_finger"]["mm"], 0.)
+
+    def test_tick_margin_is_sensitive_to_release_position(self):
+        # Same joints, shift only the prescribed cube. A nominally clear path
+        # does not establish a 0.1 mm placement tolerance.
+        cfg = scan.load_config()
+        kin = scan.SO101Kinematics(cfg)
+        layout = replace(scan.FIELD, blue=scan.FAR.blue, green=(*scan.FIELD.green[:2], 35.))
+        model, data = scan.load_scene(cfg, kin, "848x530", layout)
+        hits = set()
+        for sample in scan.planned_samples(cfg, kin, layout, retreat_offset_mm=4.5, retreat_ticks=True):
+            if sample.phase == "open":
+                axis = kin.forward_tool(sample.q)[:2, 0]
+                axis = axis / np.linalg.norm(axis)
+            if sample.phase != "retreat":
+                continue
+            for shift in (0., .1):
+                blue = sample.blue.copy()
+                blue[:2, 3] += shift * axis
+                scan.forward_sample(model, data, kin, replace(sample, blue=blue))
+                if any(scan.contact_kind(model, c.geom, "retreat") == "forbidden" for c in data.contact):
+                    hits.add(shift)
+        self.assertEqual(hits, {.1})
+
+    def test_candidate_preserves_release_and_rejection(self):
+        cfg = scan.load_config()
+        kin = scan.SO101Kinematics(cfg)
+        def until_retreat(**kwargs):
+            for sample in scan.planned_samples(cfg, kin, scan.FIELD, **kwargs):
+                if sample.phase == "retreat":
+                    break
+                yield sample
+        for old, new in zip(until_retreat(), until_retreat(retreat_offset_mm=4.5), strict=True):
+            self.assertEqual((old.phase, old.opening), (new.phase, new.opening))
+            np.testing.assert_array_equal(old.q, new.q)
+            np.testing.assert_array_equal(old.blue, new.blue)
+        layout = replace(scan.FAR, green=(*scan.FAR.green[:2], -40.))
+        row = scan.inspect(("far", layout), offset_mm=4.5)
+        self.assertEqual(row["status"], "unplanned")
+        self.assertIn("tilt", row["reason"])
+
     def test_field_rotation_only(self):
         layout = replace(scan.FIELD, green=(*scan.FIELD.green[:2], -17.38))
         row = scan.inspect(("aligned", layout))

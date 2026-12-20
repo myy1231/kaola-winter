@@ -9,6 +9,7 @@ from ..core.kinematics import SO101Kinematics
 from ..core.servo_bus import minimum_jerk_samples
 from ..perception.cube_model_rgbd import CubePoseEstimate
 from ..scripts.run_task2_pick_stack import _pick_machine, _stack_controller
+from .retreat import continuous_retreat
 from .scene import Layout, planar_pose
 
 
@@ -20,7 +21,8 @@ class Sample:
     blue: np.ndarray
 
 
-def planned_samples(cfg: dict, kin: SO101Kinematics, layout: Layout):
+def planned_samples(cfg: dict, kin: SO101Kinematics, layout: Layout, *,
+                    retreat_offset_mm=None, retreat_ticks=False):
     """用预设布局生成离线检查路点。无相机输入，不运行在线伺服。"""
     table = cfg["geometry"]["table_z_mm"]
     pick_cfg, stack = cfg["state_machine"], cfg["m22_stack"]
@@ -94,5 +96,30 @@ def planned_samples(cfg: dict, kin: SO101Kinematics, layout: Layout):
         return placed
 
     yield from move("open", (current[:5],), opened, released)
-    yield from move("retreat", release.retreat_deg, opened, released)
+    retreat = release.retreat_deg
+    if retreat_offset_mm is not None:
+        retreat = continuous_retreat(kin, release, stack, machine.place_tilt_deg, retreat_offset_mm)
+    if not retreat_ticks:
+        yield from move("retreat", retreat, opened, released)
+    else:
+        # Stress replay of one via path with a one-tick step reserve, as in the bus.
+        # Only withdrawal setpoints are rounded. No live feedback, lag or feedforward.
+        tick = 360. / 4095.
+        # Select the nearest representable angle inside the existing bounds.
+        # For example, rounding 90 degrees to the nearest tick would exceed F4.
+        low, high = kin.bounds
+        first, last = np.ceil(low/tick), np.floor(high/tick)
+        step = limits.copy()
+        step[:5] -= tick
+        via = tuple(np.r_[q, opened] for q in retreat)
+        for row in minimum_jerk_samples(current, via[-1], step, via=via[:-1]):
+            row[:5] = np.clip(np.rint(row[:5]/tick), first, last)*tick
+            kin.check_empty_retreat_step(current[:5], row[:5], release.stack_xy_mm,
+                                         release.stack_yaw_deg, release.extraction_floor_z_mm,
+                                         max_step_deg=limits[0])
+            current = row
+            yield Sample("retreat", current[:5], opened, placed)
+        kin.check_empty_retreat_step(current[:5], release.home_deg, release.stack_xy_mm,
+                                     release.stack_yaw_deg, release.stack_top_z_mm,
+                                     max_step_deg=max(abs(release.home_deg-current[:5])))
     yield from move("return_home", (release.home_deg,), opened, released)

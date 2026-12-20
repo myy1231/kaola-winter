@@ -88,3 +88,24 @@ class StackTest(unittest.TestCase):
         self.assertLess(controls["level"]["relative"]["xy_mm"], 3.)
         self.assertLess(controls["level_same_clearance"]["relative"]["xy_mm"], 3.)
         self.assertLess(controls["level_same_clearance"]["initial_mm"][2], controls["level"]["initial_mm"][2])
+
+    def test_continuous_retreat_avoids_retouch_but_not_opening_drift(self):
+        from task2_visual_servoing.scripts.scan_retreat import FIELD
+
+        layout = replace(FIELD, green=(*FIELD.green[:2], -45.))
+
+        def replay(offset):
+            samples = [(s.phase, s.q) for s in planned_samples(
+                self.cfg, self.kin, layout, retreat_offset_mm=offset)]
+            result, = run(self.cfg, layout, samples, [Case("symmetry")], 1)
+            return result
+
+        original, candidate = replay(None), replay(4.5)
+        self.assertEqual(original["contacts"]["first"]["finger_retouch"]["phase"], "retreat")
+        self.assertNotIn("finger_retouch", candidate["contacts"]["first"])
+        self.assertFalse(candidate["checks"]["geometry"])
+        self.assertGreater(original["states"]["settle"]["relative"]["xy_mm"], 10.)
+        opened = candidate["states"]["open"]["relative"]["xy_mm"]
+        self.assertGreater(opened, 3.)
+        self.assertAlmostEqual(opened, original["states"]["open"]["relative"]["xy_mm"], delta=.05)
+        self.assertAlmostEqual(opened, candidate["states"]["settle"]["relative"]["xy_mm"], delta=.1)
