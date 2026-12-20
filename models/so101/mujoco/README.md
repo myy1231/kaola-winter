@@ -4,6 +4,8 @@
 
 `follower.xml` 是可单独加载的从臂和腕部相机。`wrist_camera.xml` 描述支架、相机外形与视角。两份可加载的 MJCF 均使用同目录下的网格，支持项目的 MuJoCo 3.3.7。
 
+> **基线边界**：本目录为 Task 1 只读基线资产。Task 2 的蓝绿双块、双相机场景与 MuJoCo 离线验证独立维护在 `codex/task2-sim` 分支的 `task2_visual_servoing/sim/`，仅只读复用本目录模型与网格。
+
 ## 在 WSL2 Ubuntu 中查看
 
 在这台电脑的 Ubuntu 终端运行快捷命令即可加载桌面场景。
@@ -12,14 +14,14 @@
 mujoco-so101
 ```
 
-完整的启动命令如下。
+在项目根目录执行完整启动命令如下（若在其他 worktree 中，可共用主目录的 `~/projects/kaola-winter/.venv-mujoco/bin/python`）。
 
 ```bash
 DISPLAY="${DISPLAY:-:0}" \
 GALLIUM_DRIVER=d3d12 \
 MESA_D3D12_DEFAULT_ADAPTER_NAME=NVIDIA \
-/home/myy1231/projects/kaola-winter/.venv-mujoco/bin/python -m mujoco.viewer \
-  --mjcf=/home/myy1231/projects/kaola-winter/models/so101/mujoco/scene.xml
+.venv-mujoco/bin/python -m mujoco.viewer \
+  --mjcf=models/so101/mujoco/scene.xml
 ```
 
 在左侧 **Simulation** 的 **Key** 选中 `observe` 对应的第 0 个关键帧，再点 **Load key**。从 **Rendering → Camera** 选择 `overview` 看整臂，选择 `wrist_cam` 看腕部。可以在 **Control** 中小幅拖动 `wrist_roll`，观察相机转动。保持前五轴目标不动，再改变 `gripper`，观察活动夹指开合。
