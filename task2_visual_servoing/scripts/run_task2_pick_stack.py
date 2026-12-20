@@ -53,6 +53,7 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
     ):
         parser.add_argument("--" + key, action="store_true", help=help_text)
     parser.add_argument("--save-overlay", type=Path, metavar="PNG")
+    parser.add_argument("--save-plane", type=Path, metavar="NPZ", help="Save sparse startup samples before fitting")
     parser.add_argument("--wrist-frames", type=Path, metavar="NEW_DIR",
                         help="Save raw M2.1 frames asynchronously as PNG alongside --motion-log timestamps")
     parser.add_argument("--sync-frames", action="store_true",
@@ -1309,7 +1310,10 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
             cleanup.callback(cv2.destroyAllWindows)
         gemini = Gemini305Stream(cfg, args.sdk_path)
         cleanup.callback(gemini.close)
-        gemini.start()
+        if args.save_plane is None:
+            gemini.start()
+        else:
+            gemini.start(save_plane=args.save_plane)
         print(f"Gemini 裸桌自检 / Bare-table check  {gemini.plane_report}")
         wrist = None
         yolo_gate = None

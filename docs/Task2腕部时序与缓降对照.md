@@ -4,6 +4,8 @@
 
 [重放 03:16:53 和 03:20:23 两批同步数据](Task2视觉伺服与深度感知规划.md#table-replay)后，`run.log` 的 `PlaneCheck` 或 `bare_table_check` 增加精修前的 `initial_normal_error_deg`、`initial_offset_error_mm`、`initial_inlier_ratio`，以及最终权重的等效点数 `effective_points` 和失败项 `failed_checks`。角度单位为度，高度单位为 mm，比例为 0–1。旧日志可缺省，未启用多帧精修时初值和等效点数为空。未改运动时间戳、配对方式或 `motion.jsonl`。
 
+[启动采样存档](Task2实机调试与协作学习手册.md#table-only) `startup_plane.npz` 位于本轮目录顶层。仅保留融合后有效网格点的相机系 `points_cam_mm`（点 × 3）、`depth_mm`（帧 × 点，校正光轴毫米）、`texture_std`（首帧局部灰度标准差），以及 `profile`、`c_inv_mm`、`z_span_mm`、`ref_normal`、`ref_offset_mm`。窗口按采集顺序排列，不含控制时戳，不能参与腕部帧对时。历史 `gemini/*.npz` 仍按独立接收时戳（单调秒）保存同步原图与已校正深度，目录与格式不变。
+
 <a id="serial-exclusion"></a>
 
 ## 2026-12-20 串口并发排查

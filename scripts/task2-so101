@@ -17,6 +17,7 @@ task2-so101 [子命令] [选项] — 启动 Task 2 视觉伺服与 RGB-D 叠放�
   pick [选项]     仅运行 M2.1 追抓蓝块并抬起（等价 --pick-only）
   stack [选项]    仅运行 M2.2 叠放已夹持蓝块（等价 --m22-only）
   check [选项]    只读桌面绿/蓝块 RGB-D 体检（不动机械臂）
+  check --plane-only  只验 Gemini 启动裸桌平面，无需摆放物块
   dry-run [选项]  离线运动学与净空预检（不动机械臂）
 
 示例：

@@ -1,6 +1,12 @@
 """Gemini 裸桌自检的多帧可靠度、几何门限和遮挡回归。"""
 
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -8,6 +14,7 @@ from task2_visual_servoing.config.loader import load_config
 from task2_visual_servoing.perception.gemini305_rgbd import (
     BareTableSamples, Gemini305Stream, _backproject, check_bare_table_plane, sample_bare_table,
 )
+from task2_visual_servoing.scripts import check_green_cube_rgbd, replay_bare_table, run_task2_pick_stack
 
 
 def stream_model(width=848):
@@ -111,6 +118,87 @@ class BareTableTest(unittest.TestCase):
         for invalid in (np.zeros(len(points)), np.ones(len(points)-1), np.full(len(points), np.nan)):
             with self.assertRaisesRegex(ValueError, "quality"):
                 check_bare_table_plane(points, [0, 0, -1], 390., point_quality=invalid)
+
+    def test_archive_reproduces_pass_failure_and_empty_window(self):
+        stream = stream_model()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "rejected.npz"
+            with self.assertRaisesRegex(RuntimeError, "self-check failed"):
+                stream._check_startup_plane(*table_window(stream, 1.2), save_plane=path)
+            original = stream.plane_report
+            with self.assertRaises(FileExistsError):
+                stream._check_startup_plane(*table_window(stream), save_plane=path)
+            accepted = Path(tmp) / "accepted.npz"
+            stream._check_startup_plane(*table_window(stream, ripple=True), save_plane=accepted)
+            empty = Path(tmp) / "empty.npz"
+            with self.assertRaisesRegex(ValueError, "Too few valid points"):
+                stream._check_startup_plane([np.zeros((530, 848), np.float32)] * 15, save_plane=empty)
+            with (patch.object(Gemini305Stream, "start", side_effect=AssertionError("opened camera")),
+                  patch.object(replay_bare_table, "load_config", side_effect=AssertionError("current calibration")),
+                  redirect_stdout(StringIO()) as out):
+                self.assertEqual(replay_bare_table.main([str(accepted)]), 0)
+                self.assertEqual(replay_bare_table.main([str(path), str(empty)]), 1)
+            good, bad, missing = [json.loads(line)["bare_table_check"] for line in out.getvalue().splitlines()]
+            self.assertTrue(good["passed"])
+            self.assertEqual(bad["normal_error_deg"], original.normal_error_deg)
+            self.assertEqual(bad["failed_checks"], ["normal"])
+            self.assertFalse(missing["passed"])
+            self.assertIn("Too few valid points", missing["error"])
+
+    def test_recorded_window_is_not_depth_corrected_twice(self):
+        stream = stream_model()
+        frames, bgr = table_window(stream, ripple=True)
+        stream._check_startup_plane(frames, bgr)
+        with tempfile.TemporaryDirectory() as tmp:
+            for i, depth in enumerate(frames):
+                # 文件名跨位数，必须按数值排序。
+                tick = 10**9 * (i + 1)
+                np.savez_compressed(Path(tmp) / f"{tick}.npz", timestamp_s=i+1., depth_mm=depth, bgr=bgr)
+            with redirect_stdout(StringIO()) as out:
+                self.assertEqual(replay_bare_table.main([tmp]), 0)
+            row, = json.loads(out.getvalue())["window_checks"]
+            self.assertEqual(row["normal_error_deg"], stream.plane_report.normal_error_deg)
+            self.assertEqual(row["offset_error_mm"], stream.plane_report.offset_error_mm)
+            np.savez(Path(tmp) / "2.npz", timestamp_s=1., depth_mm=frames[0], bgr=bgr)
+            with redirect_stderr(StringIO()) as err:
+                self.assertEqual(replay_bare_table.main([tmp]), 1)
+            self.assertIn("timestamp", err.getvalue())
+
+    def test_plane_only_requires_check_and_does_not_diagnose_cubes(self):
+        stream = stream_model()
+        stream._check_startup_plane(*table_window(stream))
+        with (patch.object(check_green_cube_rgbd, "Gemini305Stream") as factory,
+              patch.object(check_green_cube_rgbd, "_diagnose", side_effect=AssertionError("cube check")),
+              redirect_stdout(StringIO()) as out, redirect_stderr(StringIO())):
+            factory.return_value.plane_report = stream.plane_report
+            for flags in (["--skip-plane-check"], ["--offline-image", "x", "y"], ["--save", "cube.png"]):
+                with self.assertRaises(SystemExit):
+                    check_green_cube_rgbd.main(["--plane-only", *flags])
+            factory.assert_not_called()
+            self.assertEqual(check_green_cube_rgbd.main(["--plane-only", "--save-plane", "test.npz"]), 0)
+            factory.return_value.start.assert_called_once_with(skip_plane_check=False, save_plane=Path("test.npz"))
+            factory.return_value.close.assert_called_once()
+            self.assertTrue(json.loads(out.getvalue())["bare_table_check"]["passed"])
+
+    def test_failed_startup_blocks_arm_and_preserves_evidence(self):
+        runner = run_task2_pick_stack
+        stream = stream_model()
+        frames, bgr = table_window(stream, 1.2)
+
+        def reject(**kwargs):
+            stream._check_startup_plane(frames, bgr, save_plane=kwargs["save_plane"])
+
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.object(runner, "Gemini305Stream", return_value=stream),
+              patch.object(stream, "start", side_effect=reject),
+              patch.object(runner, "SO101ServoBus") as bus, patch.object(runner, "WristCameraStream") as wrist):
+            path = Path(tmp) / "startup_plane.npz"
+            args = runner._arguments(["--pick-only", "--save-plane", str(path)])
+            with self.assertRaisesRegex(RuntimeError, "self-check failed"):
+                runner._run_live(load_config(), None, args)
+            wrist.assert_not_called()
+            bus.assert_not_called()
+            self.assertFalse(replay_bare_table._archive(path)["bare_table_check"]["passed"])
 
 
 if __name__ == "__main__":

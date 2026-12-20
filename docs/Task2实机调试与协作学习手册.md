@@ -286,6 +286,24 @@ scripts/task2-so101-save observe 360 --compare-frames
 
 程序正常退出或启动异常时，`close()` 都会在停流前尝试重新启用三项 AE/AWB。
 
+<a id="table-only"></a>
+
+**单独复测裸桌**　复核蓝色底座、相机支架和桌面定位标记。相机接入 WSL 后，退出其他占用相机的程序，保持照明稳定。以下两条命令都只开 Gemini，不连接从臂或腕部相机。
+
+1. 清空工作区，运行 `scripts/task2-so101-save check --plane-only`。只检查启动平面，无需绿块，不生成方块叠加图。建议独立开流 5 次，保留每次结果。若任何一次失败，先看失败项与采样，避免只保留通过的轮次。
+2. 在工作区内按任务摆回蓝块、绿块及边框，再独立运行 `scripts/task2-so101-save check` 5 次。分别核对每轮 `bare_table_check.passed` 和 `green_height_ok`。前者通过但后者失败时查 `green_check.png` 的位置、颜色和遮挡，不能归为裸桌失败。若移动或重新夹紧过支架或底座，须先用棋盘格复检水平定位。两类检查通过也不能单独作为运动许可。
+
+`task2-so101-save` 正常实机入口在采满窗口后、拟合前将稀疏输入写到本轮目录的 `startup_plane.npz`，包括拟合超限或点数不足的轮次。预热或同步取流失败、离线预检以及跳过自检时无此文件。直接使用 Python 入口可通过 `--save-plane 新文件.npz` 指定路径，不覆盖已有文件。若只读或写盘失败，查路径和磁盘空间。
+
+**离线重放**　用实际文件路径替换下方第一条命令的目录。第二条按采样时间对照 12 月 20 日两批历史数据，追加 `--stride 1` 可做滑窗检查。每个来源输出一行 JSON，任何窗口不通过或输入无效时退出码非零。
+
+```bash
+.venv-arm/bin/python -m task2_visual_servoing.scripts.replay_bare_table outputs/task2-so101-runs/run-YYYYMMDD-HHMMSS-XXXXXX/startup_plane.npz
+.venv-arm/bin/python -m task2_visual_servoing.scripts.replay_bare_table outputs/task2-so101-runs/run-20261220-03{1653,2023}*/gemini
+```
+
+启动文件携带当次参考面和深度范围。历史同步帧目录使用当前封板的对应分辨率内参和当前窗口长度，只用于同机位复算。两种输入都已经过视差校正。MP4 画面和热图不含可直接重放的深度。
+
 2026-12-18 实机确认，AE/AWB 开启时，固件手动寄存器仍读出上电默认值 `156 / 16 / 15600 / 16 / 4600`（依次为彩色曝光、彩色增益、深度曝光、深度增益、彩色白平衡），帧元数据也未提供自动收敛值。关闭 AE 会立即切回默认手动曝光，亮光下灰度从 `141.5` 降至 `126.9`。2026-12-11 的 `bare_table_blue_exp156` 在手动 `exp=156/gain=16` 下蓝块灰度为 `53`、深度塌陷 `-6~-7.5 mm`，裸桌自检失败（内点率 `0.187`）。开启 AE 后，`bare_table_blue_ae` 自检通过（内点率 `0.498`），灰度回升至 `136`，两档测高误差为 `-0.33 mm`（`1280×800`）和 `-0.94 mm`（`848×530`）。
 
 ### 3.2 为什么被动双目这么挑“曝光”和“表面纹理”？
@@ -437,7 +455,7 @@ STS3215 是位置控制舵机，没有力矩前馈环，靠自身 PID 扛重力�
 | 5 | **降到一半突然缩回悬停** | 终端打印的跳转 reason | 夹爪横漂、目标移位、遮挡或观测失效 | 按第 2.3 节对比 `descent` 中 TCP 与两路目标的轨迹 |
 | 6 | **绿黄重合，但下探闭爪总偏固定指/活动指一侧** | 侧前方手机慢动作视频 | ① 下探前就偏：`open_tcp_offset_delta_mm` 或 `T_tool_cam`；② 闭爪后被推偏：夹爪推距正常但初始偏置不够 | 微调 `open_tcp_offset_delta_mm[0]`（1 mm 步进） |
 | 7 | **下探浅了/深了（差 3–8 mm）** | 对比实测垫块高 vs 程序 `z_top_mm` | ① Gemini 深度塌陷（查纹理/曝光）；② `grasp_depth_mm` 需微调；③ `F2/F3` 下行重力静差 | 先跑只读工具 `check_green_cube_rgbd --save ...` 对比测高与卡尺实测值，立刻分清是深度问题还是机械问题 |
-| 8 | **启动就报 `bare-table self-check failed`** | 终端打印的 `normal_error_deg` / `offset_error_mm` | ① 桌面上放了大物体挡住采样点；② 支架碰歪了；③ 桌面反光严重 | 清空工作区后用 `task2-so101-save check` 复测。若持续超限，停止运动测试，用棋盘格复核机位，必要时重标 |
+| 8 | **启动就报 `bare-table self-check failed`** | 终端打印的 `normal_error_deg` / `offset_error_mm` | ① 桌面上放了大物体挡住采样点；② 支架碰歪了；③ 桌面反光严重 | 清空工作区后用 [`task2-so101-save check --plane-only`](#table-only) 复测。若持续超限，停止运动测试，用棋盘格复核机位，必要时重标 |
 | 9 | **Gemini 报 `No fresh Gemini cube estimate` 或 `Initial hover` 反复取消** | 确认蓝块在 `workspace_xy_mm` 内且未被夹爪完全遮埋 | 冷光灯偏暗、`S >= 165` 切太狠、无纹理导致深度有效率 `< 30%`，或张爪下探/悬停时遮挡过重触发歧义保护/位姿超时 | 拍一帧 Gemini RGB+Depth 诊断图看掩膜和有效深度率；若在 `Initial hover` 阶段发生，检查 `robot_mask_dilate_px`（默认 `4`）与 `max_cube_top_z_mm`（默认 `115 mm`） |
 | 10 | **抓起后报 `holding False` 或抬升中途停下** | 终端 `Gripper tick ..., load ...` | `tick` 掉出 `[1804, 1830]`（滑脱/偏夹咬边角）或 `load < 35` | 核对实测读数：若抓稳了但 tick 略偏，微调 `holding_tick_range` |
 | 11 | **M2.2 一直卡在 `LOCK_GREEN_TARGET` 或绿块线框飘** | 跑 `check_green_cube_rgbd` 看掩膜与高度 | 绿块反光/曝光偏暗、`green_hsv` 边缘偏青或无铅笔纹理导致深度空洞 | 先复查表面铅笔涂痕与室内冷光；根据 `check_green_cube_rgbd` 实测 HSV 微调 `green_hsv` / `green_min_saturation` |

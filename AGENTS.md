@@ -87,6 +87,7 @@ git show codex/task2-sim:docs/Task2离线仿真方案与验证记录.md | sed -n
 | --- | --- |
 | M2.1 腕部追踪、测速、暂停与回抬 | `scripts/run_task2_pick_stack.py` 的 `_pick_machine`、`_run_pick`、`_sample_q`，`core/wrist_stream.py`，`perception/wrist_tracker.py`，`control/ibvs_controller.py`、`control/m21_state_machine.py` |
 | 相机与编码器时差、原图与日志配对 | 先读[腕部时序与缓降对照](docs/Task2腕部时序与缓降对照.md)，再查实机入口的 `_WristFrames`、`_GeminiFrames` 和 `_run_pick`，只读 `scripts/task2-so101-save observe 360 --compare-frames`（仓库根目录）、`scripts/check_pick_recording.py`、`tests/test_pick_recording.py`、`scripts/calibrate_wrist_latency.py`、`perception/wrist_latency.py`、`tests/test_wrist_latency.py`，对照采集报告、`config/task2.json` 与实机入口的历史插值 |
+| Gemini 裸桌自检与复现 | [实录对照](docs/Task2视觉伺服与深度感知规划.md#table-replay)、`perception/gemini305_rgbd.py` 的 `sample_bare_table`、`check_bare_table_plane`、`_check_startup_plane`，`scripts/check_green_cube_rgbd.py --plane-only`、`scripts/replay_bare_table.py`、`tests/test_bare_table.py`。优先重放当次 `startup_plane.npz`，历史 `gemini/` 仅能复算控制周期采样。两者均已校正，禁止重复套用视差校正 |
 | Gemini 测高、遮挡、M2.2 叠放 | `perception/gemini305_rgbd.py`、`perception/cube_model_rgbd.py`，实机入口的 `_StackVision`、`_run_stack`、`_execute_stack_move`，`control/pbvs_controller.py`、`control/m22_state_machine.py` |
 | 离线仿真、回放、模型与实机差异 | 先读[离线仿真方案与验证记录](docs/Task2离线仿真方案与验证记录.md)，时序与缓降对照读 `scripts/compare_ibvs_timing.py`、`control/descent_speed.py`、`tests/test_ibvs_timing.py`，再对照 `scripts/test_ibvs_sim_offline.py`、`scripts/test_task2_pbvs_sim_offline.py` 和对应实机路径。涉及运动或接触再读 `core/kinematics.py`、`core/servo_bus.py` 与仓库根目录下的 `models/so101/mujoco/README.md`、相关 XML |
 

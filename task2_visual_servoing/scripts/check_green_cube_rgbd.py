@@ -122,6 +122,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--frames", type=int, default=10)
     parser.add_argument("--save", type=Path, metavar="PNG")
     parser.add_argument("--skip-plane-check", action="store_true")
+    parser.add_argument("--plane-only", action="store_true", help="Check startup geometry without requiring cubes")
+    parser.add_argument("--save-plane", type=Path, metavar="NPZ", help="Save sparse startup samples before fitting")
     parser.add_argument("--sdk-path")
     parser.add_argument("--config", type=Path)
     parser.add_argument("--offline-image", type=Path, nargs=2, metavar=("RGB", "DEPTH"),
@@ -131,6 +133,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.frames < 1 or (args.save is not None and args.save.suffix.lower() != ".png"):
         parser.error("--frames must be positive and --save must be a .png file")
+    if (args.plane_only or args.save_plane) and (args.skip_plane_check or args.offline_image):
+        parser.error("--plane-only and --save-plane require the live startup check")
+    if args.plane_only and args.save:
+        parser.error("--plane-only has no cube overlay. Use --save-plane for the startup samples")
     try:
         cv2.setNumThreads(1)
         cfg = load_config(args.config)
@@ -146,7 +152,15 @@ def main(argv: list[str] | None = None) -> int:
             with ExitStack() as cleanup:
                 stream = Gemini305Stream(cfg, args.sdk_path)
                 cleanup.callback(stream.close)
-                stream.start(skip_plane_check=args.skip_plane_check)
+                try:
+                    stream.start(skip_plane_check=args.skip_plane_check, save_plane=args.save_plane)
+                finally:
+                    plane = stream.plane_report
+                    if args.plane_only and plane is not None:
+                        print(json.dumps({"bare_table_check": asdict(plane) | {"normal": plane.normal.tolist()}},
+                                         allow_nan=False))
+                if args.plane_only:
+                    return 0 if plane is not None and plane.passed else 1
                 frames = []
                 deadline = time.monotonic() + max(5., args.frames/10)
                 while len(frames) < args.frames and time.monotonic() < deadline:

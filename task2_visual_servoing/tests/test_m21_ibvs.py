@@ -1840,7 +1840,7 @@ class M21Test(unittest.TestCase):
               patch.object(stream, "_camera_model", side_effect=lambda: events.append("camera_model")),
               patch.object(stream, "_wait_valid_frame", side_effect=wait_valid_frame) as wait_valid,
               patch.object(stream, "_check_startup_plane",
-                           side_effect=lambda *_: events.append("plane_check")) as plane_check):
+                           side_effect=lambda *_, **kw: events.append("plane_check")) as plane_check):
             stream.start(skip_plane_check=skip_plane_check)
             latest_frame = stream._latest_frame
             stream.close()

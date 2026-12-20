@@ -320,6 +320,8 @@ class BareTableSamples:
 def sample_bare_table(depth_frames: list[np.ndarray], bgr: np.ndarray | None, K: np.ndarray,
                       dist: np.ndarray, calibration: dict) -> BareTableSamples:
     """只融合投影桌面内区的采样像素，保持原 4 像素步长、半数有效和行优先顺序。"""
+    if not depth_frames:
+        raise ValueError("At least one depth frame is required")
     shape = depth_frames[0].shape
     if len(shape) != 2 or any(frame.shape != shape for frame in depth_frames):
         raise ValueError("Depth frames must have matching 2D shapes")
@@ -659,7 +661,7 @@ class Gemini305Stream:
             except Exception as error:
                 warnings.warn(f"Gemini optional {name} unavailable: {error}", RuntimeWarning, stacklevel=2)
 
-    def start(self, *, skip_plane_check: bool = False) -> None:
+    def start(self, *, skip_plane_check: bool = False, save_plane: Path | None = None) -> None:
         """按封板档位开启同步 RGB-D，使用 Default 预设和 SW_TD1 软件对齐。
 
         按 ae_warmup_s 预热并全程保持 AE/AWB。关闭自动模式会切回固件的
@@ -668,6 +670,8 @@ class Gemini305Stream:
         """
         if self.pipeline is not None:
             raise RuntimeError("Gemini stream already started")
+        if save_plane is not None and (skip_plane_check or save_plane.suffix.lower() != ".npz"):
+            raise ValueError("Saving bare-table samples requires a plane check and a .npz path")
         try:
             ob = _load_sdk(self.sdk_path)
             self._stop.clear()
@@ -735,7 +739,7 @@ class Gemini305Stream:
                     for _ in range(plane_frames - 1):
                         frame = self._wait_valid_frame(deadline)
                         depths.append(frame[1])
-                self._check_startup_plane(depths, first_bgr)
+                self._check_startup_plane(depths, first_bgr, save_plane=save_plane)
             self._latest_frame = frame
             worker = Thread(target=self._capture, name="gemini305-rgbd", daemon=True)
             # 启动前先保存线程引用，使中途退出仍能清理取流线程。
@@ -808,7 +812,8 @@ class Gemini305Stream:
                 return frame
         raise RuntimeError("Gemini did not produce a synchronized frame with >=75% valid depth")
 
-    def _check_startup_plane(self, depth: np.ndarray | list[np.ndarray], bgr: np.ndarray | None = None) -> None:
+    def _check_startup_plane(self, depth: np.ndarray | list[np.ndarray], bgr: np.ndarray | None = None,
+                             *, save_plane: Path | None = None) -> None:
         """对校正后的 RGB 对齐深度（mm）做裸桌自检，失败时阻止启动。
 
         在工作区投影内采样，拟合 Gemini RGB camera 系平面，和封板记录比对。
@@ -816,9 +821,18 @@ class Gemini305Stream:
         沿桌面平移和面内偏航对该项检查不敏感，须配合物理机位标记。
         """
         ref = self.calibration["bare_table_plane_rgb_cam"]
+        self.plane_report = None
         depths = [depth] if isinstance(depth, np.ndarray) else depth
         samples = sample_bare_table(depths, bgr, self.K, self.dist, self.calibration)
         self.plane_samples = samples
+        # 先存拟合输入，确保超限、退化或有效点不足时仍能重放。只保存稀疏数据，不录整张 RGB。
+        if save_plane is not None:
+            save_plane.parent.mkdir(parents=True, exist_ok=True)
+            with save_plane.open("xb") as output:
+                np.savez_compressed(output, points_cam_mm=samples.points_cam_mm, depth_mm=samples.depth_mm,
+                                    texture_std=samples.texture_std, profile=self.cfg["profile"],
+                                    c_inv_mm=self.c_inv_mm, z_span_mm=self.z_span_mm,
+                                    ref_normal=ref["normal"], ref_offset_mm=ref["offset_mm"])
         self.plane_report = check_bare_table_plane(samples.points_cam_mm, ref["normal"], ref["offset_mm"],
                                                    z_span_mm=self.z_span_mm, point_quality=samples.quality())
         if not self.plane_report.passed:
