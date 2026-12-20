@@ -25,15 +25,23 @@ def first_hits(model, data, origin_m, directions, groups, *, exclude=-1):
     return ids, distances
 
 
+def box_depth(origin, rays, center, rotation, half_size):
+    """光线与有向箱体首次交点参数。相机系 Z 分量为 1 的射线返回光轴深度，未命中为 0。"""
+    local = (origin-center) @ rotation
+    directions = rays @ rotation
+    parallel = abs(directions) < 1e-14
+    outside = np.any(parallel & (abs(local) > half_size), axis=1)
+    inverse = np.divide(1., directions, where=~parallel, out=np.zeros_like(directions))
+    a, b = (-half_size-local)*inverse, (half_size-local)*inverse
+    near = np.where(parallel, -np.inf, np.minimum(a, b)).max(axis=1)
+    far = np.where(parallel, np.inf, np.maximum(a, b)).min(axis=1)
+    hit = ~outside & np.isfinite(far) & (near <= far) & (far > 0)
+    return np.where(hit, np.where(near > 0, near, far), 0.)
+
+
 def box_hits(origin, rays, geom, half_size):
     """不考虑其他遮挡物时，在画幅内穿过指定物块的光线。单位 m。"""
-    rotation = geom.xmat.reshape(3, 3)
-    local = (origin - geom.xpos) @ rotation
-    directions = rays @ rotation
-    with np.errstate(divide="ignore"):
-        a = (-half_size-local)/directions
-        b = (half_size-local)/directions
-    return np.minimum(a, b).max(axis=1).clip(min=0) <= np.maximum(a, b).min(axis=1)
+    return box_depth(origin, rays, geom.xpos, geom.xmat.reshape(3, 3), half_size) > 0
 
 
 class View:

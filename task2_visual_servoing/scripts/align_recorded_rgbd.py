@@ -107,6 +107,7 @@ def carried(cfg, kin, capture, lag_ms):
         center = est.center_xyz_base_mm-kin.cube_edge_mm/2*up
         tool = kin.forward_tool(q)
         observed.append(dict(index=frame["frame_idx"], t_s=t, center_mm=center.tolist(), up=up.tolist(),
+                             rotation=est.rotation_base_cube.tolist(),
                              tool_mm=((center-tool[:3, 3]) @ tool[:3, :3]).tolist(),
                              up_tool=(up @ tool[:3, :3]).tolist(), confidence=est.confidence,
                              iou=est.iou, visible=est.visible_edge_fraction, rmse_px=est.edge_rmse_px))

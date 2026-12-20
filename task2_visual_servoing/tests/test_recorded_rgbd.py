@@ -15,8 +15,10 @@ from task2_visual_servoing.sim.recorded_rgbd import Recording
 HAS_MUJOCO = importlib.util.find_spec("mujoco") is not None
 if HAS_MUJOCO:
     from task2_visual_servoing.scripts.align_recorded_rgbd import alignment_scores
+    from task2_visual_servoing.scripts.check_held_projection import pixel_score
     from task2_visual_servoing.scripts.replay_recorded_transport import (
         PHASES, compare_held, endpoint, recorded_reference)
+    from task2_visual_servoing.sim.visibility import box_depth
 
 
 class CaptureTest(unittest.TestCase):
@@ -48,6 +50,27 @@ class CaptureTest(unittest.TestCase):
 
 @unittest.skipUnless(HAS_MUJOCO, "optional MuJoCo")
 class ReplayTest(unittest.TestCase):
+    def test_box_depth_is_optical_z_and_handles_parallel_slabs(self):
+        rays = np.array([[0., 0., 1.], [.2, 0., 1.], [0., 0., -1.], [0., 1., 0.]])
+        center = np.array([0., 0., 100.])
+        np.testing.assert_allclose(box_depth(np.zeros(3), rays, center, np.eye(3), 20.), [80., 80., 0., 0.])
+        for x, expected in [(20., 80.), (20.1, 0.)]:
+            z = box_depth(np.array([x, 0., 0.]), rays[:1], center, np.eye(3), 20.)
+            self.assertEqual(z[0], expected)
+
+    def test_image_score_does_not_reward_hidden_pixels_or_depth_holes(self):
+        mask = np.ones((18, 20), bool)
+        known = mask.copy()
+        known[:, :5] = False
+        depth = np.full(mask.shape, 505.)
+        predicted = np.where(known, 500., 0.)
+        depth[3, 7] = 0.
+        score = pixel_score(mask, depth, predicted, known)
+        self.assertEqual(score["iou"], 1.)
+        self.assertEqual(score["depth_mm"], 5.)
+        self.assertIsNone(pixel_score(mask, depth*0, predicted, known)["depth_mm"])
+        self.assertIsNone(pixel_score(mask, depth, predicted, ~mask)["iou"])
+
     def test_only_valid_depth_enters_match(self):
         mask = np.array([True, True, True, True])
         obs = np.array([True, True, True, False])
