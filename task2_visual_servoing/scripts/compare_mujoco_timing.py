@@ -24,6 +24,7 @@ def main():
     parser.add_argument("--latency-ms", type=float, default=56.)
     parser.add_argument("--compute-ms", type=float, default=5.)
     parser.add_argument("--mesh", action="store_true", help="增加机械臂网格遮挡对照")
+    parser.add_argument("--solid", action="store_true", help="增加工作区内机械臂同色前景和光轴深度")
     parser.add_argument("--quantize", action="store_true", help="编码器按 4096 tick 量化")
     args = parser.parse_args()
     for name in ("log", "output"):

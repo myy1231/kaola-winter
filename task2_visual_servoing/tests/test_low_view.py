@@ -1,0 +1,84 @@
+"""低位成像、遮挡指标和独立测量回归，全程不打开设备。"""
+
+import importlib.util
+import unittest
+
+import numpy as np
+
+from task2_visual_servoing.config.loader import load_config
+from task2_visual_servoing.core.kinematics import SO101Kinematics
+from task2_visual_servoing.scripts.test_task2_pbvs_sim_offline import observation
+from task2_visual_servoing.sim.sensors import Cameras
+
+HAS_MJ = importlib.util.find_spec("mujoco") is not None
+LAST_Q = np.array([-35.231, 4.098, 25.013, 67.935, -108.942])
+
+
+def cameras(profile, backend):
+    cfg = load_config()
+    cfg["gemini305"]["profile"] = [*profile, 30]
+    return Cameras(cfg, SO101Kinematics(cfg), backend, 7, 8.)
+
+
+class LowViewTest(unittest.TestCase):
+    def test_observation_tracks_image_and_needs_depth(self):
+        cam = cameras((848, 530), "light")
+        view = cam.vision
+        xyz = np.array([225., 85., 37.6])
+        shifted = xyz + [10., 0., 5.]
+        rgb, depth, _ = cam.gem.render(None, observation(shifted, 8.), noise=False)
+        mask = np.zeros_like(view.roi)
+        pose = view.fit(rgb, depth, mask, 4.2, xyz)
+        est = view.external(pose, rgb, depth, mask)
+        self.assertIsNotNone(est)
+        self.assertEqual(est.timestamp_s, 4.2)
+        np.testing.assert_allclose(est.center_xyz_base_mm, shifted, atol=1.)
+        self.assertGreater(est.mask_area_px, 1000)
+        self.assertGreater(est.valid_depth_ratio, .9)
+        self.assertIsNone(view.external(pose, rgb, depth*0, mask))
+        self.assertIsNone(view.fit(rgb, depth*0, mask, 4.2, xyz))
+        self.assertIsNone(view.fit(rgb*0, depth, mask, 4.2, xyz))
+        self.assertIsNone(view.fit(rgb, depth, mask+255, 4.2, xyz))
+
+
+@unittest.skipUnless(HAS_MJ, "optional MuJoCo")
+class ForegroundTest(unittest.TestCase):
+    def test_ray_tiles_match_full_roi_and_camera_depth(self):
+        for profile in ((848, 530), (1280, 800)):
+            with self.subTest(profile=profile):
+                cam = cameras(profile, "solid")
+                layer = cam.arm_layer(LAST_Q, 50.8)
+                full = cam.renderer.layer(cam.data, full=True)
+                for name in ("u", "v", "depth_mm", "bgr"):
+                    np.testing.assert_array_equal(getattr(layer, name), getattr(full, name))
+                rgb, depth, _ = cam.gem.render(None, None, noise=False)
+                hidden = layer.composite(rgb, depth)
+                self.assertGreater(int(hidden.sum()), 7000)
+                self.assertFalse(hidden[cam.gem.roi == 0].any())
+                self.assertGreater(int((rgb[hidden, 0] > rgb[hidden, 2]).sum()), 3000)
+                front = depth.copy()
+                depth[hidden] = 50.
+                self.assertFalse(layer.composite(rgb, depth).any())
+                self.assertTrue(np.all(depth[hidden] < front[hidden]))
+                with self.assertRaises(ValueError):
+                    cam.arm_layer(LAST_Q, np.nan)
+
+    def test_depth_foreground_respects_invalid_and_depth_margin(self):
+        from task2_visual_servoing.scripts.replay_preclose import compare_depth
+
+        result = compare_depth(np.array([True]*5 + [False]), np.full(6, 330.),
+                               np.array([0., np.nan, 300., 280., 319., 250.]),
+                               np.array([255., 320., 302., 325., 320., 204.]))
+        self.assertEqual(result["valid_px"], 3)
+        self.assertEqual(result["iou"], .5)
+        self.assertEqual(result["depth_median_abs_mm"], 2.)
+
+    def test_solid_and_holes_block_the_same_target_rays(self):
+        target = np.array([225., 85., 37.6])
+        stats = []
+        for backend in ("solid", "mesh"):
+            cam = cameras((848, 530), backend)
+            cam.external(.1, target, LAST_Q, LAST_Q)
+            stats.append(cam.stats[-1])
+        for key in ("blue", "hidden", "masked_visible", "remaining"):
+            self.assertEqual(stats[0][key], stats[1][key])

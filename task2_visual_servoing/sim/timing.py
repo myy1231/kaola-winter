@@ -228,6 +228,8 @@ def main(params):
         raise ValueError(f"Invalid parameters, scenarios: {CASES}")
     cadence = read_log(Path(params["log"]), cfg["state_machine"])[0] if params["log"] else [(1/30., .002)]
     backends = ["light", "mujoco"] + (["mesh"] if params["mesh"] else [])
+    if params.get("solid"):
+        backends.append("solid")
     results, comparisons = [], []
     for name in names:
         for backend in backends:
