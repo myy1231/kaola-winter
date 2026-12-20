@@ -1247,6 +1247,32 @@ class M21Test(unittest.TestCase):
         self.assertIsNone(records[0]["gemini_mm"])
         self.assertEqual(len(records[0]["tcp_mm"]), 3)
 
+    def test_hover_resolves_elbow_wrist_when_shoulder_preload_saturates(self):
+        from task2_visual_servoing.scripts.test_task2_pbvs_sim_offline import EncoderBus
+
+        # 18:58:08 远伸悬停完成时的实测角。后续响应为合成静摩擦，F2 不能继续向上。
+        q = np.array([-34.24, 30.81, -45.98, 86.73, -113.45])
+        cube = np.array([316.3, 135.5, 37.7])
+        obs = replace(self.observe(q, cube), center_base_mm=cube, base_yaw_deg=2., orientation_valid=True)
+        controller = StackedIBVSController(self.cfg, self.kin)
+        arm = EncoderBus(q, 2150).arm(self.cfg, self.kin)
+        dt = .04
+        lag = 1. - np.exp(-dt / np.array([.05, .09, .08, .06, .06]))
+        for _ in range(120):
+            tcp = self.kin.forward_tcp(q)[:3, 3]
+            self.assertGreater(tcp[2], 95.)
+            cmd = controller.solve(q, obs, cube[2], 102.7, 25., dt,
+                                   xy_enabled=tcp[2] >= 94.7, min_tcp_z_mm=87.7)
+            sent = arm.send_stream_goal(cmd.q_next_deg, arm.open_gripper_percent(), self.kin.bounds,
+                                        actual_pose=np.r_[q, arm.open_gripper_percent()],
+                                        z_dir="hold", max_step_deg=1.4)
+            drive = sent - q + [0., 2.2, 1.47, .23, 0.]
+            free = np.maximum(0., abs(drive) - [.86, 2., 1.45, .79, .55])
+            q += np.clip(lag * np.sign(drive) * free, -11 * dt, 11 * dt)
+        self.assertAlmostEqual(q[1], 30.81)
+        self.assertLess(abs(tcp[2] - 102.7), 1.5)
+        self.assertLess(np.linalg.norm(tcp[:2] - cube[:2]), 2.)
+
     def test_far_static_descent_with_shoulder_preload_and_slow_feedback(self):
         from task2_visual_servoing.scripts.run_task2_pick_stack import _pick_machine
         from task2_visual_servoing.scripts.test_task2_pbvs_sim_offline import EncoderBus

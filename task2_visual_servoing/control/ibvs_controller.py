@@ -152,8 +152,8 @@ class StackedIBVSController:
         weighted = J.T * self.weight
         regularizer = cfg["damping"] ** 2 * np.eye(5)
         velocity = np.linalg.solve(weighted @ J + regularizer, weighted @ rhs)
-        if descent and self._cmd_ref_q is not None:
-            # 远伸时 F2 常已顶到抗重力预紧上限。单独裁掉 F2 会让肘腕仍按
+        if self._cmd_ref_q is not None:
+            # 远伸悬停和缓降都可能耗尽 F2 抗重力预紧余量。单独裁掉 F2 会让肘腕仍按
             # 肩部可继续上抬的假设运动，导致 TCP 横漂。固定 F2 后重解其余四轴。
             room_deg = max(0., self._cmd_ref_q[1] - q_deg[1] + IBVS_REF_LEAD_LIMIT_DEG)
             shoulder_min = -np.deg2rad(room_deg) / dt
