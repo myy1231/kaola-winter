@@ -8,6 +8,8 @@
 >
 > **2026-12-20 交接**　[启动测深、运动双 RGB](#pick-rgb-status)已接入，离线验证通过。实机暂停，现场仍需验证彩色独立取流、已知位移拦截与持物切回同步 RGB-D。
 >
+> **串口**　[从臂启动恢复](#wsl-serial)仅适用于已共享的指定 CH343。运动期间不会自动重连。
+>
 > **窗口自检**　[WSLg 预览](#wslg-show)已通过。可用 `scripts/task2-so101 dry-run --show` 单独验证，不连接设备。
 >
 > **阅读方式**：本文为 79 KB 完整实机手册。新会话或排障时仅先读下方目录，按章或锚点（如独立裸桌复核 [`#table-only`](#table-only)）局部查阅，勿整文件通读。
@@ -18,7 +20,7 @@
 
 - [第 0 章：全局地图与四步渐进式真机开跑](#第-0-章全局地图与四步渐进式真机开跑)
   - [空爪启动与第一观察位](#observation-1) · [低位条件](#low-start) · [每轮桌高与容差](#pick-table)
-  - [双 RGB 取流、移位与联动切换验收](#pick-rgb-status) · [WSLg 窗口自检](#wslg-show)
+  - [双 RGB 取流、移位与联动切换验收](#pick-rgb-status) · [WSLg 窗口自检](#wslg-show) · [从臂串口](#wsl-serial)
 - [第 1 章（详讲）：M2.1 腕部 IBVS 闭环伺服与调参实战](#第-1-章详讲m21-腕部-ibvs-闭环伺服与调参实战)
 - [第 2 章（详讲）：状态机门限、遮挡判定与盲区下探抓取](#第-2-章详讲状态机门限遮挡判定与盲区下探抓取)
   - [静止块缺测与下探视野](#pick-view) · [末段纠偏和闭爪](#plunge-feedback)
@@ -103,6 +105,10 @@ flowchart TD
 | **Step 1：只读桌面测姿体检** | `.venv-arm/bin/python -m task2_visual_servoing.scripts.check_green_cube_rgbd --save outputs/rgbd_check.png` | **不动机械臂**，验证 Gemini 305 裸桌自检、AE/AWB 预热、蓝/绿双块 HSV 分离与测高 | 裸桌自检通过；绿块/蓝块线框贴合、高度约 `37.6 mm`、置信度达标 |
 | **Step 2：M2.1 接入 Gemini 悬停跟踪** | `.venv-arm/bin/python -m task2_visual_servoing.scripts.run_task2_pick_stack --pick-only --track-only --save-overlay outputs/m21_overlay.png` | 启动自检 + 腕部 IBVS 实时追静态/缓慢挪动蓝块 + 平移和面内偏航跟踪（注：M2.1 依赖腕部遮挡/速度异常门限，不含 M2.2 深度人手守卫） | 用**长柄惰性工具**缓慢平移或转动平放的蓝块（通电期间严禁将手伸入工作区），手臂柔顺跟随无震荡；绿十字与黄点重合；`F5` 随块转动 |
 | **Step 3：M2.1 完整动态追抓** | `.venv-arm/bin/python -m task2_visual_servoing.scripts.run_task2_pick_stack --pick-only --save-overlay outputs/m21_overlay.png` | 全套抓取：悬停跟踪 → 手离场静止收敛 → 受控缓降 → 竖直盲区下探闭爪 → 抬升验证 | 稳稳抓起、居中不侧推打翻、抬升不脱手（注意 `--pick-only` 结束时持物保力矩，需人工接稳再处理） |
+
+<a id="wsl-serial"></a>
+
+**从臂串口（2026-12-20）**　若看到 `device reports readiness to read but returned no data`，先看 `ls -l /dev/serial/by-id/` 和 Windows 端 `usbipd list`。启动时指定节点消失会按配置序列号查找并尝试恢复一次。只使用从臂 `5B90100526` 对应的当前 BUSID，不要照搬上次的编号。若提示未共享，先在 Windows 核对设备再按提示共享。若串口仍存在，排查占用和供电。运动期间断线须先确认现场安全和机械臂状态，不能假定冻结指令已送达。[诊断证据](Task2腕部时序与缓降对照.md#serial-exclusion)。
 
 <a id="wslg-show"></a>
 

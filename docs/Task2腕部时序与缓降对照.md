@@ -2,6 +2,7 @@
 
 ## 当前摘要与记录导航
 
+- **12 月 20 日 20:51**　[从臂 USB/IP 断线与恢复](#serial-exclusion)已完成只读核验。启动最多恢复一次，运动中不重连。
 - **生效基线（2026-12-20）**：默认启用 `56 ms` 腕部延迟补偿、三帧联合测速 + 暂停复核（`descent_speed_review`）、逐像素去重与全帧 64-bit CRC32 双层冻结防护、Linux 串口设备互斥锁及 YOLO CUDA Graph 加速（静臂实测 `19.46 → 28.93 Hz`，组合同步巡检与后台叠加待实机复测）。
 - **12 月 20 日晚**　[静止蓝块缓降](#gemini-pick)两轮到预抓位。19:33 横偏 5.055 mm 未闭爪。[末段反馈](#plunge-feedback)与低位起身已离线回归，未实机复测。
 - **12 月 20 日双 RGB 已接入**　[单彩色取流和移位保护](#rgb-guard)通过离线测试。两轮共 217 帧静止块均在窗内，四摆位 8 mm 合成移位原始漏过 83 组，加余量后 0 组。双向切流、实物位移与周期待现场验证。
@@ -15,7 +16,7 @@
 | [本轮桌高和容差](#pick-table) | `pick_table`、腕部偏航与独立测深 |
 | [静止蓝块与 Gemini 轮廓](#gemini-pick) | 第一观察位、外置偏航、下探角度与 18:49、19:21 对照 |
 | [裸桌自检日志补充](#2026-12-20-裸桌自检日志补充) | `PlaneCheck` 新增字段与 `startup_plane.npz` 存档格式 |
-| [`#serial-exclusion`](#serial-exclusion) | 03:33 串口并发排查与 `SO101ServoBus` 非阻塞文件锁 |
+| [`#serial-exclusion`](#serial-exclusion) | 20:51 USB/IP 断线、启动恢复及 03:33 串口并发排查 |
 | [`#pick-performance`](#pick-performance) | 静臂 180 周期耗时分解、YOLO CUDA Graph 与六轴同步巡检 |
 | [`#pick-recording`](#pick-recording) | 双路原图与日志配对检查、`observe 360 --compare-frames` 与新增日志字段 |
 | [`#speed-counts`](#speed-counts) | 棋盘格与旧日志按接收间隔分组的超速/中断统计 |
@@ -116,7 +117,13 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
 
 <a id="serial-exclusion"></a>
 
-## 2026-12-20 串口并发排查
+## 2026-12-20 从臂断线与串口并发排查
+
+**20:51 USB/IP 断线**　`run-20261220-205052-eb9vGS` 在握手时报告串口空读，无运动记录。`dmesg -T` 同秒出现 `vhci_hcd: connection reset by peer` 及 USB disconnect。WSL 的 by-id 节点已消失。Windows `usbipd state` 显示 CH343 从臂 `5B90100526` 仍在线且已共享，当次 BUSID 为 `3-1`。20:51:54 重新挂载为 `ttyACM0`，只读连接后 EEPROM 匹配、六轴完整，夹爪 2146 tick，包络最低 132.85 mm，随即断开串口，保留挂载。未更改力矩、位置或校准。无法确认连接重置的上游原因。
+
+**启动恢复回归**　`SO101ServoBus.connect()` 保持签名。WSL 上节点缺失时由 `core/wsl_serial.py` 核对 Windows 在线设备实例，仅挂载已共享的唯一匹配项。若初次握手抛出连接异常且节点消失，先释放旧连接和锁，恢复后重新加锁、握手和校验。整个启动最多恢复一次，等待原 by-id 字符设备最多 4 s。手动恢复与正常读取已实测，自动恢复仅用替身覆盖。运行 `.venv-arm/bin/python -B -m unittest task2_visual_servoing.tests.test_{wsl_serial,serial_exclusion,pick_recording,observation_start} task2_visual_servoing.tests.test_m21_ibvs.M21Test.test_bus_quantization_disconnect_and_current_hold`，26 项通过。
+
+**03:33 历史并发风险**
 
 03:32:52 启动的另一轮 `outputs/task2-so101-runs/run-20261220-033252-MN0953/motion.jsonl` 在初始悬停第 60 步后，约 03:33:09 报 `Present_Position` 无状态包，日志含 `freeze` 和 `ConnectionError`。本会话同时段的只读串口对照曾在握手读固件版本时空读。采样前检查端口空闲不能排除相机预热后另一进程才打开端口。两者可能相互干扰，缺少并发打开的精确记录，无法确认因果，也未核实实际停臂状态。该轮不参与测速。
 

@@ -11,6 +11,7 @@ import time
 import numpy as np
 
 from .kinematics import Bounds, JOINTS, MOTORS, SO101Kinematics
+from .wsl_serial import restore_wsl_port
 
 
 class MotionCanceled(RuntimeError):
@@ -173,6 +174,21 @@ class SO101ServoBus:
         """连接配置指定的从臂串口并校验 EEPROM，失败时断开并保留力矩。"""
         if self.robot is not None:
             raise RuntimeError("Servo bus is already connected")
+        port = str(self.cfg["port"])
+        restored = restore_wsl_port(port)
+        try:
+            self._connect_once()
+        except ConnectionError:
+            # USB/IP 可能在握手时复位，udev 稍后才删除节点。仅在确认节点消失时恢复一次。
+            if restored:
+                raise
+            time.sleep(.2)
+            if not restore_wsl_port(port):
+                raise
+            self._connect_once()
+
+    def _connect_once(self) -> None:
+        """每次按当前真实设备重新加锁、握手和核对六轴校准，失败先释放连接。"""
         self._last_sent_q = None
         self._last_sent_gripper = None
         self._last_settled_goal = None
