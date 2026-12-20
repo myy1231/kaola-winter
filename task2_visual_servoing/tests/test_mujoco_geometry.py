@@ -57,6 +57,17 @@ class AlignmentTest(unittest.TestCase):
             np.testing.assert_allclose(uv[0], lens.K[:2, 2])
             self.assertTrue(np.isnan(uv[1]).all())
 
+    def test_board_matches_separate_roll_sweeps_and_low_open_pose(self):
+        from task2_visual_servoing.scripts.check_wrist_housing import measure
+
+        sessions = measure(self.cfg)
+        self.assertEqual(sorted(s["poses"] for s in sessions.values()), [1, 6, 6])
+        for sample in sessions.values():
+            errors = sample["rmse_px"]
+            self.assertLess(errors["model"], 5.)
+            for other in ("optical", "front", "back_32"):
+                self.assertLess(errors["model"], errors[other])
+
 
 @unittest.skipUnless(HAS_MUJOCO, "optional MuJoCo")
 class SceneTest(unittest.TestCase):

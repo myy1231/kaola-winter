@@ -81,6 +81,7 @@ class TimingTest(unittest.TestCase):
             self.assertAlmostEqual(failure["tcp_z_mm"], 32.78, places=2)
         last = cases["mesh_fk"]["rows"][-1]
         self.assertEqual(last["blue"], last["remaining"] + last["hidden"] + last["masked_visible"])
-        # 腕部电路板挡住了约半数原先误计为可见的像素。
-        self.assertAlmostEqual(last["blue"] - last["hidden"], 483, delta=3)
+        # 板背位于支架外侧，独立于标定光心。保留对外形遮挡与 FK 的双重检查。
+        self.assertAlmostEqual(last["blue"] - last["hidden"], 560, delta=3)
+        self.assertAlmostEqual(last["remaining"], 117, delta=3)
         self.assertLess(last["remaining"], .1*last["blue"])

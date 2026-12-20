@@ -13,6 +13,8 @@ from ..core.kinematics import JOINTS, SO101Kinematics
 
 ASSETS = Path(__file__).resolve().parents[2] / "models/so101/mujoco"
 CV_TO_GL = np.diag([1., -1., -1., 1.])
+# 原模块原点位于支架镜头侧，实拍背板在另一面。支架 STL 厚 4.2 mm。
+MOUNT_PLATE_MM = 4.2
 
 
 def pose_mm(position_m, rotation) -> np.ndarray:
@@ -88,9 +90,14 @@ def aligned_follower(cfg: dict, kin: SO101Kinematics, profile: str) -> ET.Elemen
     grip.append(mount)
     module = mount.find("body[@name='wrist_camera_module']")
     wrist = module.find("camera[@name='wrist_cam']")
-    # 原相机在模块局部 -Z 镜头前端，与模块同向。镜头和 PCB 随光心一起移动。
-    module_from_cam = pose_mm(np.fromstring(wrist.get("pos"), sep=" "), np.eye(3))
-    set_transform(module, grip_from_tool @ kin.T_tool_cam @ CV_TO_GL @ np.linalg.inv(module_from_cam))
+    # 机构安装与成像分开。PCB 贴在支架背面，标定光心无需位于镜头前表面。
+    tilt = Rotation.from_euler("xyz", np.fromstring(module.get("euler"), sep=" "))
+    grip_from_module = pose_mm(np.fromstring(module.get("pos"), sep=" "), tilt.as_matrix())
+    pcb = module.find("geom[@name='wrist_camera_pcb']")
+    thickness_mm = 2000 * float(pcb.get("size").split()[2])
+    grip_from_module[:3, 3] += grip_from_module[:3, 2] * (MOUNT_PLATE_MM + thickness_mm)
+    set_transform(module, grip_from_module)
+    set_transform(wrist, np.linalg.inv(grip_from_module) @ grip_from_tool @ kin.T_tool_cam @ CV_TO_GL)
     ext = ET.SubElement(world, "camera", name="gemini305", mode="fixed")
     set_transform(ext, np.asarray(cfg["gemini305"]["calibration"]["T_base_ext"]) @ CV_TO_GL)
     for cam, lens in lenses(cfg, profile).items():
