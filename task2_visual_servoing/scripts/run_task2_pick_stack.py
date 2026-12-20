@@ -102,7 +102,7 @@ def _pick_table_z_mm(cfg: dict, report: PlaneCheck | None) -> float:
 
 def _pick_machine(cfg: dict, kin: SO101Kinematics, bounds: Bounds, track_only: bool,
                   poll_fn: Callable[[], None] | None = None, table_z_mm: float | None = None,
-                  relax_hover_xy: bool = False) -> M21StateMachine:
+                  relax_hover_xy: bool = False, pick_only: bool = False) -> M21StateMachine:
     stack = cfg["m22_stack"]
     # 追踪和缓降始终检查外置观测，仅末段可独立关闭蓝块移位检查。
     top = None if table_z_mm is None else table_z_mm + stack["cube_edge_mm"]
@@ -112,6 +112,10 @@ def _pick_machine(cfg: dict, kin: SO101Kinematics, bounds: Bounds, track_only: b
         check_plunge_shift=cfg["state_machine"].get("check_plunge_shift", True),
         grasp_tilt_deg=stack["pick_grasp_tilt_deg"],
         grasp_tilt_fallbacks_deg=tuple(stack["pick_grasp_tilt_fallbacks_deg"]), poll_fn=poll_fn)
+    # 静止单抓无需迁就外置可见性。远伸时 10° 易逼近伸直位，优先尝试较短的 15° 路径。
+    # 仅重排默认组合，不覆盖自定义候选或联动模式的最小俯角优先策略。
+    if pick_only and not machine.check_plunge_shift and machine.grasp_tilt_fallbacks_deg == (5., 10., 15., 25.):
+        machine.grasp_tilt_fallbacks_deg = (5., 15., 10., 25.)
     if relax_hover_xy:
         machine.hover_settle_xy_mm += .5
     return machine
@@ -127,7 +131,7 @@ def _stack_controller(cfg: dict, kin: SO101Kinematics, bounds: Bounds,
 def _dry_run(cfg: dict, kin: SO101Kinematics, *, pick_only: bool = False) -> None:
     home = np.asarray(cfg["home_deg"])
     kin.check_step_safety(home, home)
-    pick = _pick_machine(cfg, kin, kin.bounds, False)
+    pick = _pick_machine(cfg, kin, kin.bounds, False, pick_only=pick_only)
     settings = cfg["state_machine"]
     top = cfg["geometry"]["table_z_mm"] + cfg["m22_stack"]["cube_edge_mm"]
     target = np.asarray(settings["initial_search_xyz_mm"], dtype=float)
@@ -412,16 +416,15 @@ def _report_hold(live: _LiveArm, phase: str, state: str, reason: str) -> None:
 
 
 def _wait_for_plunge_frame(gemini: Gemini305Stream, max_age_s: float, poll: Callable[[], None]) -> bool:
-    """静止块下探前等有效的 FK 遮罩检测帧，无需检出蓝块。为起步和首次写入预留 80 ms。"""
+    """静止块下探前等相机采集，无需 FK 遮罩或蓝块检测。为起步和首次写入预留 80 ms。"""
     deadline = time.monotonic() + min(.18, max_age_s)
     while True:
         poll()
-        _, image = gemini.get_latest_detection()
+        stamp = gemini.get_capture_timestamp_s()
         now = time.monotonic()
         if now > deadline:
             return False
-        if (image is not None and image.timestamp_s is not None
-                and 0. <= now - image.timestamp_s <= max_age_s - .08):
+        if stamp is not None and 0. <= now - stamp <= max_age_s - .08:
             return True
         if now >= deadline:
             return False
@@ -459,8 +462,9 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
 
     table_z = getattr(live, "pick_table_z_mm", None)
     relax_hover_xy = getattr(live.args, "relax_hover_xy", False)
-    machine = _pick_machine(cfg, kin, live.bounds, live.args.track_only, poll_planning, table_z, relax_hover_xy)
-    if isinstance(getattr(gemini, "roi", None), np.ndarray):
+    machine = _pick_machine(cfg, kin, live.bounds, live.args.track_only, poll_planning, table_z, relax_hover_xy,
+                            getattr(live.args, "pick_only", False))
+    if machine.check_plunge_shift and isinstance(getattr(gemini, "roi", None), np.ndarray):
         camera = cfg["gemini305"]
         dilation = camera["robot_mask_dilate_px"]
         vis_kwargs = dict(
@@ -824,16 +828,18 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 observation_deadline = observation_source = observation_q = None
                 observation_self_occluded = False
                 live.poll()
-                image = None
+                image = capture_s = None
                 if machine.require_external:
                     actual, _ = live.arm.motor_snapshot()
-                    if external_frames is not None or frame_only:
+                    if external_frames is not None:
                         external, image = gemini.get_latest_detection()
                         path = (external_frames.submit(image)
                                 if external_frames is not None and image is not None else None)
                     else:
-                        external = gemini.get_latest_cube()
+                        external = None if frame_only else gemini.get_latest_cube()
                         path = None
+                    if frame_only:
+                        capture_s = gemini.get_capture_timestamp_s()
                     t, wrist_check = time.monotonic(), None
                 else:
                     t, actual, _, wrist_check, external = observe(.006, show=False)
@@ -841,11 +847,11 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 ok = machine.final_grasp_observation_ok(t, actual[:5], wrist_check, external)
                 if ok:
                     if machine.require_external:
-                        source = image if frame_only else external
+                        source = external
                         max_age = settings["external_max_age_s"]
                     else:
                         source, max_age = wrist_check, settings["wrist_max_age_s"]
-                    stamp = None if source is None else source.timestamp_s
+                    stamp = capture_s if frame_only else (None if source is None else source.timestamp_s)
                     if stamp is None or not 0. <= t - stamp <= max_age:
                         ok = False
                         plunge_fault = "plunge observation timestamp missing or expired"
@@ -875,6 +881,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                          "joint_deg": actual[:5].tolist(),
                          "gemini_s": None if external is None else external.timestamp_s,
                          "gemini_frame_s": None if image is None else image.timestamp_s,
+                         "gemini_capture_s": capture_s,
                          "gemini_npz": path, "gemini_queue_full": image is not None and path is None,
                          "ok": ok, "self_occluded": observation_self_occluded,
                          "reason": "" if ok else plunge_fault})
@@ -888,7 +895,10 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                     plunge_fault = "plunge observation deadline expired"
                     return True
                 if frame_only:
-                    return not gemini.has_fresh_detection_frame(t)
+                    if gemini.get_capture_timestamp_s() is None:
+                        plunge_fault = "Gemini capture stale before plunge write"
+                        return True
+                    return False
                 if machine.require_external:
                     latest = gemini.get_latest_cube()
                     if latest is None:
@@ -922,7 +932,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                     plunge_fault = "closure observation deadline expired"
                     return True
                 if frame_only:
-                    if not machine.plunge_corridor_ok(pose_now[:5]) or not gemini.has_fresh_detection_frame(now):
+                    if not machine.plunge_corridor_ok(pose_now[:5]) or gemini.get_capture_timestamp_s() is None:
                         plunge_fault = "TCP outside plunge corridor or stale Gemini frame before closure"
                         return True
                     return False
@@ -942,7 +952,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             try:
                 live.poll()
                 if frame_only:
-                    # 规划后先刷新 FK 遮罩所需的实测位姿。等帧成功也不能替代每步和写前检查。
+                    # 规划后刷新实测位姿。等帧成功也不能替代每步和写前检查。
                     live.arm.motor_snapshot()
                     started = time.monotonic()
                     ready = _wait_for_plunge_frame(gemini, settings["external_max_age_s"], live.poll)
@@ -950,7 +960,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                         log({"event": "pick_plunge_frame_wait", "sample_id": sample_id,
                              "wait_s": time.monotonic() - started, "ok": ready})
                     if not ready:
-                        raise MotionCanceled("Gemini detection frame timeout before plunge")
+                        raise MotionCanceled("Gemini capture frame timeout before plunge")
                 elif machine.require_external and isinstance(gemini, Gemini305Stream):
                     live.arm.motor_snapshot()
                     gemini.wait_for_fresh_cube(min(0.18, settings["external_max_age_s"]),

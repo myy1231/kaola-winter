@@ -337,6 +337,7 @@ class M21StateMachine:
         candidates = (self.grasp_tilt_deg, *self.grasp_tilt_fallbacks_deg)
         has_vis = self.plunge_visible is not None and visibility_target is not None
         passes = ((True, True), (True, False), (False, True), (False, False)) if has_vis else ((False, True), (False, False))
+        # 同一条路径禁止跳换 F5 分支。快筛时沿种子最近分支求解全程，失败仍回退完整枚举。
         for check_vis, fast_screen in passes:
             for tilt in candidates:
                 self._poll()
@@ -359,7 +360,8 @@ class M21StateMachine:
                         self._poll()
                         goal = self.kin.topdown_ik(
                             np.r_[tcp[:2], tcp[2] + t * (final_z - tcp[2])],
-                            start_tilt + t * (tilt - start_tilt), yaw_deg, bounds=bounds, seed=prev)
+                            start_tilt + t * (tilt - start_tilt), yaw_deg, bounds=bounds, seed=prev,
+                            single_roll_branch=fast_screen)
                         # 正方形的 90° 等价解不等于夹爪能在贴近物块时切换抓取方向。
                         if abs(goal[4] - prev[4]) >= 45.:
                             raise ValueError("Wrist roll branch change during plunge")
@@ -369,7 +371,7 @@ class M21StateMachine:
                                                    max_step_deg=float(max(abs(goal - prev))))
                         path.append(goal)
                         prev = goal
-                    lift_path = self._plan_closed_lift(prev, tilt, yaw_deg, final_z)
+                    lift_path = self._plan_closed_lift(prev, tilt, yaw_deg, final_z, fast_screen)
                 except ValueError:
                     continue
                 self._lift_path = lift_path
@@ -381,7 +383,7 @@ class M21StateMachine:
         raise ValueError("No safe grasp tilt for both plunge and lift")
 
     def _plan_closed_lift(self, grasp: np.ndarray, grasp_tilt: float, yaw_deg: float,
-                          final_z: float) -> tuple[np.ndarray, ...]:
+                          final_z: float, single_roll_branch: bool = False) -> tuple[np.ndarray, ...]:
         closed_tcp = self.kin.tcp_offset_mm
         xyz = self.kin.forward_tcp(grasp, closed_tcp)[:3, 3]
         top = final_z + self.cfg["grasp_depth_mm"]
@@ -402,7 +404,8 @@ class M21StateMachine:
                 for z, tilt in ((xyz[2] + 12., grasp_tilt), (height, lift_tilt)):
                     self._poll()
                     goal = self.kin.topdown_ik(np.r_[xyz[:2], z], tilt, yaw_deg,
-                                               tcp_mm=closed_tcp, bounds=bounds, seed=prev)
+                                               tcp_mm=closed_tcp, bounds=bounds, seed=prev,
+                                               single_roll_branch=single_roll_branch)
                     if abs(goal[4] - prev[4]) >= 45.:
                         raise ValueError("Wrist roll branch change during lift")
                     self.kin.check_carried_cube_clearance(

@@ -95,6 +95,16 @@ class PlungeFeedbackTest(unittest.TestCase):
                 self.assertLess(max(e["plunge_xy_error_mm"] for e in self.moves()), .6)
                 self.assertEqual(self.events[-1]["event"], "smooth_done")
 
+    def test_static_single_pick_uses_shorter_far_reach_path_without_changing_stack(self):
+        machine = _pick_machine(self.cfg, self.kin, self.kin.bounds, False, pick_only=True)
+        path = machine._plan_plunge(self.tcp, 20.438, self.lock, 1.728)
+        self.assertEqual(machine.last_grasp_tilt_deg, 15.)
+        self.assertLess(max(abs(np.diff(np.vstack([self.lock, *path, *machine._lift_path])[:, 4]))), 45.)
+        self.assertEqual(self.cfg["m22_stack"]["pick_grasp_tilt_fallbacks_deg"], [5., 10., 15., 25.])
+        dynamic = dict(self.cfg, state_machine=dict(self.cfg["state_machine"], check_plunge_shift=True))
+        guarded = _pick_machine(dynamic, self.kin, self.kin.bounds, False, pick_only=True)
+        self.assertEqual(guarded.grasp_tilt_fallbacks_deg, (5., 10., 15., 25.))
+
     def test_stuck_shoulder_and_delayed_elbow(self):
         # 合成压力条件：F2 固定，其他轴保留起点静差，延迟两拍后跟随。
         self.arm._last_sent_q = self.previous.copy()

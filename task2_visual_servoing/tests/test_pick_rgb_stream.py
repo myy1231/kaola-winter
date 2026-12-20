@@ -157,6 +157,29 @@ class PickStreamTests(unittest.TestCase):
         self.assertIsNone(stream.get_latest_cube())
         self.assertIsNone(stream.get_latest_frame())
 
+    def test_capture_timestamp_survives_missing_mask_but_never_renews_without_a_frame(self):
+        stream = self.stream
+        stream._rgb_table_z_mm = -1.2
+        stream.enable_robot_exclusion(Mock())
+        # 第一帧 FK 来不及生成，第二拍无合格帧。两者都禁止发布蓝块或存图配对。
+        frames = [(self.image, None, 10.), None]
+        with (patch.object(stream, "_read_latest_capture_frame", side_effect=frames),
+              patch.object(stream, "_robot_exclusion_mask", return_value=(False, None)),
+              patch.object(stream._stop, "is_set", side_effect=[False, False, True])):
+            stream._capture()
+        with patch.object(camera.time, "monotonic") as now:
+            for t, expected in ((10.1, 10.), (10.25, 10.), (10.251, None), (9.99, None)):
+                now.return_value = t
+                self.assertEqual(stream.get_capture_timestamp_s(), expected)
+                self.assertEqual(stream.get_latest_detection(), (None, None))
+                self.assertIsNone(stream.get_latest_frame())
+            now.return_value = 10.1
+            stream._stop.set()
+            self.assertIsNone(stream.get_capture_timestamp_s())
+            stream._error = OSError("camera disconnected")
+            with self.assertRaisesRegex(RuntimeError, "capture failed"):
+                stream.get_capture_timestamp_s()
+
     def test_capture_drains_fifo_backlog_to_newest_frame_after_planning_stall(self):
         stream = self.stream
         stream._rgb_table_z_mm = -1.2

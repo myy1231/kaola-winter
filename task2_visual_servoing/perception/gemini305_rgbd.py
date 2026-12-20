@@ -582,6 +582,7 @@ class Gemini305Stream:
         self._stop = Event()
         self._latest = self._detection_frame = None
         self._latest_frame = None
+        self._capture_s: float | None = None
         self.latest_depth_scale_mm: float | None = None
         self._error = None
         self._streaming = False
@@ -732,6 +733,7 @@ class Gemini305Stream:
         try:
             ob = _load_sdk(self.sdk_path)
             self._stop.clear()
+            self._capture_s = None
             self._latest = self._detection_frame = self._latest_frame = self._error = self.plane_report = None
             self.plane_samples = None
             self._rgb_table_z_mm = None
@@ -851,7 +853,7 @@ class Gemini305Stream:
             if self._error is not None:
                 raise RuntimeError("Gemini capture failed") from self._error
             poll()
-            self._latest = self._detection_frame = self._latest_frame = None
+            self._capture_s = self._latest = self._detection_frame = self._latest_frame = None
             self._rgb_table_z_mm = None
             self._open_pipeline(poll)
             frame = self._wait_valid_frame(poll=poll)
@@ -1033,6 +1035,8 @@ class Gemini305Stream:
                             self._latest = self._detection_frame = None
                     continue
                 rgb, depth, timestamp = frame
+                # 已通过解码、设备时间戳及彩色去重。仅用于在线检查，不能补配检测或延长其寿命。
+                self._capture_s = timestamp
                 if depth is not None:
                     self._latest_frame = frame
                 with self._pose_lock:
@@ -1076,8 +1080,17 @@ class Gemini305Stream:
                         self._latest = None
         except Exception as error:
             self._latest = self._detection_frame = None
-            self._latest_frame = None
+            self._capture_s = self._latest_frame = None
             self._error = error
+
+    def get_capture_timestamp_s(self) -> float | None:
+        """返回最近一次合格采集的单调时刻（秒），独立于 FK 遮罩、检测结果和 RGB-D 缓存。"""
+        if self._error is not None:
+            raise RuntimeError("Gemini capture failed") from self._error
+        stamp = self._capture_s
+        if self._stop.is_set() or stamp is None or not 0. <= time.monotonic() - stamp <= self._max_age_s:
+            return None
+        return stamp
 
     def get_latest_frame(self, max_age_s: float | None = None) -> tuple[np.ndarray, np.ndarray, float] | None:
         """读取同一同步帧的 BGR、校正深度（mm）和时间戳（s）。"""
@@ -1171,4 +1184,4 @@ class Gemini305Stream:
                         self._context = self._ob = None
                         self._last_color = self._last_color_us = self._rgb_table_z_mm = None
                         self.disable_robot_exclusion()
-                        self._latest = self._detection_frame = self._latest_frame = None
+                        self._capture_s = self._latest = self._detection_frame = self._latest_frame = None

@@ -84,10 +84,10 @@ class PlungeBlindGuardTest(unittest.TestCase):
 
                 def detection():
                     if delay is None or clock.now - start < delay:
-                        return None, None
-                    return None, SimpleNamespace(timestamp_s=clock.now)
+                        return None
+                    return clock.now
 
-                gemini.get_latest_detection = detection
+                gemini.get_capture_timestamp_s = detection
                 with (patch.object(runner, "time", clock), patch.object(servo_bus, "time", clock),
                       patch.object(runner, "_pick_machine", return_value=machine),
                       patch.object(arm, "move_smooth_to", wraps=arm.move_smooth_to) as move,
@@ -111,14 +111,10 @@ class PlungeBlindGuardTest(unittest.TestCase):
     def test_plunge_wait_rejects_future_or_nearly_expired_frames_and_polls_for_stop(self):
         clock = self._clock()
         gemini = Mock()
-        gemini.get_latest_detection.side_effect = [
-            (None, SimpleNamespace(timestamp_s=clock.now + .1)),
-            (None, SimpleNamespace(timestamp_s=clock.now - .165)),
-            (None, SimpleNamespace(timestamp_s=clock.now)),
-        ]
+        gemini.get_capture_timestamp_s.side_effect = [clock.now + .1, clock.now - .165, clock.now]
         with patch.object(runner, "time", clock):
             self.assertTrue(runner._wait_for_plunge_frame(gemini, .25, lambda: None))
-            self.assertEqual(gemini.get_latest_detection.call_count, 3)
+            self.assertEqual(gemini.get_capture_timestamp_s.call_count, 3)
             with self.assertRaises(KeyboardInterrupt):
                 runner._wait_for_plunge_frame(gemini, .25, Mock(side_effect=KeyboardInterrupt))
 
@@ -126,7 +122,7 @@ class PlungeBlindGuardTest(unittest.TestCase):
         clock = self._clock()
         _, bus, arm, machine, _, gemini, wrist, live = self._setup_stack_plunge(clock, use_default=True)
         gemini.get_latest_cube = lambda: None
-        gemini.get_latest_detection = lambda: (None, SimpleNamespace(timestamp_s=clock.now - .16))
+        gemini.get_capture_timestamp_s = lambda: clock.now - .16
 
         def delayed_write(*args, check_cancel, before_write_cancel, **kwargs):
             self.assertFalse(check_cancel())
@@ -162,7 +158,17 @@ class PlungeBlindGuardTest(unittest.TestCase):
                     return cube, image
 
                 gemini.get_latest_detection = detection
-                gemini.has_fresh_detection_frame = lambda _t: fault != "disconnect"
+                gemini.has_fresh_detection_frame = lambda _t: False
+                gemini.get_capture_timestamp_s = lambda: detection()[1].timestamp_s
+                if fault == "disconnect":
+                    # 起步和本拍检查都有帧，实际写入前才断流。
+                    gemini.get_capture_timestamp_s = Mock(side_effect=[clock.now, clock.now, None])
+                if fault in ("missing", "shifted"):
+                    rows = []
+                    live.motion_log = rows.append
+                    live.gemini_frames = Mock()
+                    if fault == "missing":
+                        gemini.get_latest_detection = lambda: (None, None)
 
                 def closure(*args, before_write_cancel, **kwargs):
                     self.assertFalse(before_write_cancel())
@@ -177,6 +183,12 @@ class PlungeBlindGuardTest(unittest.TestCase):
                       patch.object(arm, "close_gripper_and_verify", side_effect=closure) as close,
                       redirect_stdout(io.StringIO())):
                     runner._run_pick(self.cfg, self.kin, live, gemini, wrist)
+                if fault in ("missing", "shifted"):
+                    guards = [row for row in rows if row["event"] == "pick_plunge_guard"]
+                    self.assertTrue(guards)
+                    self.assertTrue(all(g["ok"] and g["gemini_capture_s"] is not None for g in guards))
+                    if fault == "missing":
+                        self.assertTrue(all(g["gemini_frame_s"] is None for g in guards))
                 self.assertEqual(close.called, fault not in ("stale", "disconnect"))
                 self.assertEqual(machine.complete_action.call_args.kwargs.get("interrupted", False),
                                  fault not in ("missing", "shifted"))
