@@ -21,6 +21,21 @@ def cameras(profile, backend):
 
 
 class LowViewTest(unittest.TestCase):
+    def test_depth_mask_keeps_invalid_pixels_and_near_parts(self):
+        cam = cameras((848, 530), "light")
+        view = cam.vision
+        anchor = np.array([225., 85., 37.6])
+        full = view.mask(LAST_Q)
+        for value in (0., -1., np.nan):
+            invalid = np.full_like(cam.gem.table, value)
+            np.testing.assert_array_equal(view.depth_mask(LAST_Q, invalid, anchor), full)
+        clear = view.depth_mask(LAST_Q, cam.gem.table, anchor)
+        self.assertFalse(np.any((full == 0) & (clear != 0)))
+        self.assertTrue(np.any((full != 0) & (clear == 0)))
+        self.assertTrue(np.any(clear != 0))
+        with self.assertRaises(ValueError):
+            view.depth_mask(LAST_Q, cam.gem.table, anchor*np.nan)
+
     def test_observation_tracks_image_and_needs_depth(self):
         cam = cameras((848, 530), "light")
         view = cam.vision
@@ -43,6 +58,19 @@ class LowViewTest(unittest.TestCase):
 
 @unittest.skipUnless(HAS_MJ, "optional MuJoCo")
 class ForegroundTest(unittest.TestCase):
+    def test_static_endpoint_and_guard_faults(self):
+        from task2_visual_servoing.scripts.compare_plunge_guards import compare
+
+        report = compare(None, every=200, faults=True)
+        base = report["summary"]["top"]
+        gated = report["summary"]["adaptive"]
+        self.assertEqual(base["accepted"], 1)
+        self.assertEqual(gated["accepted"], 2)
+        self.assertLess(gated["p95_error_mm"], 1.)
+        self.assertEqual(gated["faults"], 46)
+        self.assertEqual(gated["missed"], [])
+        self.assertFalse(any(row["arm_recovered_px"] for row in report["rows"]))
+
     def test_ray_tiles_match_full_roi_and_camera_depth(self):
         for profile in ((848, 530), (1280, 800)):
             with self.subTest(profile=profile):

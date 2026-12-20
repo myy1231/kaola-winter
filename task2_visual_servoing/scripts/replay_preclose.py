@@ -83,8 +83,12 @@ def analyze_cycle(folder, item, meta, camera, machine, fit):
         top = vision.top(rgb, z, mask, i)
         pose = vision.fit(rgb, z, mask, i, prior)
         side = vision.external(pose, rgb, z, mask)
+        gated = vision.depth_mask(q, z, prior)
+        expanded = vision.fit(rgb, z, gated, i, prior)
+        adaptive = vision.external(expanded, rgb, z, gated)
         rows.append(dict(index=i, top=estimate_result(machine, top, top_prior, i),
                          contour=estimate_result(machine, side, prior, i),
+                         adaptive=estimate_result(machine, adaptive, prior, i),
                          foreground={k: compare_depth(region, reference_depth, z, v)
                                      for k, v in simulated.items()}))
     return dict(cycle=doc["cycle_idx"], tilt_deg=doc["grasp_tilt_deg"], tick=tick, angles_deg=angles,

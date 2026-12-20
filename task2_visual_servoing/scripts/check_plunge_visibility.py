@@ -14,14 +14,7 @@ from ..sim.trajectory import planned_samples
 from .run_task2_pick_stack import _pick_machine
 
 
-def inspect_plunge(*, profile="848x530", riser_mm=0., yaw_deg=8.):
-    if not 0 <= riser_mm <= 30 or not 0 <= yaw_deg < 90:
-        raise ValueError("Expected a 0–30 mm riser and yaw in [0, 90) degrees")
-    cfg = load_config()
-    cfg["gemini305"]["profile"] = [*map(int, profile.split("x")), 30]
-    kin = SO101Kinematics(cfg)
-    layout = Layout(blue=(*Layout().blue[:2], yaw_deg), riser_mm=riser_mm)
-    target = np.r_[layout.blue[:2], cfg["geometry"]["table_z_mm"] + kin.cube_edge_mm + riser_mm]
+def plunge_samples(cfg, kin, layout):
     path = []
     hover = pregrasp = None
     for index, sample in enumerate(planned_samples(cfg, kin, layout)):
@@ -35,6 +28,18 @@ def inspect_plunge(*, profile="848x530", riser_mm=0., yaw_deg=8.):
             break
     if not path or hover is None or pregrasp is None:
         raise ValueError("Missing hover, descent or plunge in planned path")
+    return hover, pregrasp, path
+
+
+def inspect_plunge(*, profile="848x530", riser_mm=0., yaw_deg=8.):
+    if not 0 <= riser_mm <= 30 or not 0 <= yaw_deg < 90:
+        raise ValueError("Expected a 0–30 mm riser and yaw in [0, 90) degrees")
+    cfg = load_config()
+    cfg["gemini305"]["profile"] = [*map(int, profile.split("x")), 30]
+    kin = SO101Kinematics(cfg)
+    layout = Layout(blue=(*Layout().blue[:2], yaw_deg), riser_mm=riser_mm)
+    target = np.r_[layout.blue[:2], cfg["geometry"]["table_z_mm"] + kin.cube_edge_mm + riser_mm]
+    hover, pregrasp, path = plunge_samples(cfg, kin, layout)
 
     # 每点都给守卫一帧同姿态、无延迟的新观测。即使已拒绝，仍离线检查余下的规划点。
     results = {}
