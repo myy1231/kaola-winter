@@ -10,7 +10,7 @@ import numpy as np
 
 from ..core.kinematics import SO101Kinematics
 from ..core.servo_bus import ARM_STEP_CEILING_DEG
-from ..perception.gemini305_rgbd import ExternalCubeEstimate
+from ..perception.gemini305_rgbd import ExternalCubeEstimate, guarded_shift_mm
 from ..perception.wrist_tracker import WristObservation
 from .descent_speed import SpeedReview, SpeedReviewResult
 from .ibvs_controller import StackedIBVSController
@@ -168,8 +168,9 @@ class M21StateMachine:
         if (ext is not None and ext.confidence >= self.cfg["min_external_confidence"]
                 and np.isfinite(ext.center_xyz_base_mm).all() and np.isfinite(ext.top_z_base_mm)
                 and self._min_external_z_mm <= ext.top_z_base_mm <= self._max_external_z_mm
-                and (self.fixed_z is None or not self.require_external
-                     or abs(ext.top_z_base_mm - self.fixed_z) <= self.cfg["blue_height_tol_mm"])
+                and (ext.matches_table_rgb(self.fixed_z) if ext.valid_depth_ratio is None else
+                     (self.fixed_z is None or not self.require_external
+                      or abs(ext.top_z_base_mm - self.fixed_z) <= self.cfg["blue_height_tol_mm"]))
                 and (ext.timestamp_s is None or 0 <= now - ext.timestamp_s <= self.cfg["external_max_age_s"])
                 and self.kin.point_in_workspace(ext.center_xyz_base_mm[:2])):
             return ext
@@ -235,7 +236,7 @@ class M21StateMachine:
             return "wrist anchor missing"
         # 两路各自相对下降起点测移位，不能把两相机的固定偏差算作推块。
         if ext is not None and self._descent_external is not None:
-            shift = np.linalg.norm(ext.center_xyz_base_mm - self._descent_external)
+            shift = guarded_shift_mm(ext, self._descent_external)
             if not shift <= cfg["push_shift_mm"]:
                 return f"Gemini XYZ shift {shift:.2f} mm (limit {cfg['push_shift_mm']:g})"
         target = obs.center_base_mm[:2]
@@ -276,7 +277,7 @@ class M21StateMachine:
             return self.grasp_observation_ok(now, q, obs, ext)
         external = self._external(now, ext)
         return (external is not None and self._descent_external is not None
-                and np.linalg.norm(external.center_xyz_base_mm - self._descent_external)
+                and guarded_shift_mm(external, self._descent_external)
                 <= self.cfg["push_shift_mm"])
 
     def _plan_plunge(self, tcp: np.ndarray, final_z: float, q: np.ndarray,
@@ -507,7 +508,7 @@ class M21StateMachine:
             if (obs is None and ext is not None and ext.timestamp_s is not None
                     and last is not None and now - ext.timestamp_s <= cfg["wrist_max_age_s"]
                     and now - last <= cfg["lost_s"] and self._descent_external is not None
-                    and np.linalg.norm(ext.center_xyz_base_mm - self._descent_external) <= cfg["push_shift_mm"]
+                    and guarded_shift_mm(ext, self._descent_external) <= cfg["push_shift_mm"]
                     and self._descent_anchor is not None
                     and np.linalg.norm(tcp[:2] - self._descent_anchor) <= cfg["max_descent_error_mm"]
                     and tcp[2] >= self.z_top_mm + cfg["pregrasp_clearance_mm"] - .8):

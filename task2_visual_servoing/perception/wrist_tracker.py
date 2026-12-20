@@ -423,7 +423,7 @@ class WristBlueTracker:
 
         # YOLO 偶发单帧漏检且已有稳定锁时，仅在上帧重投影局部圆窗内短时续跟；无锁绝不盲回纯 HSV。
         if (self._previous_flow is not None and last_uv is not None
-                and self.previous.gate_source != "gemini_rgbd"
+                and self.previous.gate_source not in ("gemini_rgbd", "gemini_rgb")
                 and self._missed_yolo_frames < self._max_missed_yolo_frames):
             self._missed_yolo_frames += 1
             local_gate = np.zeros((self.height, self.width), np.uint8)
@@ -535,7 +535,8 @@ class WristBlueTracker:
         prior = external.center_xyz_base_mm
         if (external.timestamp_s is None or not abs(timestamp_s - external.timestamp_s) <= cfg["max_skew_s"]
                 or not self._min_external_confidence <= external.confidence <= 1.
-                or not .3 <= external.valid_depth_ratio <= 1.
+                or not (external.matches_table_rgb(z_top_mm) if external.valid_depth_ratio is None
+                        else .3 <= external.valid_depth_ratio <= 1.)
                 or not np.isfinite(prior).all() or not self.kin.point_in_workspace(prior[:2])
                 or not abs(external.top_z_base_mm - z_top_mm) <= cfg["max_height_delta_mm"]):
             return None
@@ -679,7 +680,7 @@ class WristBlueTracker:
             recovered = self._recover_rgbd(bgr, camera, z_top_mm, timestamp_s, external, last_uv)
             if recovered is not None:
                 shape = recovered
-                self.last_gate_source = "gemini_rgbd"
+                self.last_gate_source = "gemini_rgb" if external.valid_depth_ratio is None else "gemini_rgbd"
         if shape is None:
             self.invalidate_velocity(primary_failure)
             self._decay(elapsed)

@@ -1,0 +1,88 @@
+"""M2.1 启动定高后的单帧外置 RGB 移位和遮挡回归。"""
+import unittest
+
+import cv2
+import numpy as np
+
+from ..config.loader import load_config
+from ..perception.cube_model_rgbd import detect_blue_cube_from_rgb, project_cube_silhouette
+from ..perception.gemini305_rgbd import build_workspace_roi_mask, guarded_shift_mm
+
+
+class PickRGBGuardTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cv2.setNumThreads(1)
+        cfg = load_config()
+        gem = cfg["gemini305"]
+        cal = gem["calibration"]
+        model = gem["offline_camera_models"]["848x530"]
+        cls.K, cls.dist, cls.T = map(np.asarray, (model["K"], model["dist"], cal["T_base_ext"]))
+        cls.roi = build_workspace_roi_mask((530, 848), cls.K, cls.dist, cls.T,
+                                           cal["workspace_xy_mm"], (cal["table_z_mm"], gem["roi_top_mm"]))
+        cls.hsv, cls.workspace = gem["blue_hsv"], cal["workspace_xy_mm"]
+        cls.limit = cfg["state_machine"]["push_shift_mm"]
+        cls.table = -1.036  # 19:33 启动窗口
+        cls.xyz = np.array([318., 140.5, cls.table + 40.])
+
+    def image(self, xyz, yaw=15.):
+        poly, _ = project_cube_silhouette(xyz, yaw, self.K, self.dist, self.T)
+        bgr = np.zeros((*self.roi.shape, 3), np.uint8)
+        cv2.fillConvexPoly(bgr, np.rint(poly).astype(np.int32), (255, 0, 0))
+        return bgr
+
+    def detect(self, bgr, mask=None):
+        return detect_blue_cube_from_rgb(
+            bgr, self.K, self.dist, self.T, self.roi, self.hsv, self.table,
+            workspace_xy_mm=self.workspace, ignore_mask=mask)
+
+    def test_fixed_height_missing_depth_and_asymmetric_occlusion(self):
+        bgr = self.image(self.xyz)
+        anchor = self.detect(bgr)
+        self.assertIsNone(anchor.valid_depth_ratio)
+        self.assertEqual(anchor.top_z_base_mm, self.table + 40.)
+        self.assertLess(abs(anchor.yaw_deg - 15.), 2.)
+        self.assertLess(np.linalg.norm(anchor.center_xyz_base_mm - self.xyz), 1.)
+        # 只遮住上部，单帧量化误差把实际 -X 8 mm 推移低估至约 7.33 mm。
+        mask = np.zeros_like(self.roi)
+        mask[:349] = 255
+        static = self.detect(bgr, mask)
+        moved = self.detect(self.image(self.xyz - [8., 0., 0.]), mask)
+        self.assertLess(guarded_shift_mm(static, anchor.center_xyz_base_mm), self.limit)
+        delta = np.linalg.norm(moved.center_xyz_base_mm - anchor.center_xyz_base_mm)
+        self.assertLess(delta, self.limit)
+        self.assertGreater(guarded_shift_mm(moved, anchor.center_xyz_base_mm), self.limit)
+        self.assertIsNone(self.detect(bgr * 0, mask))
+
+    def test_yaw_and_translation_under_changing_visibility(self):
+        mask = np.zeros_like(self.roi)
+        mask[382:] = 255
+        for yaw in (0., 45., 75.):
+            anchor = self.detect(self.image(self.xyz, yaw)).center_xyz_base_mm
+            for distance in (8., 12.):
+                for angle in np.deg2rad(np.arange(0., 360., 45.)):
+                    xyz = self.xyz + distance * np.array([np.cos(angle), np.sin(angle), 0.])
+                    moved = self.detect(self.image(xyz, yaw), mask)
+                    if moved is not None:
+                        self.assertGreater(guarded_shift_mm(moved, anchor), self.limit)
+
+    def test_reject_unknown_ambiguous_or_invalid_support(self):
+        bgr = self.image(self.xyz)
+        self.assertIsNone(self.detect(bgr, np.full_like(self.roi, 255)))
+        mask = np.zeros_like(self.roi)
+        mask[:383] = 255
+        self.assertIsNone(self.detect(bgr, mask))
+        self.assertIsNone(self.detect(bgr | self.image(np.array([318., -30., self.xyz[2]]))))
+        # 保留外轮廓但大块内部缺失，不能让填充后的轮廓冒充真实可见面积。
+        bgr[348:385, 436:470] = 0
+        self.assertIsNone(self.detect(bgr))
+        self.assertIsNone(self.detect(self.image(np.array([440., 115., self.xyz[2]]))))
+        with self.assertRaises(ValueError):
+            self.detect(bgr, mask[:-1])
+
+    def test_reject_non_cube_and_low_saturation(self):
+        bgr = self.image(self.xyz)
+        bgr[bgr[:, :, 0] != 0] = (255, 125, 125)
+        self.assertIsNone(self.detect(bgr))
+        cv2.rectangle(bgr, (420, 339), (490, 359), (255, 0, 0), -1)
+        self.assertIsNone(self.detect(bgr))

@@ -4,11 +4,12 @@
 
 - **生效基线（2026-12-20）**：默认启用 `56 ms` 腕部延迟补偿、三帧联合测速 + 暂停复核（`descent_speed_review`）、逐像素去重与全帧 64-bit CRC32 双层冻结防护、Linux 串口设备互斥锁及 YOLO CUDA Graph 加速（静臂实测 `19.46 → 28.93 Hz`，组合同步巡检与后台叠加待实机复测）。
 - **12 月 20 日晚**　[静止蓝块缓降](#gemini-pick)实测两轮均到预抓位。[本轮桌面和外置容差](#pick-table)以 520 条有效测量对照，实机闭爪未验收。
-- **12 月 20 日离线评估**　[启动测桌高后只用外置彩色图定位](#pick-rgb-replay)在 217 帧静止块回放中减小了水平抖动。8 mm 合成位移有 20/336 组未越过 7.5 mm 保护线。下一步复核遮挡和移位，实机仍运行 RGB-D 基线。
+- **12 月 20 日双 RGB 已接入**　[单彩色取流和移位保护](#rgb-guard)通过离线测试。两轮共 217 帧静止块均在窗内，四摆位 8 mm 合成移位原始漏过 83 组，加余量后 0 组。双向切流、实物位移与周期待现场验证。
 - **验证边界**：边界修复与全量单测、离线回放、只读静臂同步对照均已通过；**新版闭环实机验收仍待开展**（先核对机位与设备独占，再执行 `observe 180` 与 `check → pick --track-only → pick`）。
 
 | 锚点 / 章节 | 涵盖内容 |
 | --- | --- |
+| [双 RGB 与移位保护](#rgb-guard) | 单彩色时间戳、切流、日志兼容和四摆位已知平移 |
 | [外置彩色图与 RGB-D 对照](#pick-rgb-replay) | 217 帧复算、单帧计算时间、合成平移与验证边界 |
 | [本轮桌高和容差](#pick-table) | `pick_table`、腕部偏航与独立测深 |
 | [静止蓝块与 Gemini 轮廓](#gemini-pick) | 第一观察位、外置偏航、下探角度与 18:49、19:21 对照 |
@@ -21,6 +22,35 @@
 | [`#p0-review`](#p0-review) / [`#p0-fixes`](#p0-fixes) | `452a3df` 默认启用复核、冻结双层防护与三项边界修复回归 |
 
 ---
+
+<a id="rgb-guard"></a>
+
+## 2026-12-20 双 RGB 取流、移位与时效
+
+- **接口**　主入口按 `state_machine.blue_on_table` 选择启动自检后的彩色管线。旧配置缺项和直接调用 `start()` 均保留同步 RGB-D。`pick_rgb=True` 禁止跳过裸桌自检。纯彩色时 `get_latest_frame()` 不提供深度帧对，`get_latest_detection()` 仍同锁返回估计和检测帧。此时 `DetectionFrame.depth_mm`、`ExternalCubeEstimate.valid_depth_ratio` 为 `None`。新增 `shift_margin_mm`（旧估计默认 0）。仿真树未集成，旧构造调用可继续使用。
+- **时间戳**　彩色帧用主机单调秒，取接收时刻和设备微秒时间加本次流最小观测时差的较早者，扣除相对排队延迟。无法确定首帧固定传输延迟。重复图像、倒序或非有限设备时钟、读帧失败、超龄及断档不续用检测。恢复 RGB-D 重置时钟和缓存，沿用同步对的接收时刻。假管线覆盖过期、丢持物、首轮平面失败和无深度取彩色。
+- **存档**　`pick_recording.gemini_mode` 为 `rgb` 或 `rgbd`，缺省按旧 RGB-D 检查。双 RGB 的 `pick_table` 记本轮桌高、中心、顶面及净空，省去 `height_tol_mm`。同步存图的外置 NPZ 只有 `bgr`、`robot_mask` 和 `timestamp_s`。末段 `pick_plunge_guard` 复用决策编号，记录每次检测帧、对应五轴角和队列状态。补检新增 `rgb_recovery`、`wrist_gate=gemini_rgb`，周期含 `gemini_shift_margin_mm`。联动切回记录 `stack_rgbd_ready.frame_s`。
+- **移位判据**　同一相机的原始位移另加 `√2 / σ_min` mm。σ_min 为物块中心高度处 XY 到像素投影局部雅可比的最小奇异值（px/mm）。按锚点与当前各横纵半像素估算，19:33 约加 1.44 mm，原始定位保持不变。余量仅覆盖局部量化估计，不能担保标定、遮挡、离桌或误分割误差。可见轮廓 IoU ≥0.76、边缘 RMSE ≤2 px、可见比例 ≥0.4，另核对实色顶面覆盖 ≥40%、未遮挡投影覆盖 ≥76%。第二候选面积达主候选一半即拒绝。
+- **复现**　在仓库根目录运行以下命令。两轮各 96 / 121 帧全部检出，相对各轮第一帧加余量的位移最大 2.297 / 2.409 mm，抖动 P95 与[原始对照](#pick-rgb-replay)一致。仍沿用同机位 848×530 档和实录 FK 遮罩，未重新校正历史深度。
+
+```bash
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+.venv-arm/bin/python -B -m task2_visual_servoing.scripts.replay_pick_rgb \
+  outputs/task2-so101-runs/run-20261220-192113-* --compare-depth
+.venv-arm/bin/python -B -m task2_visual_servoing.scripts.replay_pick_rgb \
+  outputs/task2-so101-runs/run-20261220-193347-* --compare-depth \
+  --mask-indices 0 30 60 92 101 110 120 --xy 318 140.5 --xy 320 130 --xy 312 146 --xy 235 -100
+```
+
+| 合成水平位移 | 总数 | 成功定位 | 原始距离 ≤7.5 mm | 加余量后 ≤7.5 mm | 缺测拒绝 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 0 mm | 168 | 168 | 168 | 168 | 0 |
+| 8 mm | 1,344 | 1,339 | 83 | 0 | 5 |
+| 12 mm | 1,344 | 1,332 | 0 | 0 | 12 |
+
+每个摆位用 6 个朝向、7 个遮罩，移动时另扫 8 个方向。17 次缺测均在 [312, 146] mm。另试 [220, 120] mm，首遮罩下无法建立静止锚点，脚本报错，未计入上表。合成图不含真实移位真值采集、动态自遮挡和闭环响应。
+
+**周期核对**　`check_pick_recording` 分列决策或只读周期结束时的帧龄 `wrist_age_ms`、`gemini_age_ms`，周期 `cycle_ms` 和成功流式写入返回间隔 `stream_interval_ms`（保留 HOLD 与被否决写入造成的间隙，平滑动作分段）。后者不代表舵机执行时刻。19:21 / 19:33 历史 RGB-D 写入间隔中位 47.21 / 47.44 ms，P95 为 58.52 / 54.56 ms。两轮都有人为中断，审计均报 `run_error`，19:21 还缺一个决策结束事件。19:33 末段规划使决策结束时帧龄最大超过 4 s，运动写前另取新观测。新取流周期和写入频率仍待实测。
 
 <a id="pick-rgb-replay"></a>
 
@@ -53,7 +83,7 @@
 
 <a id="pick-table"></a>
 
-## 2026-12-20 本轮桌面和蓝块测高容差
+## 2026-12-20 本轮桌面和蓝块测高容差（历史 RGB-D 基线）
 
 `pick_table` 记录本轮 `table_z_mm`、`center_z_mm`、`top_z_mm`、`height_tol_mm`、`clearance_z_mm`。周期记录新增 `tracking_top_z_mm` 和 `wrist_yaw_deg`，后者为 90° 对称的基座面偏航。原 `gemini_mm` 仍是外置独立估计的顶面中心，保留移位和超差诊断。旧日志可缺省新增字段。
 

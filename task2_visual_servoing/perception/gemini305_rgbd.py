@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from importlib import import_module
 from pathlib import Path
@@ -24,11 +25,27 @@ class ExternalCubeEstimate:
     center_xyz_base_mm: np.ndarray
     top_z_base_mm: float
     mask_area_px: int
-    valid_depth_ratio: float
+    valid_depth_ratio: float | None  # 纯彩色估计没有独立测深，禁止用固定 Z 充当有效深度。
     confidence: float
     bbox: tuple[int, int, int, int]
     timestamp_s: float | None = None
     yaw_deg: float | None = None
+    shift_margin_mm: float = 0.0
+
+    def matches_table_rgb(self, top_z_mm: float | None) -> bool:
+        """纯彩色观测仅适用于本轮定高，有明确偏航、时间戳和量化余量。"""
+        return (self.valid_depth_ratio is None and top_z_mm is not None
+                and self.top_z_base_mm == top_z_mm and self.timestamp_s is not None
+                and self.yaw_deg is not None and np.isfinite(self.yaw_deg)
+                and 0 < self.shift_margin_mm < np.inf)
+
+
+def guarded_shift_mm(cube: ExternalCubeEstimate, anchor: np.ndarray) -> float:
+    """相对本路锚点的位移加测量余量，保留旧 RGB-D 估计的零余量语义。"""
+    margin = getattr(cube, "shift_margin_mm", 0.)
+    if not np.isfinite(margin) or margin < 0:
+        return np.inf
+    return float(np.linalg.norm(cube.center_xyz_base_mm[:len(anchor)] - anchor) + margin)
 
 
 @dataclass(frozen=True)
@@ -36,7 +53,7 @@ class DetectionFrame:
     """M2.1 检测实际使用的不可改写数组引用。未检出时也保留原帧。"""
 
     bgr: np.ndarray
-    depth_mm: np.ndarray
+    depth_mm: np.ndarray | None
     robot_mask: np.ndarray
     timestamp_s: float
 
@@ -59,6 +76,14 @@ class PlaneCheck:
     initial_inlier_ratio: float | None = None
     effective_points: float | None = None
     failed_checks: tuple[str, ...] = ()
+
+
+def measured_table_z_mm(reference_z_mm: float, report: PlaneCheck | None) -> float:
+    """封板法向是 base +Z，平面偏移 d 增大即桌面降低。"""
+    if (report is None or not report.passed or not np.isfinite(report.offset_error_mm)
+            or abs(report.offset_error_mm) > 3.):
+        raise RuntimeError("A passing bare-table height measurement is required for M2.1")
+    return float(reference_z_mm - report.offset_error_mm)
 
 
 def apply_disparity_shift_mm(depth_raw_u16: np.ndarray, depth_scale_mm: float,
@@ -560,6 +585,10 @@ class Gemini305Stream:
         self.latest_depth_scale_mm: float | None = None
         self._error = None
         self._streaming = False
+        self._rgb_table_z_mm: float | None = None
+        self._last_color_us = None
+        self._color_clock_offset_s = np.inf
+        self._last_color = None
         self._auto_ids = ()
         self.plane_report = None
         self.plane_samples: BareTableSamples | None = None
@@ -685,7 +714,8 @@ class Gemini305Stream:
             except Exception as error:
                 warnings.warn(f"Gemini optional {name} unavailable: {error}", RuntimeWarning, stacklevel=2)
 
-    def start(self, *, skip_plane_check: bool = False, save_plane: Path | None = None) -> None:
+    def start(self, *, skip_plane_check: bool = False, save_plane: Path | None = None,
+              pick_rgb: bool = False) -> None:
         """按封板档位开启同步 RGB-D，使用 Default 预设和 SW_TD1 软件对齐。
 
         按 ae_warmup_s 预热并全程保持 AE/AWB。关闭自动模式会切回固件的
@@ -694,6 +724,8 @@ class Gemini305Stream:
         """
         if self.pipeline is not None:
             raise RuntimeError("Gemini stream already started")
+        if pick_rgb and skip_plane_check:
+            raise ValueError("RGB picking requires a fresh bare-table check")
         if save_plane is not None and (skip_plane_check or save_plane.suffix.lower() != ".npz"):
             raise ValueError("Saving bare-table samples requires a plane check and a .npz path")
         try:
@@ -701,6 +733,7 @@ class Gemini305Stream:
             self._stop.clear()
             self._latest = self._detection_frame = self._latest_frame = self._error = self.plane_report = None
             self.plane_samples = None
+            self._rgb_table_z_mm = None
             # 提前解析属性 ID，确保选定设备后即使初始化失败也能恢复 AE/AWB。
             self._auto_ids = tuple(getattr(ob.OBPropertyID, "OB_PROP_" + p) for p in self.AUTO)
             self.latest_depth_scale_mm = None
@@ -728,31 +761,8 @@ class Gemini305Stream:
             if preset != "Default":
                 raise RuntimeError("Gemini Default preset readback failed")
 
-            self.pipeline = ob.Pipeline(self.device)
-            config = ob.Config()
-            for sensor, fmt in ((ob.OBSensorType.COLOR_SENSOR, ob.OBFormat.MJPG),
-                                (ob.OBSensorType.DEPTH_SENSOR, ob.OBFormat.Y16)):
-                profiles = self.pipeline.get_stream_profile_list(sensor)
-                config.enable_stream(profiles.get_video_stream_profile(self.width, self.height, fmt, self.fps))
-            # 关闭管线内对齐，由软件滤镜将深度对到畸变 RGB 像素网格，保留深度空洞。
-            config.set_align_mode(ob.OBAlignMode.DISABLE)
-            self._align = ob.AlignFilter(align_to_stream=ob.OBStreamType.COLOR_STREAM)
-            for name, value in (("TargetDistortion", 1.0), ("MatchTargetRes", 1.0), ("GapFillCopy", 0.0)):
-                self._align.set_config_value(name, value)
-                if self._align.get_config_value(name) != value:
-                    raise RuntimeError(f"Gemini alignment readback failed for {name}")
-            self._configure_filters(ob)
-            # 先开彩色和深度 AE、彩色 AWB，避免沿用上次暗曝光造成纯色顶面深度塌陷。
-            self._set_automation(True)
-            self.pipeline.enable_frame_sync()
-            self.pipeline.start(config)
-            self._streaming = True
-            warm_until = time.monotonic() + self.cfg["ae_warmup_s"]
-            while time.monotonic() < warm_until:
-                self.pipeline.wait_for_frames(150)
-            # 固件的手动寄存器只返回默认值，帧元数据也没有自动收敛值。
-            # 保持 AE/AWB 开启，避免切回默认值后画面变暗。
-            self._camera_model()
+            self._ob = ob
+            self._open_pipeline()
             frame = self._wait_valid_frame()
             if not skip_plane_check:
                 plane_frames = int(self.cfg.get("startup_plane_frames", 15))
@@ -764,11 +774,92 @@ class Gemini305Stream:
                         frame = self._wait_valid_frame(deadline)
                         depths.append(frame[1])
                 self._check_startup_plane(depths, first_bgr, save_plane=save_plane)
+            if pick_rgb:
+                self._rgb_table_z_mm = measured_table_z_mm(self.calibration["table_z_mm"], self.plane_report)
+                self._open_pipeline()
+                self._wait_valid_frame()
+            else:
+                self._latest_frame = frame
+            self._start_worker()
+        except BaseException:
+            self.close()
+            raise
+
+    def _start_worker(self) -> None:
+        name = "gemini305-rgb" if self._rgb_table_z_mm is not None else "gemini305-rgbd"
+        self.worker = Thread(target=self._capture, name=name, daemon=True)
+        self.worker.start()
+
+    def _open_pipeline(self, poll: Callable[[], None] | None = None) -> None:
+        """切流时先停旧管线再新建，杜绝旧队列和跨模式时间戳。"""
+        ob = self._ob
+        rgb_only = self._rgb_table_z_mm is not None
+        if self._streaming:
+            self._set_automation(True)
+            self.pipeline.stop()
+            self._streaming = False
+        self.latest_depth_scale_mm = self._last_color_us = self._last_color = None
+        self._color_clock_offset_s = np.inf
+        self.pipeline = ob.Pipeline(self.device)
+        config = ob.Config()
+        sensors = [(ob.OBSensorType.COLOR_SENSOR, ob.OBFormat.MJPG)]
+        if not rgb_only:
+            sensors.append((ob.OBSensorType.DEPTH_SENSOR, ob.OBFormat.Y16))
+        for sensor, fmt in sensors:
+            profiles = self.pipeline.get_stream_profile_list(sensor)
+            config.enable_stream(profiles.get_video_stream_profile(self.width, self.height, fmt, self.fps))
+        # 关闭管线内对齐，由软件滤镜将深度对到畸变 RGB 像素网格，保留深度空洞。
+        config.set_align_mode(ob.OBAlignMode.DISABLE)
+        if not rgb_only:
+            self._align = ob.AlignFilter(align_to_stream=ob.OBStreamType.COLOR_STREAM)
+            for name, value in (("TargetDistortion", 1.0), ("MatchTargetRes", 1.0), ("GapFillCopy", 0.0)):
+                self._align.set_config_value(name, value)
+                if self._align.get_config_value(name) != value:
+                    raise RuntimeError(f"Gemini alignment readback failed for {name}")
+            self._configure_filters(ob)
+        # 先开彩色和深度 AE、彩色 AWB，避免沿用上次暗曝光造成纯色顶面深度塌陷。
+        self._set_automation(True)
+        if rgb_only:
+            self.pipeline.disable_frame_sync()
+        else:
+            self.pipeline.enable_frame_sync()
+        self.pipeline.start(config)
+        self._streaming = True
+        warm_until = time.monotonic() + self.cfg["ae_warmup_s"]
+        while time.monotonic() < warm_until:
+            if poll is not None:
+                poll()
+            self.pipeline.wait_for_frames(150)
+        # 固件的手动寄存器只返回默认值，帧元数据也没有自动收敛值。
+        # 保持 AE/AWB 开启，避免切回默认值后画面变暗。
+        # 单彩色仍选用同设备、同档位的 MJPG。沿用自检时的 RGB 标定，避免查询不存在的深度流。
+        if not rgb_only:
+            self._camera_model()
+
+    def resume_rgbd(self, poll: Callable[[], None]) -> float:
+        """M2.1 持物后恢复同步 RGB-D，等待期间巡检，返回首个合格新帧的单调时刻。"""
+        if self._rgb_table_z_mm is None or not self._streaming or self.worker is None:
+            raise RuntimeError("RGB pick stream is not running")
+        try:
+            self._stop.set()
+            self.worker.join(2.)
+            if self.worker.is_alive():
+                raise RuntimeError("Gemini RGB worker did not stop")
+            self.worker = None
+            if self._error is not None:
+                raise RuntimeError("Gemini capture failed") from self._error
+            poll()
+            self._latest = self._detection_frame = self._latest_frame = None
+            self._rgb_table_z_mm = None
+            self._open_pipeline(poll)
+            frame = self._wait_valid_frame(poll=poll)
+            poll()
+            if not 0 <= time.monotonic() - frame[2] <= self._max_age_s:
+                raise RuntimeError("Gemini synchronized frame expired at handoff")
             self._latest_frame = frame
-            worker = Thread(target=self._capture, name="gemini305-rgbd", daemon=True)
-            # 启动前先保存线程引用，使中途退出仍能清理取流线程。
-            self.worker = worker
-            worker.start()
+            self._stop.clear()
+            self._start_worker()
+            return frame[2]
         except BaseException:
             self.close()
             raise
@@ -789,9 +880,31 @@ class Gemini305Stream:
         )
 
     def _read_frame(self) -> tuple | None:
-        """返回同步 BGR、对齐且校正过的深度（mm）及接收时刻（s），无合格帧时返回 None。"""
+        """返回 BGR、校正深度（mm，纯彩色为 None）及接收时刻（s），无合格帧时返回 None。"""
         frames = self.pipeline.wait_for_frames(150)
         timestamp = time.monotonic()
+        if self._rgb_table_z_mm is not None:
+            color = None if frames is None else frames.get_color_frame()
+            if color is None:
+                return None
+            # 用本次开流以来最小的主机与设备时差估计接收时刻，扣除相对排队时间。
+            # 第一次接收仍有未知传输时延，此时间戳不是绝对曝光时刻。
+            stamp_us = color.get_timestamp_us()
+            if (not np.isfinite(stamp_us) or stamp_us < 0
+                    or (self._last_color_us is not None and stamp_us <= self._last_color_us)):
+                return None
+            self._last_color_us = stamp_us
+            device_s = stamp_us * 1e-6
+            self._color_clock_offset_s = min(self._color_clock_offset_s, timestamp - device_s)
+            stamp = min(timestamp, device_s + self._color_clock_offset_s)
+            if timestamp - stamp > self._max_age_s:
+                return None
+            rgb = cv2.imdecode(np.frombuffer(color.get_data(), dtype=np.uint8), cv2.IMREAD_COLOR)
+            if (rgb is None or rgb.shape[:2] != (self.height, self.width)
+                    or (self._last_color is not None and np.array_equal(rgb, self._last_color))):
+                return None
+            self._last_color = rgb
+            return rgb, None, stamp
         if frames is None or frames.get_depth_frame() is None or frames.get_color_frame() is None:
             return None
         aligned = self._align.process(frames)
@@ -827,13 +940,18 @@ class Gemini305Stream:
         self.latest_depth_scale_mm = float(scale)
         return rgb, corrected, timestamp
 
-    def _wait_valid_frame(self, deadline: float | None = None) -> tuple:
+    def _wait_valid_frame(self, deadline: float | None = None, *,
+                          poll: Callable[[], None] | None = None) -> tuple:
         if deadline is None:
             deadline = time.monotonic() + self.cfg["startup_timeout_s"]
         while time.monotonic() < deadline:
+            if poll is not None:
+                poll()
             frame = self._read_frame()
             if frame is not None:
                 return frame
+        if self._rgb_table_z_mm is not None:
+            raise RuntimeError("Gemini did not produce a fresh color frame")
         raise RuntimeError("Gemini did not produce a synchronized frame with >=75% valid depth")
 
     def _check_startup_plane(self, depth: np.ndarray | list[np.ndarray], bgr: np.ndarray | None = None,
@@ -863,16 +981,20 @@ class Gemini305Stream:
             raise RuntimeError(f"Gemini bare-table self-check failed: {self.plane_report}")
 
     def _capture(self) -> None:
-        """后台消费 RGB-D 帧并发布最近一次顶面估计，供控制循环读取。"""
+        """彩色模式只发布同帧检测。同步 RGB-D 另向 M2.2 发布原始帧对。"""
         try:
             while not self._stop.is_set():
                 with self._pose_lock:
                     generation = self._exclusion_generation
                 frame = self._read_frame()
                 if frame is None:
+                    if self._rgb_table_z_mm is not None:
+                        with self._pose_lock:
+                            self._latest = self._detection_frame = None
                     continue
                 rgb, depth, timestamp = frame
-                self._latest_frame = frame
+                if depth is not None:
+                    self._latest_frame = frame
                 with self._pose_lock:
                     if generation != self._exclusion_generation or timestamp < self._pose_epoch_s:
                         continue
@@ -882,15 +1004,25 @@ class Gemini305Stream:
                         if generation == self._exclusion_generation:
                             self._latest = self._detection_frame = None
                     continue
-                cube = detect_blue_cube_from_rgbd(
-                    rgb, depth, self.K, self.dist, self.T_base_ext, self.roi,
-                    self.cfg["blue_hsv"], self.calibration["table_z_mm"], self.cfg["erode_px"],
-                    self.cfg["top_percentile"], workspace_xy_mm=self.calibration["workspace_xy_mm"],
-                    ignore_mask=robot_mask, max_top_z_mm=self.cfg.get("max_cube_top_z_mm"),
-                    max_footprint_mm=self.cfg.get("max_cube_footprint_mm"),
-                    cube_edge_mm=self.cfg.get("cube_edge_mm", 40.0),
-                    fit_contour=robot_mask is not None,
-                )
+                if self._rgb_table_z_mm is not None:
+                    # 起动和退订期间没有张爪遮罩，禁止无掩膜检测或沿用历史帧。
+                    if robot_mask is None:
+                        continue
+                    from .cube_model_rgbd import detect_blue_cube_from_rgb
+                    cube = detect_blue_cube_from_rgb(
+                        rgb, self.K, self.dist, self.T_base_ext, self.roi, self.cfg["blue_hsv"],
+                        self._rgb_table_z_mm, workspace_xy_mm=self.calibration["workspace_xy_mm"],
+                        ignore_mask=robot_mask, cube_edge_mm=self.cfg["cube_edge_mm"])
+                else:
+                    cube = detect_blue_cube_from_rgbd(
+                        rgb, depth, self.K, self.dist, self.T_base_ext, self.roi,
+                        self.cfg["blue_hsv"], self.calibration["table_z_mm"], self.cfg["erode_px"],
+                        self.cfg["top_percentile"], workspace_xy_mm=self.calibration["workspace_xy_mm"],
+                        ignore_mask=robot_mask, max_top_z_mm=self.cfg.get("max_cube_top_z_mm"),
+                        max_footprint_mm=self.cfg.get("max_cube_footprint_mm"),
+                        cube_edge_mm=self.cfg.get("cube_edge_mm", 40.0),
+                        fit_contour=robot_mask is not None,
+                    )
                 with self._pose_lock:
                     # 采集或检测期间可能切换遮挡状态或跨过位姿断档，禁止旧纪元结果回写。
                     if generation != self._exclusion_generation or timestamp < self._pose_epoch_s:
@@ -912,7 +1044,7 @@ class Gemini305Stream:
         if self._error is not None:
             raise RuntimeError("Gemini capture failed") from self._error
         frame = self._latest_frame
-        if frame is not None and time.monotonic() - frame[2] <= (self._max_age_s if max_age_s is None else max_age_s):
+        if frame is not None and 0 <= time.monotonic() - frame[2] <= (self._max_age_s if max_age_s is None else max_age_s):
             return frame
         return None
 
@@ -967,6 +1099,7 @@ class Gemini305Stream:
                         self.pipeline = self.device = None
                         self._streaming = False
                         self._auto_ids = ()
-                        self._context = None
+                        self._context = self._ob = None
+                        self._last_color = self._last_color_us = self._rgb_table_z_mm = None
                         self.disable_robot_exclusion()
                         self._latest = self._detection_frame = self._latest_frame = None

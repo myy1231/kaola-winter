@@ -34,7 +34,9 @@ from ..perception.cube_model_rgbd import (
     CubePoseEstimate, HandStatus, detect_hand_intrusion_rgbd, detect_held_blue_cube_rgbd, draw_cube_wireframe,
     fit_cube_pose_rgbd, pick_target_visible, project_cube_silhouette, project_fk_exclusion_mask, verify_stacked_cubes_rgbd,
 )
-from ..perception.gemini305_rgbd import Gemini305Stream, PlaneCheck, build_workspace_roi_mask, color_mask
+from ..perception.gemini305_rgbd import (
+    Gemini305Stream, PlaneCheck, build_workspace_roi_mask, color_mask, guarded_shift_mm, measured_table_z_mm,
+)
 from ..perception.wrist_tracker import WristBlueTracker, YoloBlueGate
 from .run_m21_ibvs_pick import _annotated_overlay, _preflight_highgui, _save_overlay
 
@@ -57,7 +59,7 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--wrist-frames", type=Path, metavar="NEW_DIR",
                         help="Save raw M2.1 frames asynchronously as PNG alongside --motion-log timestamps")
     parser.add_argument("--sync-frames", action="store_true",
-                        help="Save M2.1 wrist BMP and Gemini BGR/depth_mm/FK mask beside --motion-log")
+                        help="Save M2.1 wrist BMP and Gemini BGR/FK mask (depth_mm only for RGB-D) beside --motion-log")
     parser.add_argument("--compare-frames", action="store_true",
                         help="Read only. Record both cameras in the middle half of N samples (off/on/on/off)")
     parser.add_argument("--observe-samples", type=int, metavar="N",
@@ -86,11 +88,7 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
 
 
 def _pick_table_z_mm(cfg: dict, report: PlaneCheck | None) -> float:
-    """本轮桌面质心的 base Z。封板法向是 base +Z，平面偏移 d 增大即桌面降低。"""
-    if (report is None or not report.passed or not np.isfinite(report.offset_error_mm)
-            or abs(report.offset_error_mm) > 3.):
-        raise RuntimeError("A passing bare-table height measurement is required for M2.1")
-    return float(cfg["geometry"]["table_z_mm"] - report.offset_error_mm)
+    return measured_table_z_mm(cfg["geometry"]["table_z_mm"], report)
 
 
 def _pick_machine(cfg: dict, kin: SO101Kinematics, bounds: Bounds, track_only: bool,
@@ -240,9 +238,9 @@ class _GeminiFrames(_FrameWriter):
 
     @staticmethod
     def save(path, frame):
-        # 无压缩，保留检测使用的 float32 校正深度和实际遮罩，不复算 FK。
-        np.savez(path, timestamp_s=frame.timestamp_s, bgr=frame.bgr,
-                 depth_mm=frame.depth_mm, robot_mask=frame.robot_mask)
+        # 只存检测实际用过的数组。纯彩色帧不写 depth_mm，避免伪深度及 object/pickle。
+        depth = {} if frame.depth_mm is None else {"depth_mm": frame.depth_mm}
+        np.savez(path, timestamp_s=frame.timestamp_s, bgr=frame.bgr, robot_mask=frame.robot_mask, **depth)
 
 
 class _MotionLog:
@@ -493,10 +491,12 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             if isinstance(elapsed, (float, int)):
                 gate_ms = elapsed
             # 缓存腕部帧时保留实际引导这次补检的 Gemini 帧，不能被后到的外置帧替换。
-            recovery_source = ext if getattr(obs, "gate_source", None) == "gemini_rgbd" else None
+            gate = getattr(obs, "gate_source", None)
+            recovery_source = ext if gate in ("gemini_rgbd", "gemini_rgb") else None
             if recovery_source is not None and getattr(live, "motion_log", None) is not None:
                 live.motion_log({
-                    "event": "rgbd_recovery", "phase": "M2.1", "sample_id": sample_id, "state": machine.state.name,
+                    "event": "rgb_recovery" if gate == "gemini_rgb" else "rgbd_recovery",
+                    "phase": "M2.1", "sample_id": sample_id, "state": machine.state.name,
                     "reason": obs.primary_failure, "visible_iou": round(obs.visible_iou, 4),
                     "wrist_touches_gripper": obs.touches_gripper,
                     "wrist_rectified_area_ratio": round(obs.rectified_area_ratio, 4),
@@ -579,6 +579,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 else round(wrist_obs.target_speed_mm_s, 2),
                 "gemini_mm": None if ext is None else ext.center_xyz_base_mm.round(3).tolist(),
                 "gemini_yaw_deg": None if ext is None else getattr(ext, "yaw_deg", None),
+                "gemini_shift_margin_mm": None if ext is None else getattr(ext, "shift_margin_mm", 0.),
                 "gemini_age_s": None if ext is None or ext.timestamp_s is None else round(now - ext.timestamp_s, 4),
                 "confidence": None if ext is None else round(ext.confidence, 3),
             })
@@ -634,7 +635,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                     anchor = (getattr(machine, "_descent_external", None) if machine.state == PickState.IBVS_DESCENT
                               else reference.center_xyz_base_mm)
                     if isinstance(anchor, np.ndarray):
-                        shift = np.linalg.norm(source.center_xyz_base_mm - anchor)
+                        shift = guarded_shift_mm(source, anchor)
                         if not shift <= settings["push_shift_mm"]:
                             stream_fault = (f"Gemini XYZ shift {shift:.2f} mm "
                                             f"(limit {settings['push_shift_mm']:g}) before stream write")
@@ -678,11 +679,8 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             )
 
             def external_hover_shifted(source) -> bool:
-                if hover_anchor_xyz is not None:
-                    return float(np.linalg.norm(source.center_xyz_base_mm - hover_anchor_xyz)) > settings["push_shift_mm"]
-                return (action.target_xy_mm is None
-                        or float(np.linalg.norm(source.center_xyz_base_mm[:2] - action.target_xy_mm))
-                        > settings["push_shift_mm"])
+                anchor = hover_anchor_xyz if hover_anchor_xyz is not None else action.target_xy_mm
+                return anchor is None or not guarded_shift_mm(source, anchor) <= settings["push_shift_mm"]
 
             def hover_observation_expired() -> bool:
                 t = time.monotonic()
@@ -755,7 +753,16 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 live.poll()
                 if machine.require_external:
                     actual, _ = live.arm.motor_snapshot()
-                    external = gemini.get_latest_cube()
+                    if external_frames is not None:
+                        external, image = gemini.get_latest_detection()
+                        path = external_frames.submit(image) if image is not None else None
+                        log({"event": "pick_plunge_guard", "sample_id": sample_id,
+                             "joint_deg": actual[:5].tolist(),
+                             "gemini_s": None if external is None else external.timestamp_s,
+                             "gemini_frame_s": None if image is None else image.timestamp_s,
+                             "gemini_npz": path, "gemini_queue_full": image is not None and path is None})
+                    else:
+                        external = gemini.get_latest_cube()
                     t, wrist_check = time.monotonic(), None
                 else:
                     t, actual, _, wrist_check, external = observe(.006, show=False)
@@ -1367,10 +1374,12 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
         if args.sync_frames:
             external_frames = _GeminiFrames(args.motion_log.parent / "gemini", motion_log)
             cleanup.callback(external_frames.close)
+        pick_rgb = not args.m22_only and cfg["state_machine"].get("blue_on_table", False)
         if motion_log is not None and not args.m22_only:
             gate_cfg = cfg["wrist_tracker"].get("yolo_gate") or {}
             motion_log({"event": "pick_recording", "observe_samples": args.observe_samples,
                         "wrist": frames is not None, "gemini": external_frames is not None,
+                        "gemini_mode": "rgb" if pick_rgb else "rgbd",
                         "compare": args.compare_frames, "wrist_format": frames.extension if frames else None,
                         "period_s": 1. / cfg["ibvs"]["control_hz"],
                         "latency_s": cfg["wrist_tracker"]["capture_latency_s"],
@@ -1382,10 +1391,10 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
         cleanup.callback(gemini.close)
 
         def start_gemini() -> None:
-            if args.save_plane is None:
-                gemini.start()
-            else:
-                gemini.start(save_plane=args.save_plane)
+            options = {"pick_rgb": True} if pick_rgb else {}
+            if args.save_plane is not None:
+                options["save_plane"] = args.save_plane
+            gemini.start(**options)
             print(f"Gemini 裸桌自检 / Bare-table check  {gemini.plane_report}")
 
         # 只读采集不得配置舵机。已持物的 M2.2 也不得改变姿态或释放预载。
@@ -1450,7 +1459,7 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
             _check_observation_pose(cfg, actual)
             live.poll()
         if wrist is not None:
-            if cfg["state_machine"].get("blue_on_table", False):
+            if pick_rgb:
                 table_z = _pick_table_z_mm(cfg, gemini.plane_report)
                 edge = cfg["m22_stack"]["cube_edge_mm"]
                 live.pick_table_z_mm = table_z
@@ -1458,12 +1467,11 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
                 cleanup.callback(setattr, kin, "clearance_z_mm", kin.clearance_z_mm)
                 kin.clearance_z_mm = max(kin.clearance_z_mm, table_z + cfg["geometry"]["table_clearance_mm"])
                 kin.check_step_safety(actual[:5], actual[:5], bounds=bounds)
-                tolerance = cfg["state_machine"]["blue_height_tol_mm"]
                 print(f"M2.1 本轮桌面 Z={table_z:.2f} mm，蓝块中心 Z={table_z+edge/2:.2f} mm，"
-                      f"顶面 Z={table_z+edge:.2f} mm，测高容差 ±{tolerance:g} mm", flush=True)
+                      f"顶面 Z={table_z+edge:.2f} mm，运动期双 RGB", flush=True)
                 if motion_log is not None:
                     motion_log({"event": "pick_table", "table_z_mm": table_z, "center_z_mm": table_z + edge/2,
-                                "top_z_mm": table_z + edge, "height_tol_mm": tolerance,
+                                "top_z_mm": table_z + edge, "gemini_mode": "rgb",
                                 "clearance_z_mm": kin.clearance_z_mm})
             # 独立清理订阅，正常转入 M2.2 和抓取异常退出时都先解除关联。
             pose_cleanup = cleanup.enter_context(ExitStack())
@@ -1487,6 +1495,15 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
             yolo_gate.close()
         if wrist is not None:
             wrist.close()
+        if pick_rgb:
+            def check_handoff() -> None:
+                live.poll()
+                if not live.holding_ok():
+                    raise MotionCanceled("Lost grasp while restoring Gemini RGB-D")
+
+            stamp = gemini.resume_rgbd(check_handoff)
+            if motion_log is not None:
+                motion_log({"event": "stack_rgbd_ready", "frame_s": stamp})
         return _run_stack(cfg, kin, live, gemini, pick)
 
 

@@ -540,6 +540,8 @@ class TestM22(unittest.TestCase):
 
         def stack(_cfg, _kin, live, _gemini, completed_pick):
             self.assertIs(completed_pick, devices.pick)
+            devices.gemini.start.assert_called_once_with(pick_rgb=True)
+            devices.gemini.resume_rgbd.assert_called_once()
             devices.arm.set_pose_listener.assert_called_with(None)
             devices.gemini.disable_robot_exclusion.assert_called_once_with()
             devices.wrist.close.assert_called_once_with()
@@ -1935,7 +1937,7 @@ class TestM22(unittest.TestCase):
 
     def test_pick_rechecks_changed_gemini_cache_before_motion_and_first_closure_write(self):
         for phase in ("hover", "stream", "plunge", "close"):
-            for change in ("lost", "shifted", "z_shifted", "expired", "unstamped"):
+            for change in ("lost", "shifted", "z_shifted", "expired", "unstamped", "rgb_margin"):
                 with self.subTest(phase=phase, change=change):
                     self._check_pick_cache_change(phase, change)
 
@@ -1968,11 +1970,15 @@ class TestM22(unittest.TestCase):
         wrist.read_latest.return_value = SimpleNamespace(bgr=None, timestamp_s=clock.now)
         tracker.observe.return_value = SimpleNamespace(timestamp_s=clock.now)
         cube = ExternalCubeEstimate(target, 40., 400, 1., 1., (0, 0, 20, 20), clock.now)
+        if change == "rgb_margin":
+            machine.fixed_z = 40.
+            cube = replace(cube, valid_depth_ratio=None, yaw_deg=10., shift_margin_mm=1.4)
         gemini.get_latest_cube.return_value = cube
         replacement = {
             "lost": None, "shifted": replace(cube, center_xyz_base_mm=target + [10., 0., 0.]),
             "z_shifted": replace(cube, center_xyz_base_mm=target + [0., 0., 10.], top_z_base_mm=50.),
             "expired": replace(cube, timestamp_s=clock.now - .3), "unstamped": replace(cube, timestamp_s=None),
+            "rgb_margin": replace(cube, center_xyz_base_mm=target + [7.2, 0., 0.]),
         }[change]
         quantize, write = arm._quantized_goal, bus.write
 

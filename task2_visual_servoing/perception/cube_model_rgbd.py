@@ -13,7 +13,7 @@ from scipy.optimize import minimize
 from scipy.spatial.transform import Rotation
 
 from ..core.kinematics import SO101Kinematics, wrap_angle_90
-from .gemini305_rgbd import _backproject, color_mask, project_robot_exclusion_mask
+from .gemini305_rgbd import ExternalCubeEstimate, _backproject, color_mask, project_robot_exclusion_mask
 
 
 @dataclass(frozen=True)
@@ -400,7 +400,7 @@ def _fit_patch(mask: np.ndarray, ignored: np.ndarray, origin: np.ndarray, seed: 
         rotation = rotation @ rotation_z(spin)
     if estimate_tilt:
         yaw = np.rad2deg(np.arctan2(rotation[1, 0], rotation[0, 0])) % 90.
-    surface_median = float(np.median(abs(_surface_residual(samples, xyz, rotation, half))))
+    surface_median = float(np.median(abs(_surface_residual(samples, xyz, rotation, half)))) if len(samples) else None
     return xyz, yaw, overlap, rmse, visible, rotation, surface_median
 
 
@@ -425,27 +425,101 @@ def pick_target_visible(q_deg: np.ndarray, top_xyz_mm: np.ndarray, yaw_deg: floa
 
 
 def fit_pick_patch(component: np.ndarray, unknown: np.ndarray, bbox: tuple[int, int, int, int],
-                   seed: np.ndarray, base: np.ndarray, K: np.ndarray, dist: np.ndarray, T: np.ndarray,
+                   seed: np.ndarray, base: np.ndarray | None, K: np.ndarray, dist: np.ndarray, T: np.ndarray,
                    edge_mm: float) -> CubePoseEstimate | None:
-    """从本帧可见轮廓和内缩测深点拟合平放蓝块，不把遮罩边缘当作物块边缘。"""
+    """单帧可见轮廓拟合。base 为内缩测深点，纯 RGB 模式传 None 并固定本轮顶面 Z。"""
     x, y, w, h = bbox
     pad = max(23, min(45, max(w, h) // 2))
     a, b = max(0, x - pad), max(0, y - pad)
     patch = np.s_[b:y+h+pad, a:x+w+pad]
     ignored = unknown[patch]
     visible = ((component[patch] != 0) & ~ignored).astype(np.uint8)
+    points = np.empty((0, 3)) if base is None else base
     fit = _fit_patch(visible, ignored, np.array([a, b]), seed, K, dist, T, edge_mm,
-                     None, None, False, None, None, base, False, pick_mode=True)
+                     None, None, False, None, None, points, False, pick_mode=True)
     if fit is None:
         return None
     xyz, yaw, iou, rmse, fraction, rotation, _ = fit
-    # 以全部内缩点验证顶面与立面，不能仅用稀疏的斜拍侧面评价深度一致性。
-    residual = float(np.median(abs(_surface_residual(base, xyz, rotation, edge_mm / 2))))
-    if not (iou >= .76 and rmse <= 2. and fraction >= .4 and residual <= 3.):
+    if not (iou >= .76 and rmse <= 2. and fraction >= .4):
         return None
+    residual = None
+    if base is not None:
+        # RGB-D 保留全部内缩点的顶面和立面检验，缺深度时拒绝。
+        if not len(base):
+            return None
+        residual = float(np.median(abs(_surface_residual(base, xyz, rotation, edge_mm / 2))))
+        if not residual <= 3.:
+            return None
     confidence = iou * min(1., fraction / .7) / (1. + rmse / 6.)
     return CubePoseEstimate(xyz, yaw, iou, rmse, confidence, visible_edge_fraction=fraction,
                             rotation_base_cube=rotation, surface_residual_median_mm=residual)
+
+
+def detect_blue_cube_from_rgb(rgb_bgr: np.ndarray, K: np.ndarray, dist: np.ndarray,
+                              T_base_ext: np.ndarray, roi_mask: np.ndarray, blue_hsv: list,
+                              table_z_mm: float, *, workspace_xy_mm: np.ndarray | None = None,
+                              ignore_mask: np.ndarray | None = None,
+                              cube_edge_mm: float = 40.) -> ExternalCubeEstimate | None:
+    """M2.1 单帧平放蓝块。Z 来自启动桌面，XY 与偏航只由本帧未遮挡轮廓确定。"""
+    if (rgb_bgr.shape != (*roi_mask.shape, 3) or roi_mask.ndim != 2
+            or (ignore_mask is not None and ignore_mask.shape != roi_mask.shape)):
+        raise ValueError("Gemini RGB, workspace and robot mask sizes disagree")
+    if not np.isfinite(table_z_mm) or not (np.isfinite(cube_edge_mm) and cube_edge_mm > 0):
+        raise ValueError("Invalid pick table height or cube edge")
+    unknown = roi_mask == 0
+    if ignore_mask is not None:
+        unknown |= ignore_mask != 0
+    mask = color_mask(rgb_bgr, blue_hsv, min_saturation=165)
+    mask[roi_mask == 0] = 0
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    mask[unknown] = 0
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    contour = max(contours, key=cv2.contourArea)
+    area = cv2.contourArea(contour)
+    # 蓝爪的遮罩外可能残留小色块。若另有面积相近的候选，禁止在两者间跳转。
+    if area < 64 or any(c is not contour and cv2.contourArea(c) >= .5 * area for c in contours):
+        return None
+    bbox = cv2.boundingRect(contour)
+    x, y, w, h = bbox
+    pixel = np.array([[[x + (w-1)/2, y + (h-1)/2]]])
+    uv = cv2.undistortPoints(pixel, K, dist)[0, 0]
+    ray = T_base_ext[:3, :3] @ np.r_[uv, 1.]
+    origin = T_base_ext[:3, 3]
+    if abs(ray[2]) < 1e-8:
+        return None
+    distance = (table_z_mm + cube_edge_mm/2 - origin[2]) / ray[2]
+    if not (np.isfinite(distance) and distance > 0):
+        return None
+    seed = origin + distance * ray
+    seed[2] = table_z_mm + cube_edge_mm
+    component = np.zeros_like(mask)
+    cv2.drawContours(component, [contour], 0, 255, -1)
+    fit = fit_pick_patch(component, unknown, bbox, seed, None, K, dist, T_base_ext, cube_edge_mm)
+    if fit is None or not _in_workspace(fit.center_xyz_base_mm[None, :2], workspace_xy_mm)[0]:
+        return None
+    # 用原掩膜复核顶面和整个可见投影，防止填外轮廓掩盖大块内部缺失。
+    xyz = fit.center_xyz_base_mm
+    poly, top = project_cube_silhouette(xyz, fit.yaw_deg, K, dist, T_base_ext, cube_edge_mm=cube_edge_mm)
+    if np.any(poly < 0.) or np.any(poly >= np.array(roi_mask.shape[::-1]) - 1):
+        return None
+    face = np.zeros_like(mask)
+    cv2.fillConvexPoly(face, np.rint(top).astype(np.int32), 1)
+    if np.count_nonzero(face & mask) < .4 * max(1, np.count_nonzero(face)):
+        return None
+    cv2.fillConvexPoly(face, np.rint(poly).astype(np.int32), 1)
+    if np.count_nonzero(face & mask) < .76 * max(1, np.count_nonzero(face & ~unknown)):
+        return None
+    # 锚点、当前帧各预留横纵半像素的量化误差。用局部投影最不敏感方向换算为
+    # mm，交给守卫加在位移上。此余量不涵盖标定偏差、误分割或物块离桌。
+    center = xyz - np.array([0., 0., cube_edge_mm/2])
+    pixels = _project(center + np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]), K, dist, T_base_ext)
+    scale = np.linalg.svd(pixels[1:] - pixels[0], compute_uv=False)[-1]
+    if not scale > 1e-8:
+        return None
+    return ExternalCubeEstimate(xyz, fit.top_z_mm, int(area), None, fit.confidence, bbox,
+                                yaw_deg=fit.yaw_deg, shift_margin_mm=float(np.sqrt(2.) / scale))
 
 
 def fit_cube_pose_rgbd(rgb_bgr: np.ndarray, depth_corr_mm: np.ndarray, K: np.ndarray,

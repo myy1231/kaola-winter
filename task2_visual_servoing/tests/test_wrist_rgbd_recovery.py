@@ -128,6 +128,15 @@ class WristRecoveryTest(unittest.TestCase):
         machine = self.descent()
         self.assertIn("wrist speed", machine._descent_fault(self.q, pushed, self.ext))
 
+    def test_table_rgb_recovery_needs_this_round_height_orientation_and_freshness(self):
+        img, _ = self.image(self.point)
+        rgb = replace(self.ext, valid_depth_ratio=None, yaw_deg=15., shift_margin_mm=1.4)
+        self.assertEqual(self.observe(img, rgb).gate_source, "gemini_rgb")
+        for stale in (replace(rgb, timestamp_s=.6), replace(rgb, yaw_deg=None),
+                      replace(rgb, top_z_base_mm=self.point[2]+.1), replace(rgb, shift_margin_mm=0.)):
+            self.tracker.reset()
+            self.assertIsNone(self.observe(img, stale))
+
     def test_recovery_rejects_wrong_target_unexplained_occlusion_and_stale_depth(self):
         img, mask = self.image(self.point)
         for ext in (None, replace(self.ext, timestamp_s=None), replace(self.ext, timestamp_s=.80),

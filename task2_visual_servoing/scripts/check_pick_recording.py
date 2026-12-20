@@ -27,17 +27,23 @@ def _check_file(path, source, row, meta):
         return image is not None and image.shape == (*reversed(meta["image_size"]), 3) and image.dtype == np.uint8
     width, height = meta["profile"][:2]
     with np.load(path, allow_pickle=False) as frame:
-        bgr, z, mask = frame["bgr"], frame["depth_mm"], frame["robot_mask"]
-        return (float(frame["timestamp_s"]) == row["gemini_frame_s"]
+        bgr, mask = frame["bgr"], frame["robot_mask"]
+        if not (float(frame["timestamp_s"]) == row["gemini_frame_s"]
                 and bgr.shape == (height, width, 3) and bgr.dtype == np.uint8
-                and z.shape == mask.shape == (height, width) and mask.dtype == np.uint8
-                and z.dtype == np.float32 and np.isfinite(z).all() and z.min() >= 0)
+                and mask.shape == (height, width) and mask.dtype == np.uint8):
+            return False
+        if meta.get("gemini_mode", "rgbd") == "rgb":
+            return "depth_mm" not in frame
+        z = frame["depth_mm"]
+        return z.shape == mask.shape and z.dtype == np.float32 and np.isfinite(z).all() and z.min() >= 0
 
 
 def _check_images(r, meta, saving, files, issues):
     wrist_key = "raw_bmp" if meta.get("wrist_format") == "bmp" else "raw_png"
     for source, key, stamp, full in (("wrist", wrist_key, "frame_seq", "queue_full"),
                                      ("gemini", "gemini_npz", "gemini_frame_s", "gemini_queue_full")):
+        if source == "wrist" and r["event"] == "pick_plunge_guard":
+            continue
         if r[full]:
             issues[full] += 1
         if not r[key]:
@@ -86,7 +92,13 @@ def audit(path: Path) -> dict:
     if not samples or (count is not None and len(samples) != count):
         issues["sample_count"] += 1
     files = {"wrist": {}, "gemini": {}}
-    intervals, processing = [], []
+    for guard in (r for r in rows if r["event"] == "pick_plunge_guard"):
+        stats["plunge_guards"] += 1
+        if guard["gemini_s"] is not None and guard["gemini_s"] != guard["gemini_frame_s"]:
+            issues["gemini_mismatch"] += 1
+        _check_images(guard, meta, True, files, issues)
+    intervals, processing, stream_intervals = [], [], []
+    last_sent = None
     stages = defaultdict(list)
     blocks = [[] for _ in range(4)]
     wrist_age, gemini_age = {True: [], False: []}, {True: [], False: []}
@@ -172,6 +184,15 @@ def audit(path: Path) -> dict:
                 issues["stream"] += 1
             else:
                 stats["sent" if stream["sent"] else "veto"] += 1
+                if stream["sent"]:
+                    if last_sent is not None:
+                        dt_write = stream["completed_s"] - last_sent
+                        if dt_write <= 0:
+                            issues["stream_order"] += 1
+                        stream_intervals.append(dt_write)
+                    last_sent = stream["completed_s"]
+        elif not count and action != "HOLD":
+            last_sent = None
     if events:
         issues["unpaired_events"] += len(events)
     for source, seen in files.items():
@@ -195,6 +216,10 @@ def audit(path: Path) -> dict:
     graph = next((r["cuda_graph"] for r in rows if r["event"] == "wrist_yolo"), None)
     return dict(run=path.parent.name, comparison=comparison, paired=not issues, issues=dict(issues), samples=len(samples),
                 mode="observe" if count else "control", stats=dict(stats),
+                gemini_mode=meta.get("gemini_mode", "rgbd"),
+                wrist_age_ms=_summary(wrist_age[False] + wrist_age[True]),
+                gemini_age_ms=_summary(gemini_age[False] + gemini_age[True]),
+                stream_intervals=len(stream_intervals), stream_interval_ms=_summary(stream_intervals),
                 files={k: len(v) for k, v in files.items()}, intervals=len(intervals),
                 cycle_ms=_summary(intervals), to_end_ms=_summary(processing), cycle_hz=cycle_hz, cuda_graph=graph,
                 stage_ms={k: dict(n=len(v), **_summary(v)) for k, v in stages.items()},
