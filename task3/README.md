@@ -17,7 +17,7 @@
 
 ---
 
-**C 组初版 · 2026-12-14 · 分支 `task3` · 已做离线验证，实机待验收**
+**方案设计基线（2026-12-14 定稿 · 分支 `task3`）**：下文为任务与 C/D 对照设计基准；最新实机示范进度、阻塞与下一步以上方文首摘要和[实机验收单](实机验收.md)为准。
 
 首轮选定三色抓取和 C、D 两组对照。下文的采集数量、训练参数与测试安排均为建议起点，待实机验证。
 
@@ -90,14 +90,13 @@ python -m task3 --root "$ROOT" predict "$EP" --checkpoint "$ROOT/c1/best"
 
 ```bash
 python -m unittest discover -s task3/tests -v
-# 可选，指向原工作区未纳入 Git 的归档目录，再运行同一组测试
+# 可选：指向主工作区受保护的 12-11 离线回归归档（约 20 MB，日常清日志时须保留），再运行同一组测试
 export TASK3_ARCHIVE="$HOME/projects/kaola-winter/outputs/gemini305-eval/session-20261211-190139/07_independent_verify/bare_table_blue_ae"
 python -m unittest discover -s task3/tests -v
 ```
 
-2026-12-14 离线检查使用 RTX 5060 Laptop、PyTorch 2.10.0+cu128、torchvision 0.25.0 和 LeRobot 0.4.4。C1 和 C2 各用两条合成回合做两步训练并重载。12 月 11 日带蓝块的归档桌面数据通过 848×530 的 24 个和 1280×800 的 9 个七帧滑动窗口，窗口之间有重叠。该数据用于回归，现场仍需当日裸桌自检。
-
-2026-12-18 Gemini 305 曝光策略已解决并从待办移除。实测手动寄存器只返回默认值，关闭自动曝光会让画面变暗。新回合和相机检查报告的 `camera.settings` 保存预热后读回的三项自动开关，旧回合的手动参数原样保留。含双档历史数据的 19 项离线测试通过，单相机短测见[实机验收记录](实机验收.md)。两次空读单独跟踪。
+- **离线回归基线**：已在 RTX 5060 Laptop（PyTorch 2.10.0+cu128 / LeRobot 0.4.4）通过 C1/C2 合成回合训练重载及 12-11 归档双档（848×530 / 1280×800）裸桌滑窗回归；该归档仅用于回归，现场仍须当日裸桌自检。
+- **曝光配置口径**：Gemini 305 全程开启彩/深 AE 与彩 AWB 并在 `camera.settings` 保存预热后回读开关（详见 [Gemini305标定基线与工程铁律.md](../docs/Gemini305标定基线与工程铁律.md) 与 [实机验收记录](实机验收.md)）。
 
 ## 1. 场景与成功判据
 
