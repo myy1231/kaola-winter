@@ -3,12 +3,13 @@
 ## 当前摘要与记录导航
 
 - **生效基线（2026-12-20）**：默认启用 `56 ms` 腕部延迟补偿、三帧联合测速 + 暂停复核（`descent_speed_review`）、逐像素去重与全帧 64-bit CRC32 双层冻结防护、Linux 串口设备互斥锁及 YOLO CUDA Graph 加速（静臂实测 `19.46 → 28.93 Hz`，组合同步巡检与后台叠加待实机复测）。
-- **12 月 20 日晚**　[静止蓝块缓降](#gemini-pick)实测两轮均到预抓位。[本轮桌面和外置容差](#pick-table)以 520 条有效测量对照，实机闭爪未验收。
+- **12 月 20 日晚**　[静止蓝块缓降](#gemini-pick)两轮到预抓位。19:33 横偏 5.055 mm 未闭爪。[末段反馈](#plunge-feedback)与低位起身已离线回归，未实机复测。
 - **12 月 20 日双 RGB 已接入**　[单彩色取流和移位保护](#rgb-guard)通过离线测试。两轮共 217 帧静止块均在窗内，四摆位 8 mm 合成移位原始漏过 83 组，加余量后 0 组。双向切流、实物位移与周期待现场验证。
 - **验证边界**：边界修复与全量单测、离线回放、只读静臂同步对照均已通过；**新版闭环实机验收仍待开展**（先核对机位与设备独占，再执行 `observe 180` 与 `check → pick --track-only → pick`）。
 
 | 锚点 / 章节 | 涵盖内容 |
 | --- | --- |
+| [末段反馈日志](#plunge-feedback) | 锁定线、实际高度差、暂停和首写时序 |
 | [双 RGB 与移位保护](#rgb-guard) | 单彩色时间戳、切流、日志兼容和四摆位已知平移 |
 | [外置彩色图与 RGB-D 对照](#pick-rgb-replay) | 217 帧复算、单帧计算时间、合成平移与验证边界 |
 | [本轮桌高和容差](#pick-table) | `pick_table`、腕部偏航与独立测深 |
@@ -22,6 +23,14 @@
 | [`#p0-review`](#p0-review) / [`#p0-fixes`](#p0-fixes) | `452a3df` 默认启用复核、冻结双层防护与三项边界修复回归 |
 
 ---
+
+<a id="plunge-feedback"></a>
+
+## 2026-12-20 末段与低位起身日志
+
+主入口的 `EXECUTE_GRASP.target_xy_mm` 为锁定的基座 XY，`move_smooth_to` 新增可选 `plunge_xy_mm`（mm）、`max_step_deg`（仅收紧）和 `shoulder_lift_start`（首写前核验）。旧调用不传时不启用这些行为。仿真树未改。
+
+查看 `label="M2.1 plunge"` 的 `smooth_start` 和 `smooth_moving`。前者的 `origin` 取实测，后者新增 `plunge_xy_error_mm`（距锁定线）、`plunge_z_error_mm`（实测减上一个物理参考点，负值表示偏低）与 `plunge_paused`。暂停时 `step` 可为 0 或重复，仍会发送受限纠偏，勿按步号去重。保持和首次闭爪前再次读反馈并复核同一截止时间。低位 `M2.1 Shoulder lift` 只应改变 F2 目标。旧日志缺少新字段，复现实录所需样本和独立回归见[规划](Task2视觉伺服与深度感知规划.md#pick-feedback)。
 
 <a id="rgb-guard"></a>
 

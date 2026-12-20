@@ -298,7 +298,9 @@ class M21StateMachine:
                            yaw_deg: float) -> tuple[np.ndarray, ...]:
         """选择同时满足下探与闭爪抬升净空的最小俯角。"""
         bounds = self.controller.bounds
-        nominal_tilt = self.cfg["tilt_deg"]
+        # 切换前允许俯角有小幅静差。首段若直接拉到标称俯角，会把几度的
+        # 肩轴回抬和肘腕下压挤进同一段，肩轴尚未跟上时 TCP 已横移。
+        start_tilt = float(np.rad2deg(self.kin.tilt_and_jacobian(q)[0]))
         visibility_target = self._descent_external
         if visibility_target is not None and self.fixed_z is not None:
             visibility_target = np.r_[visibility_target[:2], self.fixed_z]
@@ -312,7 +314,7 @@ class M21StateMachine:
                     self._poll()
                     goal = self.kin.topdown_ik(
                         np.r_[tcp[:2], tcp[2] + t * (final_z - tcp[2])],
-                        nominal_tilt + t * (tilt - nominal_tilt), yaw_deg, bounds=bounds, seed=prev)
+                        start_tilt + t * (tilt - start_tilt), yaw_deg, bounds=bounds, seed=prev)
                     # 正方形的 90° 等价解不等于夹爪能在贴近物块时切换抓取方向。
                     if abs(goal[4] - prev[4]) >= 45.:
                         raise ValueError("Wrist roll branch change during plunge")
@@ -559,7 +561,8 @@ class M21StateMachine:
                 self._plunge_xy = tcp[:2].copy()
                 self._transition(State.FINAL_GRASP, now, "Settled at pregrasp height")
                 return self._issue(StateAction(ActionType.EXECUTE_GRASP, plunge[-1], lift,
-                                               fine=True, via_deg=plunge[:-1], lift_via_deg=self._lift_path[:-1]))
+                                               fine=True, via_deg=plunge[:-1], lift_via_deg=self._lift_path[:-1],
+                                               target_xy_mm=self._plunge_xy.copy()))
             return self._stream(q, obs, self._descent_z, dt, descent=True, z_ff=ff,
                                 min_tcp_z_mm=pregrasp_z)
 

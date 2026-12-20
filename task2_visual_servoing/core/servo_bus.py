@@ -21,6 +21,7 @@ SMOOTH_TRACKING_LIMIT_DEG = 8.0
 SMOOTH_FEEDBACK_LIMIT_DEG = SMOOTH_TRACKING_LIMIT_DEG
 SMOOTH_RELATIVE_LIMIT_DEG = 9.0
 PRELOAD_GOAL_TOL_DEG = 3.5
+PLUNGE_Z_TOL_MM = 3.0
 STREAM_FEEDBACK_LIMIT_DEG = 4.5
 ARM_STEP_CEILING_DEG = 0.85
 _GRAVITY_FF_REF_NM = (0.445, 0.352)
@@ -80,6 +81,56 @@ def load_magnitude(raw_load: int) -> int:
     if raw_load < 0:
         return -raw_load
     return raw_load & 0x3FF
+
+
+class _PlungeFeedback:
+    """M2.1 张爪下探。物理路径从实测起步，上次指令只用于预紧和连续限步。"""
+
+    def __init__(self, kin: SO101Kinematics, xy_mm: np.ndarray, limit_mm: float,
+                 start: np.ndarray, sent: np.ndarray, correction_limit: float):
+        self.kin = kin
+        self.xy = np.asarray(xy_mm, dtype=float)
+        if (self.xy.shape != (2,) or not np.isfinite(self.xy).all()
+                or not np.isfinite(limit_mm) or limit_mm <= 0):
+            raise ValueError("Expected finite plunge XY and positive alignment limit")
+        self.limit_mm = limit_mm
+        self.limit_deg = correction_limit
+        self.bias = np.clip(sent - start, -self.limit_deg, self.limit_deg)
+        self.pause_since = None
+
+    def check_xy(self, tcp: np.ndarray) -> float:
+        error = float(np.linalg.norm(self.xy - tcp[:2]))
+        if not error <= self.limit_mm:
+            raise MotionCanceled(f"Plunge TCP XY error {error:.3f} mm (limit {self.limit_mm:g})")
+        return error
+
+    def update(self, previous: np.ndarray, actual: np.ndarray, now: float) -> tuple[bool, np.ndarray, float, float]:
+        """返回暂停标记、五轴补偿（deg）、横偏和相对上一参考点的有符号高度差（mm）。"""
+        _, tcp, _, jacobian, _, _ = self.kin.task_geometry(actual)
+        error = self.check_xy(tcp)
+        lag = previous - actual
+        lag_z = tcp[2] - self.kin.forward_tcp(previous)[2, 3]
+        # 实测偏高和偏低都要停在上个路径点纠偏，不能让手臂在提前下沉时继续下探。
+        pause = error >= .6 * self.limit_mm or abs(lag_z) >= PLUNGE_Z_TOL_MM or np.max(abs(lag)) >= 2.
+        if not pause:
+            self.pause_since = None
+        elif self.pause_since is None:
+            self.pause_since = now
+        elif now - self.pause_since >= 1.:
+            raise RuntimeError("Plunge feedback failed to recover within 1 s")
+
+        # 肩轴的上抬预紧已达上限时，不能继续假设肩轴会消掉高度偏差。
+        # 用剩余四轴的 mm/deg 雅可比同时纠正 XY 和相对上一参考点的高度。
+        saturated = self.bias[1] <= -self.limit_deg and lag[1] < 0.
+        jac = jacobian * (1000. * np.pi / 180.)
+        if saturated:
+            jac[:, 1] = 0.
+        delta = np.r_[self.xy - tcp[:2], -lag_z if saturated else 0.]
+        correction = jac.T @ np.linalg.solve(jac @ jac.T + .5**2 * np.eye(3), delta)
+        # 受限时只积分可实现的修正，避免用关节误差抵消肘腕为保高度做的调整。
+        increment = np.clip(.08 * (correction if saturated else lag), -.1, .1)
+        self.bias = np.clip(self.bias + increment, -self.limit_deg, self.limit_deg)
+        return bool(pause), np.clip(self.bias + .5 * correction, -self.limit_deg, self.limit_deg), error, float(lag_z)
 
 
 class SO101ServoBus:
@@ -299,6 +350,48 @@ class SO101ServoBus:
             if value is None or int(value) != target:
                 raise RuntimeError(
                     f"{context} Goal_Position readback mismatch on {motor}: expected {target}, got {value}")
+
+    def resume_open_pose(self, start: np.ndarray, bounds: Bounds, *,
+                         step_guard: Callable[[np.ndarray, np.ndarray], None]) -> tuple[np.ndarray, Callable[[], None]]:
+        """低位空爪仅续接已上力矩且静稳的位置指令。返回原五轴目标（deg）与首写前复核回调。"""
+        self._last_settled_goal = None
+        self.check_servo_health()
+        if any(self.bus.read("Torque_Enable", m, normalize=False) != 1
+               or self.bus.read("Operating_Mode", m, normalize=False) != 0 for m in MOTORS):
+            raise RuntimeError("Low startup requires six powered position-mode servos. Raise the empty arm first.")
+        if any(not 10 <= self.bus.read("Acceleration", m, normalize=False) <= self.cfg["motion"]["acceleration"]
+               for m in JOINTS):
+            raise RuntimeError("Unexpected servo acceleration for low startup")
+        grip = self.cfg["gripper_ticks"]
+        if self.bus.read("Torque_Limit", "gripper", normalize=False) != grip["close_torque_limit"]:
+            raise RuntimeError("Unexpected gripper torque limit for low startup")
+        goals = self.bus.sync_read("Goal_Position", normalize=False)
+        if set(goals) != set(MOTORS) or abs(goals["gripper"] - grip["open_tick"]) > 10:
+            raise RuntimeError("Low startup requires a complete open-gripper goal")
+        self._check_ticks(goals)
+        prior = self._decode(goals)[:5]
+        self.kin.check_step_safety(start, prior, bounds=bounds, max_step_deg=self.cfg["motion"]["fine_step_deg"])
+        step_guard(start, prior)
+
+        def verify() -> np.ndarray:
+            pose, ticks = self.motor_snapshot()
+            self._check_goal_readback(goals, self.bus.sync_read("Goal_Position", normalize=False), "Low startup")
+            if (np.max(abs(pose[:5] - start)) > .1 or abs(ticks["gripper"] - grip["open_tick"]) > 10
+                    or abs(ticks["gripper"] - goals["gripper"]) > 3):
+                raise RuntimeError("Unstable low startup pose or gripper")
+            self.kin.check_step_safety(pose[:5], prior, bounds=bounds, max_step_deg=self.cfg["motion"]["fine_step_deg"])
+            step_guard(pose[:5], prior)
+            return pose[:5]
+
+        # 在首写前再核对一次，覆盖规划、预检与量化耗时。
+        def before_write() -> None:
+            verify()
+
+        for _ in range(5):
+            time.sleep(.04)
+            pose = verify()
+        self._last_settled_goal = (prior.copy(), pose.copy())
+        return prior, before_write
 
     def configure_servo_mode(self, acceleration: int = 25, *, preserve_gripper_goal: bool = False) -> None:
         """在当前位置安全、健康和力矩状态核验通过后设置位置模式。
@@ -626,17 +719,26 @@ class SO101ServoBus:
                        z_dir: str | None = None, via_deg: tuple[np.ndarray, ...] = (),
                        step_guard: Callable[[np.ndarray, np.ndarray], None] | None = None,
                        preserve_gripper_goal: bool = False,
-                       on_gripper_write: Callable[[int], None] | None = None, label: str = "") -> None:
+                       on_gripper_write: Callable[[int], None] | None = None, label: str = "",
+                       max_step_deg: float | None = None, plunge_xy_mm: np.ndarray | None = None,
+                       shoulder_lift_start: Callable[[], None] | None = None) -> None:
         """按 Minimum-Jerk 时间律执行悬停、恢复、下探或抬升的分段轨迹。
 
         目标、途经点及关节限位用 deg，夹爪开度用百分比。fine 选精细步长和
-        稳定门限，z_dir 可选方向相关重力静差前馈。到位后返回，取消或异常时尝试保力矩冻结。
+        稳定门限，max_step_deg 仅可收紧步长。z_dir 可选方向相关重力静差前馈。
+        M2.1 下探传入锁定的 base 系 plunge_xy_mm 启用反馈。到位后返回，取消或异常时尝试保力矩冻结。
+        低位单肩起身只在 shoulder_lift_start 首写核验通过后接管目标，此前拒绝时不改写原预紧。
         """
         context = f"Smooth move [{label}]" if label else "Smooth move"
         stream_prev, settled = self._last_sent_q, self._last_settled_goal
+        shoulder_only = shoulder_lift_start is not None
+        if shoulder_only and (stream_prev is not None or gripper_opening is not None or via_deg
+                              or z_dir is not None or plunge_xy_mm is not None):
+            raise ValueError("Shoulder lift requires a stationary arm and a single shoulder-only target")
         self._last_sent_q = self._last_sent_gripper = self._last_settled_goal = None
         try:
-            self._restore_acceleration()
+            if not shoulder_only:
+                self._restore_acceleration()
             start, initial_ticks = self.motor_snapshot()
         except BaseException as error:
             if stream_prev is not None:
@@ -649,6 +751,10 @@ class SO101ServoBus:
         # 轨迹名义步长预留一格编码器 tick，为相邻指令的量化误差留空间。
         quantization = max(360 / (self.bus.model_resolution_table[self.bus.motors[m].model] - 1)
                            for m in JOINTS)
+        if max_step_deg is not None:
+            if not np.isfinite(max_step_deg) or max_step_deg <= quantization:
+                raise ValueError("max_step_deg must be finite and larger than one encoder tick")
+            max_step = min(max_step, max_step_deg)
         physical_target_q = np.asarray(q_target_deg, dtype=float)
         target = np.r_[physical_target_q, start[-1] if gripper_opening is None else gripper_opening]
         count = len(via_deg) + 1
@@ -675,7 +781,15 @@ class SO101ServoBus:
                  or (settled is not None and np.max(abs(physical_target_q - settled[1])) <= 0.25))
         )
         hold_arm_bounds: Bounds | None = None
-        if in_place_gripper:
+        if shoulder_only:
+            fixed = np.arange(5) != 1
+            if preload is None or not np.array_equal(physical_target_q[fixed], preload[fixed]):
+                raise RuntimeError("Shoulder lift requires the verified non-shoulder goals")
+            origin = np.r_[preload, start[-1]]
+            check_path(origin)
+            # 量化备选与到位微调都必须保留肩轴之外的原始 tick。
+            hold_arm_bounds = (np.where(fixed, preload, bounds[0]), np.where(fixed, preload, bounds[1]))
+        elif in_place_gripper:
             # 原地开合爪保持上一条稳定五轴预紧指令不变，只插值 F6，避免开爪瞬间释放重力预紧砸向叠放方块。
             if preload is not None:
                 candidate_origin = np.r_[preload, start[-1]]
@@ -760,20 +874,38 @@ class SO101ServoBus:
             else:
                 next_tick = now
 
+        write_attempted = False
         try:
+            plunge = None
+            if plunge_xy_mm is not None:
+                if in_place_gripper or z_dir is not None:
+                    raise ValueError("Plunge feedback requires a bare arm path without gravity feedforward")
+                if origin is not start:
+                    check_path(start)
+                    origin = start
+                plunge = _PlungeFeedback(self.kin, plunge_xy_mm, self.cfg["state_machine"]["max_descent_error_mm"],
+                                         start[:5], sent, max(0., correction_limit - quantization / 2))
             ff_arg = nominal_ff if np.any(nominal_ff) else None
             samples = list(minimum_jerk_samples(origin, target, limits, via=via, extra_arm_delta=ff_arg))
             total_steps = len(samples)
             self._log_motion("smooth_start", label=label, actual=start, origin=origin, target=target,
                              ff=nominal_ff, steps=total_steps)
             next_tick = last_sample = time.monotonic()
-            for step_idx, reference in enumerate(samples, 1):
+            step_idx = 0
+            reference = origin
+            while step_idx < total_steps:
                 if check_cancel is not None and check_cancel():
                     raise MotionCanceled("Guard canceled smooth motion")
                 actual, _ = self.motor_snapshot()
                 now = time.monotonic()
                 tick_ms = (now - last_sample) * 1000
                 last_sample = now
+                paused = False
+                if plunge is not None:
+                    paused, compensation, xy_error, z_error = plunge.update(reference[:5], actual[:5], now)
+                if not paused:
+                    reference = samples[step_idx]
+                    step_idx += 1
                 grip = None if gripper_opening is None else float(reference[-1])
                 intended = reference[:5]
                 # 反馈只能与上一条已发送指令比较，不能计入下一步的预期位移。
@@ -785,18 +917,27 @@ class SO101ServoBus:
                         f"on {JOINTS[idx]} (error={diff[idx]:+.2f}°, actual={actual[idx]:.2f}°, "
                         f"sent={sent[idx]:.2f}°, intended={intended[idx]:.2f}°, "
                         f"step {step_idx}/{total_steps}, tick_ms={tick_ms:.2f})")
-                u = step_idx / total_steps
-                ff_scale = u ** 3 * (10.0 + u * (-15.0 + 6.0 * u))
-                corrected = np.clip(intended + ff_scale * nominal_ff,
+                if plunge is None:
+                    u = step_idx / total_steps
+                    ff_scale = u ** 3 * (10.0 + u * (-15.0 + 6.0 * u))
+                    compensation = ff_scale * nominal_ff
+                goal = intended + compensation
+                if plunge is not None:
+                    # 闭爪只能续接 3.5° 以内的预紧。流式末拍可能带着更大静差，
+                    # 按相邻指令限步逐拍收回，不能在闭爪前突然切回实测。
+                    preload_margin = PRELOAD_GOAL_TOL_DEG - quantization / 2
+                    goal = np.clip(goal, actual[:5] - preload_margin, actual[:5] + preload_margin)
+                corrected = np.clip(goal,
                                     np.maximum(bounds[0], sent - margin), np.minimum(bounds[1], sent + margin))
-                for candidate in (corrected, intended):
+                candidates = (corrected, intended) if plunge is None else (corrected,)
+                for candidate in candidates:
                     try:
                         sent, ticks = self._quantized_goal(
                             candidate, grip, actual[:5], bounds, sent, max_step,
                             SMOOTH_RELATIVE_LIMIT_DEG, step_guard=step_guard, goal_bounds=hold_arm_bounds)
                         break
                     except ValueError as err:
-                        if candidate is corrected and not np.array_equal(corrected, intended):
+                        if plunge is None and candidate is corrected and not np.array_equal(corrected, intended):
                             continue
                         if stream_bridge and step_idx == 1:
                             raise RuntimeError(
@@ -810,12 +951,18 @@ class SO101ServoBus:
                     ticks.pop("gripper")
                 if before_write_cancel is not None and before_write_cancel():
                     raise MotionCanceled("Observation expired before Goal_Position write")
+                if shoulder_lift_start is not None and not write_attempted:
+                    shoulder_lift_start()
+                write_attempted = True
                 self.bus.sync_write("Goal_Position", ticks, normalize=False)
                 if on_gripper_write is not None and "gripper" in ticks:
                     gripper_has_moved = True
                     on_gripper_write(ticks["gripper"])
                 self._log_motion("smooth_moving", label=label, step=step_idx, tick_ms=round(tick_ms, 2),
-                                 actual=actual, intended=intended, sent=sent)
+                                 actual=actual, intended=intended, sent=sent,
+                                 **({"plunge_xy_error_mm": round(xy_error, 3), "plunge_z_error_mm": round(z_error, 3),
+                                     "plunge_paused": paused}
+                                    if plunge is not None else {}))
                 pace()
 
             needed = motion["precise_settle_frames" if fine else "transit_settle_frames"]
@@ -836,13 +983,21 @@ class SO101ServoBus:
             unstable_in_tol_frames = 0
             trim_bounds = (np.maximum(bounds[0], target_q - correction_limit),
                            np.minimum(bounds[1], target_q + correction_limit))
+            if shoulder_only:
+                trim_bounds = (np.maximum(trim_bounds[0], hold_arm_bounds[0]),
+                               np.minimum(trim_bounds[1], hold_arm_bounds[1]))
             # 最坏情况 12 次微补 × 冷却间隔不会误报超时。
             settle_start = time.monotonic()
             deadline = settle_start + 2.5
+            if plunge is not None:
+                target_z = self.kin.forward_tcp(target_q)[2, 3]
             while time.monotonic() < deadline:
                 if check_cancel is not None and check_cancel():
                     raise MotionCanceled("Guard canceled smooth-motion settling")
                 actual, _ = self.motor_snapshot()
+                if plunge is not None:
+                    tcp = self.kin.forward_tcp(actual[:5])[:3, 3]
+                    plunge.check_xy(tcp)
                 self.kin.check_step_safety(actual[:5], actual[:5], bounds=bounds)
                 if step_guard is not None:
                     step_guard(actual[:5], actual[:5])
@@ -857,6 +1012,10 @@ class SO101ServoBus:
                 self._log_motion("smooth_settling", label=label, actual=actual, sent=sent, trim_steps=trim_steps)
                 err = target_q - actual[:5]
                 error = np.max(abs(err))
+                if shoulder_only:
+                    # 保留全部反馈的到位检查，只允许肩轴参与纠偏。
+                    err[fixed] = 0.
+                trim_error = np.max(abs(err))
                 opened = gripper_opening is None or abs(actual[-1] - gripper_opening) <= 2.0
                 stable = prev_actual is not None and np.max(abs(actual[:5]-prev_actual)) <= .20
                 prev_actual = actual[:5].copy()
@@ -866,7 +1025,7 @@ class SO101ServoBus:
                 else:
                     stable_frames += 1
                 trim_ready = not in_cooldown and stable_frames >= trim_stable_frames
-                if trim_ready and opened and not trim_done and trim_steps < max_trim_steps and error > trim_deadband:
+                if trim_ready and opened and not trim_done and trim_steps < max_trim_steps and trim_error > trim_deadband:
                     step_delta = np.where(abs(err) > trim_deadband,
                                           np.clip(trim_gain * err, -trim_step_cap, trim_step_cap), 0.0)
                     active_mask = step_delta != 0.0
@@ -904,7 +1063,10 @@ class SO101ServoBus:
                                and np.max(abs(actual[:5] - sent)) <= in_place_tol)
                 else:
                     arrived = error <= tolerance
-                trim_pending = not trim_done and trim_steps < max_trim_steps and error > trim_deadband
+                    if plunge is not None:
+                        arrived = (arrived and np.max(abs(diff)) <= PRELOAD_GOAL_TOL_DEG
+                                   and abs(tcp[2] - target_z) < PLUNGE_Z_TOL_MM)
+                trim_pending = not trim_done and trim_steps < max_trim_steps and trim_error > trim_deadband
                 if arrived and opened and trim_pending and not stable and not in_cooldown:
                     unstable_in_tol_frames += 1
                     if unstable_in_tol_frames >= 8:
@@ -924,7 +1086,8 @@ class SO101ServoBus:
                 f"trim_steps={trim_steps}, gripper_error={grip_error:+.2f}%)")
         except BaseException as error:
             self._last_settled_goal = None
-            self._freeze_after_error(bounds, error, preserve_gripper_goal=preserve_gripper_goal)
+            if not shoulder_only or write_attempted:
+                self._freeze_after_error(bounds, error, preserve_gripper_goal=preserve_gripper_goal)
             raise
 
     def _preload_origin(self, settled: tuple[np.ndarray, np.ndarray] | None, start: np.ndarray,

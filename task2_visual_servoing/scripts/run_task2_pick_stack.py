@@ -26,9 +26,13 @@ from ..control.ibvs_controller import StackedIBVSController
 from ..control.m21_state_machine import ActionType as PickAction, M21StateMachine
 from ..control.m21_state_machine import State as PickState
 from ..control.m22_state_machine import ActionType, M22StateMachine, State, StateAction, normalize_hand_status
+from ..control.observation_start import (
+    LOW_START_MM, check_observation_clearance as _check_observation_clearance, execute_observation_path,
+    observation_path as _observation_path,
+)
 from ..control.pbvs_controller import LookAtBothPBVSController
 from ..core.kinematics import Bounds, SO101Kinematics
-from ..core.servo_bus import MotionCanceled, SO101ServoBus, load_magnitude
+from ..core.servo_bus import PLUNGE_Z_TOL_MM, MotionCanceled, SO101ServoBus, load_magnitude
 from ..core.wrist_stream import WristCameraStream
 from ..perception.cube_model_rgbd import (
     CubePoseEstimate, HandStatus, detect_hand_intrusion_rgbd, detect_held_blue_cube_rgbd, draw_cube_wireframe,
@@ -793,34 +797,50 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                                 or not machine.final_grasp_observation_ok(t, observation_q, None, latest))
                 return False
 
+            def closure_expired() -> bool:
+                # 保持五轴和首次闭爪前都重新读反馈。即使图像未换帧，TCP 也可能继续漂移。
+                if not machine.require_external:
+                    return observation_expired()
+                pose_now, _ = live.arm.motor_snapshot()
+                if action.target_xy_mm is not None:
+                    dz = kin.forward_tcp(pose_now[:5])[2, 3] - kin.forward_tcp(action.q_deg)[2, 3]
+                    if not abs(dz) < PLUNGE_Z_TOL_MM:
+                        return True
+                latest = gemini.get_latest_cube()
+                now = time.monotonic()
+                return (observation_deadline is None or now > observation_deadline
+                        or latest is None or latest.timestamp_s is None
+                        or not 0 <= now - latest.timestamp_s <= settings["external_max_age_s"]
+                        or not machine.final_grasp_observation_ok(now, pose_now[:5], None, latest))
+
             try:
                 live.poll()
                 live.arm.move_smooth_to(action.q_deg, gripper, live.bounds, fine=True,
                                         label="M2.1 plunge", z_dir=None,
                                         check_cancel=cancel_plunge, before_write_cancel=observation_expired,
-                                        via_deg=action.via_deg)
+                                        via_deg=action.via_deg, plunge_xy_mm=action.target_xy_mm)
                 refresh = getattr(live, "refresh_health_before_window", None)
                 if callable(refresh):
                     refresh(settings["external_max_age_s"] + .10)
                 if cancel_plunge():
                     raise MotionCanceled("Fresh blue target or alignment lost before grasp")
-                actual, _ = live.arm.motor_snapshot()
+                grasp_q = observation_q
                 grasped, tick, load = live.arm.close_gripper_and_verify(
-                    actual[:5], live.bounds, check_cancel=live.poll, before_write_cancel=observation_expired)
+                    grasp_q, live.bounds, check_cancel=live.poll, before_write_cancel=closure_expired)
             except MotionCanceled as error:
                 machine.complete_action(time.monotonic(), action, False, str(error), interrupted=True)
             else:
                 print(f"M2.1 grip tick={tick} load={load} holding={grasped}", flush=True)
                 if grasped:
                     # Retain the achieved grasp orientation for the tool-frame cube geometry.
-                    machine.last_grasp_q_deg = actual[:5].copy()
+                    machine.last_grasp_q_deg = grasp_q.copy()
                     control = _stack_controller(cfg, kin, live.bounds, machine)
-                    carried = control.blue_pose(actual[:5])
+                    carried = control.blue_pose(grasp_q)
                     floor_z = cfg["geometry"]["table_z_mm"]
                     if table_z is not None:
                         floor_z = max(floor_z, table_z)
                     floor = min(floor_z - .4,
-                                control.lowest_bottom_z(actual[:5], carried) - .25)
+                                control.lowest_bottom_z(grasp_q, carried) - .25)
 
                     def lift_guard(a: np.ndarray, b: np.ndarray) -> None:
                         kin.check_carried_cube_clearance(
@@ -1317,39 +1337,6 @@ def _run_stack(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini30
     return 0 if result["passed"] else 1
 
 
-def _check_observation_clearance(cfg: dict, kin: SO101Kinematics, start: np.ndarray, goal: np.ndarray) -> None:
-    """裸桌自检前，空爪与腕相机的整个扫掠包络须高于桌面方块。"""
-    cube_top = cfg["geometry"]["table_z_mm"] + cfg["gemini305"]["cube_edge_mm"]
-    steps = int(np.ceil(np.max(abs(goal - start)) / .5))
-    for q in np.linspace(start, goal, steps + 1):
-        if kin.minimum_envelope_z_mm(q) <= cube_top:
-            raise ValueError("Observation 1 path too low for a cube. Start with the empty arm raised.")
-
-
-def _observation_path(cfg: dict, kin: SO101Kinematics, bounds: Bounds,
-                      current: np.ndarray, gripper_tick: int) -> list[tuple[str, np.ndarray]]:
-    """第一观察位沿用 Task 1 的 home。先保持底座方向抬升，再在高位转向。"""
-    if gripper_tick <= cfg["gripper_ticks"]["holding_tick_range"][1]:
-        raise RuntimeError("Observation 1 requires an empty open gripper. Check for a held cube.")
-    home = np.asarray(cfg["home_deg"], dtype=float)
-    lift = home.copy()
-    lift[0] = current[0]
-    tolerance = cfg["motion"]["fine_settle_deg"]
-    if np.max(abs(current - home)) <= tolerance:
-        return []
-    path = []
-    start = current
-    if np.max(abs(lift - current)) > tolerance and abs(lift[0] - home[0]) > tolerance:
-        path.append(("Startup lift", lift))
-    path.append(("Observation 1", home))
-    for _, goal in path:
-        span = float(np.max(abs(goal - start)))
-        kin.check_step_safety(start, goal, bounds=bounds, max_step_deg=max(1., span))
-        _check_observation_clearance(cfg, kin, start, goal)
-        start = goal
-    return path
-
-
 def _check_observation_pose(cfg: dict, actual: np.ndarray) -> None:
     error = np.max(abs(actual[:5] - np.asarray(cfg["home_deg"])))
     if not error <= cfg["motion"]["fine_settle_deg"]:
@@ -1436,17 +1423,25 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
         live.poll()
         if args.m22_only and not live.holding_ok(ticks["gripper"]):
             raise RuntimeError("M2.2 only requires a verified, already-held blue cube")
+        prior = before_write = None
         if enter_observation:
-            path = _observation_path(cfg, kin, bounds, actual[:5], ticks["gripper"])
-        if args.observe_samples is None:
+            if kin.minimum_envelope_z_mm(actual[:5]) < LOW_START_MM:
+                # 低位重写实测 tick 会丢失重力预紧。只续接经稳定性复核的在用目标。
+                prior, verify_prior = arm.resume_open_pose(
+                    actual[:5], bounds, step_guard=partial(_check_observation_clearance, cfg, kin))
+
+                def before_write() -> None:
+                    # 复核失败时保留原目标。首写即使通信失败，也必须执行清理冻结。
+                    verify_prior()
+                    cleanup.callback(live.cleanup)
+
+            path = _observation_path(cfg, kin, bounds, actual[:5], ticks["gripper"], prior=prior)
+        if args.observe_samples is None and prior is None:
             arm.configure_servo_mode(cfg["motion"]["acceleration"], preserve_gripper_goal=args.m22_only)
             cleanup.callback(live.cleanup)
         if enter_observation:
             print("M2.1 第一观察位 / Observation 1  home_deg", flush=True)
-            for label, goal in path:
-                arm.move_smooth_to(goal, None, bounds, fine=True, z_dir="auto", check_cancel=live.poll,
-                                   step_guard=partial(_check_observation_clearance, cfg, kin),
-                                   label=f"M2.1 {label}")
+            execute_observation_path(cfg, kin, arm, bounds, path, live.poll, before_write)
             actual, _ = arm.motor_snapshot()
             _check_observation_pose(cfg, actual)
             if motion_log is not None:

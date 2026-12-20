@@ -1940,6 +1940,7 @@ class TestM22(unittest.TestCase):
             for change in ("lost", "shifted", "z_shifted", "expired", "unstamped", "rgb_margin"):
                 with self.subTest(phase=phase, change=change):
                     self._check_pick_cache_change(phase, change)
+        self._check_pick_cache_change("close", "joint_drift")
 
     def _check_pick_cache_change(self, phase, change):
         clock = self._clock()
@@ -1963,7 +1964,8 @@ class TestM22(unittest.TestCase):
             action = PickStateAction(PickAction.STREAM_JOINTS, goal)
         else:
             machine.state = PickState.FINAL_GRASP
-            action = PickStateAction(PickAction.EXECUTE_GRASP, goal)
+            action = PickStateAction(PickAction.EXECUTE_GRASP, goal,
+                                     target_xy_mm=machine._plunge_xy if change == "joint_drift" else None)
         machine.step = Mock(side_effect=(action, PickStateAction(PickAction.DONE)))
         machine.complete_action = Mock()
         gemini, wrist, tracker = Mock(), Mock(), Mock()
@@ -1979,6 +1981,7 @@ class TestM22(unittest.TestCase):
             "z_shifted": replace(cube, center_xyz_base_mm=target + [0., 0., 10.], top_z_base_mm=50.),
             "expired": replace(cube, timestamp_s=clock.now - .3), "unstamped": replace(cube, timestamp_s=None),
             "rgb_margin": replace(cube, center_xyz_base_mm=target + [7.2, 0., 0.]),
+            "joint_drift": cube,
         }[change]
         quantize, write = arm._quantized_goal, bus.write
 
@@ -1992,6 +1995,8 @@ class TestM22(unittest.TestCase):
             write(register, motor, value)
             if phase == "close" and register == "Torque_Limit":
                 gemini.get_latest_cube.return_value = replacement
+                if change == "joint_drift":
+                    bus.position["shoulder_pan"] += 24  # 同一外置帧，TCP 已明显横移。
 
         if phase == "close":
             arm.move_smooth_to = Mock()  # 跳过下探，保留真实的保持写入和首步闭爪守卫。
@@ -2007,6 +2012,8 @@ class TestM22(unittest.TestCase):
         expected = [initial]
         if phase == "close":
             expected.insert(0, {name: initial[name] for name in JOINTS})
+            if change == "joint_drift":
+                expected[-1] = {**initial, "shoulder_pan": initial["shoulder_pan"] + 24}
         self.assertEqual(goals, expected)
         if phase != "stream":
             machine.complete_action.assert_called_once()
