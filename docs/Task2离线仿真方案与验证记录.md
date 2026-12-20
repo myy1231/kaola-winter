@@ -2,6 +2,7 @@
 
 ## 共享进度 · 仿真平台（2026-12-20）
 
+- **供 `task2` Agent 直接调用**　P1 可查几何、视野与碰撞，P2 可复现夹持和释放偏差。在仿真树只读运行已有脚本，按 [Agent 选型与回报](#sim-agent) 执行。从任一树用 `git show codex/task2-sim:docs/Task2离线仿真方案与验证记录.md | sed -n '/^<a id="sim-agent"/,/^<a id=/p'` 读取。默认叠放仍为 0/1，当前 P0 改动需在 `task2` 另验。
 - **叠放波动离线复核**　[90 帧复算与 11 个合成对照](#sim-stack-jitter)。同一摆位 19 个共同配对时刻，固定深度后相对偏航标准差从 2.64° 降到 0.76°，固定彩色仍为 2.82°。整窗深度中位数仍 0/3 窗通过，另漏掉一次末帧沿视线移块。保留原实机判据。
 - **22:11–22:13 静态对照**　[居中](#sim-release-center)、[人工叠放和移开蓝块](#sim-release-manual)各 30 帧。绿块距框壁约 21.6 mm。组长观察到轻微移位，无遮挡前后融合 XY 差 0.29 mm。叠放时 3 个窗口偏心估计 0.70–1.32 mm，但均未通过稳定性检查。相机已释放，未开串口，未采到动态释放。
 - **撤爪离线候选**　[保持 F5、张爪后向固定指侧偏移 4.5 mm](#sim-retreat-continuous)。原扫描及加密中 157 条已规划路径未见干涉，17 组原拒绝保留。量化后最小间隙仅 0.089 mm，偏块 0.1 mm 仍有反例。[自由块对照](#sim-retreat-free)中 −45° 再碰消失，但 5 组落稳偏心均超标。核对 `task2@7c97972`，未改实机。
@@ -23,7 +24,7 @@
 
 ## 章节导航
 
-- **从这里开始**　[复现入口与示例结果](#sim-guide) · [工作树与分叉基线](#sim-worktree) · [P2 验收口径](#sim-criteria)
+- **从这里开始**　[Agent 选型与回报](#sim-agent) · [复现入口与示例结果](#sim-guide) · [工作树与分叉基线](#sim-worktree) · [P2 验收口径](#sim-criteria)
 - **当前交接**　[现场恢复与空桌](#sim-live) · [摆块与起姿拦截](#sim-live-blocks) · [实拍投影、离线边界与真机待办](#sim-handoff) · [时标、夹持与实拍落点](#sim-real-load)
 - **远伸静止蓝块**　[同步实录配对](#sim-sync-replay) · [四法实拍与缺测姿态合成](#sim-sync-methods) · [新版检测器复核](#sim-pick-contour)
 - **12 月 20 日现场数据回放**　[框壁间隙和桌面法向](#sim-live-layout) · [低位观测与位移反例](#sim-live-guard) · [撤离与落稳对照](#sim-live-stack) · [撤爪角度与摆位扫描](#sim-retreat-scan)
@@ -35,6 +36,42 @@
 - **夹爪数据**　[空爪采集](#sim-jaw-data) · [开度拟合](#sim-jaw-fit) · [带载复核](#sim-loaded-jaw)
 
 **2026-12-20 决策**　保留轻量仿真，开发调试时按需使用 MuJoCo。实机 IBVS、PBVS 直接读取真实传感器并控制从臂，启动和运行均不依赖 MuJoCo。已完成现状核查、日志复算、运动学对照和性能抽测。分叉时的计划保留在下文，实施结果见文首进度。
+
+<a id="sim-agent"></a>
+
+## Task 2 Agent 离线验证选型与回报
+
+**按问题选一项。** 在 `task2` 处理实机问题时，先明确要检验的假设、目标提交、摆位和日志。核对 [仿真树 AGENTS.md](../AGENTS.md) 和两树状态。把以下命令放在仿真树的独立 Bash 会话中运行，避免从实机树导入同名模块。只用离线输入，无需连接设备、摆放道具或修改两树配置。
+
+```bash
+cd ~/projects/kaola-winter-task2-sim || exit 1
+git rev-parse --show-toplevel
+git status --short --branch
+git log -5 --oneline
+git rev-parse --short task2
+PY=../kaola-winter/.venv-arm/bin/python
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+OUT=$(mktemp -d) || exit 1
+echo "$OUT"
+run_sim() {
+    local module=$1
+    shift
+    "$PY" -B -E -m "task2_visual_servoing.scripts.$module" "$@"
+}
+```
+
+| 待查问题 | 在同一会话按需执行 | 先读哪些证据 |
+| --- | --- | --- |
+| 坐标或双相机投影不一致 | `run_sim check_mujoco_alignment > "$OUT/alignment.json"` | 两档 `passed`、`projection`。可追加 `--motion-log` 和绝对路径，以日志的 `stream.actual` 替换内置姿态。只验证模型间一致性 |
+| 两块是否都在画面内 | `run_sim check_mujoco_scene > "$OUT/scene.json"` | `in_frame_corners`、`overlaps`。角点入画仍可能遮挡 |
+| 抬升、转运时碰撞或夹指漏接触 | `run_sim check_mujoco_trajectory > "$OUT/path.json"` | 退出码 1 查 `first_forbidden`，2 查 `first_missing_bilateral`，0 表示采样点两项均通过。遮挡看 `phase_ends`。蓝块按规定轨迹运动 |
+| 夹持滑移、开爪带偏或落稳失败 | `run_sim replay_mujoco_stack --output "$OUT/stack.json"` | `results[0].checks`、`contacts`、`states` 中 `touchdown` 和 `settle` 的 `relative.xy_mm`。物块自由运动。看 `simulation_pass`，默认退出码 0 仅说明已生成报告 |
+| 下探漏检、时延或保护误判 | [低位故障注入](#sim-bounded)、[实录配对](#sim-sync-replay)、[双流时序](#sim-timing) | 分开报告静止误拦和移块漏拦。`compare_mujoco_timing` 固定加载 `task2@d23297f`，当前 P0 改动用 `task2` 本树回放另验 |
+| 撤爪干涉、叠放测量抖动 | [撤爪扫描](#sim-retreat-continuous)、[彩深分离](#sim-stack-jitter) | 分开统计规划拒绝、禁止接触与落稳偏差。静态测量波动和动态释放需分别取证 |
+
+**回报与复核。** 记录仿真及控制代码实际版本、相关未提交差异、命令、输入来源、场景参数、退出码、关键数值和报告路径。非零退出先核对 JSON 是否完整及标准错误，避免将程序异常记作物理失败。对照实验保持其余条件一致，指出首个差异的阶段与索引。若目标摆位、控制版本或传感器数据尚未覆盖，写明待补证据。仅在本方文档记录结论，不据此改实机门限、标定或启动运动。
+
+**2026-12-20 复核**　仿真 `76d1765`，MuJoCo 3.3.7，默认布局、垫高 0 mm。两档对齐通过，848×530 初始场景双相机各见两块全部角点，无初始穿透。规定轨迹 1,187 点无禁止碰撞，抬升索引 375 仅活动指接触，退出码 2。自由块叠放退出码 0，评分 0/1，仅 `geometry` 未通过。蓝绿中心水平偏差从开爪前 1.91 mm 增至落稳 5.76 mm，超过 3 mm。两种模型的接触结果不可互代。未验证 `task2@057fcae` 的实机控制改动，动态释放仍待同步实拍。
 
 <a id="sim-guide"></a>
 
