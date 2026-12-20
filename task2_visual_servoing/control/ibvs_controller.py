@@ -152,20 +152,31 @@ class StackedIBVSController:
         weighted = J.T * self.weight
         regularizer = cfg["damping"] ** 2 * np.eye(5)
         velocity = np.linalg.solve(weighted @ J + regularizer, weighted @ rhs)
-        if self._cmd_ref_q is not None:
-            # 远伸悬停和缓降都可能耗尽 F2 抗重力预紧余量。单独裁掉 F2 会让肘腕仍按
-            # 肩部可继续上抬的假设运动，导致 TCP 横漂。固定 F2 后重解其余四轴。
-            room_deg = max(0., self._cmd_ref_q[1] - q_deg[1] + IBVS_REF_LEAD_LIMIT_DEG)
-            shoulder_min = -np.deg2rad(room_deg) / dt
-            if velocity[1] < shoulder_min:
+        # 远伸时 F4 可能已顶住上限，实测仍因静差留有几拍假余量。按积分参考计算
+        # 剩余行程，避免单独裁掉腕俯仰后，肩肘仍按腕部能继续转动的假设下压。
+        ref = q_deg if self._cmd_ref_q is None else self._cmd_ref_q
+        wrist_room = max(0., self.bounds[1][3] - ref[3])
+        wrist_max = np.deg2rad(wrist_room) / dt
+        shoulder_room = max(0., ref[1] - q_deg[1] + IBVS_REF_LEAD_LIMIT_DEG)
+        shoulder_min = -np.deg2rad(shoulder_room) / dt
+        fixed = []
+        # 每次固定一轴，重解后另一轴也可能触限。F2 的限制只针对已有预紧参考。
+        while len(fixed) < 2:
+            if 3 not in fixed and wrist_room < ARM_STEP_CEILING_DEG and velocity[3] > wrist_max:
+                fixed.append(3)
+                velocity[3] = wrist_max
+            elif 1 not in fixed and self._cmd_ref_q is not None and velocity[1] < shoulder_min:
+                fixed.append(1)
                 velocity[1] = shoulder_min
-                free = [0, 2, 3, 4]
-                # 仍以 25° 为目标，限位时优先保持对中和高度，容差外恢复完整俯角权重。
-                if abs(np.rad2deg(tilt) - tilt_des_deg) < self.kin.tilt_tol_deg:
-                    weighted[:, 3] *= 0.25
-                residual = rhs - J[:, 1] * shoulder_min
-                velocity[free] = np.linalg.solve(
-                    weighted[free] @ J[:, free] + regularizer[np.ix_(free, free)], weighted[free] @ residual)
+            else:
+                break
+            free = [i for i in range(5) if i not in fixed]
+            # 保留俯角目标，腕部顶限时优先保高度和对中。末段俯角验收仍由状态机独立检查。
+            if 3 in fixed or abs(np.rad2deg(tilt) - tilt_des_deg) < self.kin.tilt_tol_deg:
+                weighted[:, 3] = J[3] * self.weight[3] * 0.25
+            residual = rhs - J[:, fixed] @ velocity[fixed]
+            velocity[free] = np.linalg.solve(
+                weighted[free] @ J[:, free] + regularizer[np.ix_(free, free)], weighted[free] @ residual)
         speed = np.deg2rad(cfg["descent_speed_deg_s"] if descent else cfg["track_speed_deg_s"])
         velocity *= min(1.0, speed / max(np.max(abs(velocity)), 1e-12))
         accel_step = np.deg2rad(cfg["max_accel_deg_s2"]) * dt

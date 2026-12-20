@@ -1273,6 +1273,65 @@ class M21Test(unittest.TestCase):
         self.assertLess(abs(tcp[2] - 102.7), 1.5)
         self.assertLess(np.linalg.norm(tcp[:2] - cube[:2]), 2.)
 
+    def test_hover_at_wrist_pitch_limit_keeps_clearance_and_enters_descent(self):
+        from task2_visual_servoing.scripts.run_task2_pick_stack import _pick_machine
+        from task2_visual_servoing.scripts.test_task2_pbvs_sim_offline import EncoderBus
+
+        # 222217-7gx5Qm 初次悬停的实测起姿。固定两路观测，后续静摩擦和响应均为合成。
+        q = np.array([-44.967033, 37.934066, -57.670330, 89.802198, -90.681319])
+        cube = np.array([307.692, 188.985, 38.785])
+        external = np.array([305.455, 194.711, 38.785])
+        obs = replace(self.observe(q, cube), center_base_mm=cube, base_yaw_deg=87.8,
+                      orientation_valid=True, velocity_valid=True, target_speed_mm_s=0., s_dot_ext=np.zeros(2))
+        machine = _pick_machine(self.cfg, self.kin, self.kin.bounds, False, table_z_mm=cube[2] - 40.)
+        machine.state = State.IBVS_TRACK
+        machine._started = machine._entered = 0.
+        dt = .04
+        machine._last_step = 1. - dt
+        arm = EncoderBus(q, 2150).arm(self.cfg, self.kin)
+        lag = 1. - np.exp(-dt / np.array([.05, .09, .08, .06, .06]))
+        dq = np.zeros(5)
+        for step in range(180):
+            t = 1. + step * dt
+            ext = ExternalCubeEstimate(external, cube[2], 1700, .98, .98, (320, 240, 45, 45), t)
+            action = machine.step(t, q, dq, replace(obs, timestamp_s=t), ext)
+            tcp = self.kin.forward_tcp(q)[:3, 3]
+            self.assertGreater(tcp[2], machine._hover_z() - 8.)  # 全程保留 XY 追踪
+            self.assertEqual(action.kind, ActionType.STREAM_JOINTS, action.reason)
+            if machine.state == State.IBVS_DESCENT:
+                self.assertLess(abs(tcp[2] - machine._hover_z()), 1.5)
+                self.assertLessEqual(np.linalg.norm(tcp[:2] - cube[:2]), 2.)
+                return
+            sent = arm.send_stream_goal(action.q_deg, arm.open_gripper_percent(), self.kin.bounds,
+                                        actual_pose=np.r_[q, arm.open_gripper_percent()],
+                                        z_dir="hold", max_step_deg=action.max_step_deg)
+            self.assertLessEqual(sent[3], self.kin.bounds[1][3])
+            drive = sent - q + [0., 2.2, 1.47, .23, 0.]
+            free = np.maximum(0., abs(drive) - [.86, 1.8, 1.45, .79, .55])
+            delta = np.clip(lag * np.sign(drive) * free, -11 * dt, 11 * dt)
+            dq = np.deg2rad(delta) / dt
+            q += delta
+        self.fail("Wrist pitch saturation prevented stable hover")
+
+    def test_hover_corrects_height_with_shoulder_and_pitch_both_limited(self):
+        # 222217-7gx5Qm 回抬后第 500 个样本，沿用 499 的控制参考，隔离单步求解。
+        q = np.array([-43.824, 44.615, -70.418, 89.802, -125.231])
+        reference = np.array([-42.78, 42.42, -70.33, 90., -125.06])
+        cube = np.array([305.408, 188.490, 38.785])
+        obs = replace(self.observe(q, cube), center_base_mm=cube, base_yaw_deg=88.,
+                      orientation_valid=True, velocity_valid=False)
+        controller = StackedIBVSController(self.cfg, self.kin)
+        controller._cmd_ref_q = reference.copy()
+        height = cube[2] + 65.
+        cmd = controller.solve(q, obs, cube[2], height, 25., .04)
+        self.assertAlmostEqual(cmd.q_next_deg[3], self.kin.bounds[1][3])
+        self.assertGreaterEqual(cmd.q_next_deg[1], q[1] - 2.2)
+        # 仅验证参考增量的运动学方向，不假设舵机能在一拍内跟上。
+        before = self.kin.forward_tcp(q)[:3, 3]
+        after = self.kin.forward_tcp(q + (cmd.q_next_deg - reference))[:3, 3]
+        self.assertLess(abs(after[2] - height), abs(before[2] - height))
+        self.assertLess(np.linalg.norm(after[:2] - cube[:2]), np.linalg.norm(before[:2] - cube[:2]))
+
     def test_far_static_descent_with_shoulder_preload_and_slow_feedback(self):
         from task2_visual_servoing.scripts.run_task2_pick_stack import _pick_machine
         from task2_visual_servoing.scripts.test_task2_pbvs_sim_offline import EncoderBus

@@ -2,6 +2,7 @@
 
 ## 当前摘要与记录导航
 
+- **12 月 20 日 22:22**　[首个跟踪样本写前超时](#hover-expiry)仅 1 次，下一拍恢复。后续掉高回抬与持续失配见[悬停记录](Task2视觉伺服与深度感知规划.md#hover-pitch-limit)。F4 约束重解仅离线验证，未改时效和日志接口。
 - **12 月 20 日 22:15**　排查实机 `213912-VW8njt`（`IBVS_DESCENT 129/129` 零缺测、`pick_plunge_guard 94/94 ok=True`，第 `43/99` 步报 `Plunge feedback failed to recover within 1 s`），修复 [肩轴零上抬余量、饱和代偿死锁、分方向原始 tick 包络与任务空间到位微调](#plunge-feedback)，补齐 14 项下探回归测试并离线全通，待受监护实机复测。
 - **12 月 20 日 21:35**　排查 `205521-rCYrLX` 末段前外置观测消失与反复回抬，接入 [Orbbec FIFO 积压排空、流式 3.96° 重力预紧承接、遮罩边缘漏色几何过滤与正向 FK 自遮挡盲区守卫](#plunge-feedback)。`213912-VW8njt` 实机已验证 `pick_plunge_guard 94/94 ok=True`（零误取消）。
 - **12 月 20 日 20:51**　[从臂 USB/IP 断线与恢复](#serial-exclusion)已完成只读核验。启动最多恢复一次，运动中不重连。
@@ -12,6 +13,7 @@
 
 | 锚点 / 章节 | 涵盖内容 |
 | --- | --- |
+| [悬停首拍与写前复核](#hover-expiry) | 区分采样帧龄、决策帧龄与写前否决 |
 | [末段反馈日志](#plunge-feedback) | 锁定线、实际高度差、暂停和首写时序 |
 | [双 RGB 与移位保护](#rgb-guard) | 单彩色时间戳、切流、日志兼容和四摆位已知平移 |
 | [外置彩色图与 RGB-D 对照](#pick-rgb-replay) | 217 帧复算、单帧计算时间、合成平移与验证边界 |
@@ -26,6 +28,14 @@
 | [`#p0-review`](#p0-review) / [`#p0-fixes`](#p0-fixes) | `452a3df` 默认启用复核、冻结双层防护与三项边界修复回归 |
 
 ---
+
+<a id="hover-expiry"></a>
+
+## 2026-12-20 22:22 初次悬停后的写前超时
+
+运行 `.venv-arm/bin/python -m task2_visual_servoing.scripts.check_pick_recording outputs/task2-so101-runs/run-20261220-222217-7gx5Qm`。共 1,066 个采样，1,062 次成功流式写入，1 次否决。因结尾 `KeyboardInterrupt`，核验结果为 `paired=false`，唯一问题 `run_error=1`。没有记录存图失败。
+
+按 `sample_id=3` 关联 `pick_sample`、`pick_decision`、`pick_stream`。腕部 682 号帧采样读完时仅 26.1 ms，YOLO 耗时 92.328 ms（整轮中位 13.981 ms）。决策完成时 `decision_s - receive_s` 为 127.953 ms。量化后写前再次检查，超过 130 ms 触发冻结。冻结返回时帧龄约 149.862 ms，不能当成检查瞬间的精确帧龄。第 4 拍恢复发送，第 5 拍测速有效。保留时效保护和重建测速，未据此认定存图或 GPU 是延迟根因。
 
 <a id="plunge-feedback"></a>
 
