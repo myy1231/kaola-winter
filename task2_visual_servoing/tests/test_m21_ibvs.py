@@ -1336,6 +1336,79 @@ class M21Test(unittest.TestCase):
                 else:
                     self.fail("Static target never reached pregrasp")
 
+    def test_table_pick_keeps_z_fixed_but_tracks_xy_and_yaw(self):
+        from task2_visual_servoing.scripts.run_task2_pick_stack import _pick_machine
+
+        machine = _pick_machine(self.cfg, self.kin, self.kin.bounds, False, table_z_mm=-1.1)
+        self.assertTrue(machine.require_external)
+        self.assertAlmostEqual(machine.fixed_z, 38.9)
+        self.assertAlmostEqual(machine._hover_z(), 103.9)
+        q = self.pose((230., -20., 103.9))
+        tracker = WristBlueTracker(self.cfg, self.kin, yolo_gate=False)
+        for i, (x, yaw, measured_z) in enumerate(((230., -15., 35.), (233., 20., 40.))):
+            point = np.r_[x, -20., machine.z_top_mm]
+            image = render_top(self.kin, q, point, self.cfg["image_size"], yaw_deg=yaw)
+            stamp = 1. + i * .05
+            obs = tracker.observe(image, stamp, q, np.zeros(5), machine.z_top_mm)
+            self.assertTrue(obs.orientation_valid)
+            self.assertAlmostEqual(wrap_angle_90(obs.base_yaw_deg - yaw), 0., delta=1.)
+            np.testing.assert_allclose(obs.center_base_mm, point, atol=.7)
+            ext = ExternalCubeEstimate(np.r_[point[:2], measured_z], measured_z,
+                                       1300, .9, .9, (0, 0, 35, 35), stamp)
+            if not i:
+                waiting = machine.step(stamp, q, np.zeros(5), obs, None)
+                self.assertEqual(waiting.kind, ActionType.HOLD)
+                self.assertFalse(machine._search_done)
+            action = machine.step(stamp, q, np.zeros(5), obs, ext)
+            if not i:
+                self.assertEqual(action.target_source, "external")
+                machine.complete_action(stamp, action, True)
+            self.assertAlmostEqual(machine.z_top_mm, 38.9)
+        raised = replace(ext, center_xyz_base_mm=point+[0., 0., 8.], top_z_base_mm=46.9)
+        self.assertIsNone(machine._external(stamp, raised))
+        self.assertEqual(machine.step(stamp, q, np.zeros(5), obs, raised).kind, ActionType.HOLD)
+        for dz in (-6., 6., -6.01, 6.01):
+            probe = replace(ext, center_xyz_base_mm=point+[0., 0., dz], top_z_base_mm=point[2]+dz)
+            self.assertEqual(machine._external(stamp, probe) is not None, abs(dz) <= 6.)
+        self.assertIsNone(machine._external(stamp + 1., ext))
+        self.assertEqual(machine._wrist(stamp, obs).base_yaw_deg, obs.base_yaw_deg)
+        machine.state = State.FINAL_GRASP
+        machine._plunge_xy = self.kin.forward_tcp(q)[:2, 3]
+        machine._descent_external = ext.center_xyz_base_mm
+        moved = replace(ext, center_xyz_base_mm=ext.center_xyz_base_mm + [8., 0., 0.])
+        self.assertTrue(machine.final_grasp_observation_ok(stamp, q, obs, ext))
+        self.assertFalse(machine.final_grasp_observation_ok(stamp, q, obs, None))
+        self.assertFalse(machine.final_grasp_observation_ok(stamp, q, obs, moved))
+
+    def test_table_pick_config_uses_geometry_and_preserves_old_profiles(self):
+        from task2_visual_servoing.scripts.run_task2_pick_stack import _pick_machine
+
+        cfg = json.loads((CONFIG_DIR / "task2.json").read_text())
+        with TemporaryDirectory() as directory:
+            config = Path(directory) / "task2.json"
+            cfg["state_machine"]["blue_on_table"] = "false"
+            config.write_text(json.dumps(cfg))
+            with self.assertRaisesRegex(ValueError, "blue_on_table"):
+                load_config(config)
+            cfg["state_machine"]["blue_on_table"] = True
+            for value in (0., 8., True, "6", float("nan")):
+                cfg["state_machine"]["blue_height_tol_mm"] = value
+                config.write_text(json.dumps(cfg))
+                with self.assertRaisesRegex(ValueError, "blue_height_tol_mm"):
+                    load_config(config)
+            cfg["state_machine"]["blue_height_tol_mm"] = 4.2
+            config.write_text(json.dumps(cfg))
+            self.assertEqual(load_config(config)["state_machine"]["blue_height_tol_mm"], 4.2)
+            del cfg["state_machine"]["blue_height_tol_mm"]
+            del cfg["state_machine"]["blue_on_table"]
+            config.write_text(json.dumps(cfg))
+            legacy = load_config(config)
+            self.assertFalse(legacy["state_machine"]["blue_on_table"])
+            machine = _pick_machine(legacy, self.kin, self.kin.bounds, False)
+            self.assertIsNone(machine.fixed_z)
+            self.assertTrue(machine.require_external)
+        self.assertTrue(self.cfg["state_machine"]["blue_on_table"])
+
     def test_pregrasp_settles_above_cube_then_final_plunge_uses_gemini_through_occlusion(self):
         controller = StackedIBVSController(self.cfg, self.kin)
         machine = M21StateMachine(self.cfg, self.kin, controller, fixed_top_z_mm=60, require_external=True)

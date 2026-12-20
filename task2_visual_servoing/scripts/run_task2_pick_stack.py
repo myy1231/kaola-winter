@@ -34,7 +34,7 @@ from ..perception.cube_model_rgbd import (
     CubePoseEstimate, HandStatus, detect_hand_intrusion_rgbd, detect_held_blue_cube_rgbd, draw_cube_wireframe,
     fit_cube_pose_rgbd, pick_target_visible, project_cube_silhouette, project_fk_exclusion_mask, verify_stacked_cubes_rgbd,
 )
-from ..perception.gemini305_rgbd import Gemini305Stream, build_workspace_roi_mask, color_mask
+from ..perception.gemini305_rgbd import Gemini305Stream, PlaneCheck, build_workspace_roi_mask, color_mask
 from ..perception.wrist_tracker import WristBlueTracker, YoloBlueGate
 from .run_m21_ibvs_pick import _annotated_overlay, _preflight_highgui, _save_overlay
 
@@ -85,11 +85,22 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
     return args
 
 
+def _pick_table_z_mm(cfg: dict, report: PlaneCheck | None) -> float:
+    """本轮桌面质心的 base Z。封板法向是 base +Z，平面偏移 d 增大即桌面降低。"""
+    if (report is None or not report.passed or not np.isfinite(report.offset_error_mm)
+            or abs(report.offset_error_mm) > 3.):
+        raise RuntimeError("A passing bare-table height measurement is required for M2.1")
+    return float(cfg["geometry"]["table_z_mm"] - report.offset_error_mm)
+
+
 def _pick_machine(cfg: dict, kin: SO101Kinematics, bounds: Bounds, track_only: bool,
-                  poll_fn: Callable[[], None] | None = None) -> M21StateMachine:
+                  poll_fn: Callable[[], None] | None = None, table_z_mm: float | None = None) -> M21StateMachine:
     stack = cfg["m22_stack"]
+    # 已知平放在桌面，只固定几何高度。XY 和偏航仍来自实时观测，外置保护始终启用。
+    top = None if table_z_mm is None else table_z_mm + stack["cube_edge_mm"]
     return M21StateMachine(
         cfg, kin, StackedIBVSController(cfg, kin, bounds), track_only,
+        fixed_top_z_mm=top, require_external=True,
         grasp_tilt_deg=stack["pick_grasp_tilt_deg"],
         grasp_tilt_fallbacks_deg=tuple(stack["pick_grasp_tilt_fallbacks_deg"]), poll_fn=poll_fn)
 
@@ -279,6 +290,7 @@ class _LiveArm:
         self.arm, self.bounds, self.args = arm, bounds, args
         self.motion_log = motion_log
         self.last_health = float("-inf")
+        self.pick_table_z_mm: float | None = None
         self.completed = False
         self._writer = None
         self._pending = None
@@ -416,7 +428,8 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 raise RuntimeError("Invalid arm feedback during grasp planning") from error
             last_plan_sample = now
 
-    machine = _pick_machine(cfg, kin, live.bounds, live.args.track_only, poll_planning)
+    table_z = getattr(live, "pick_table_z_mm", None)
+    machine = _pick_machine(cfg, kin, live.bounds, live.args.track_only, poll_planning, table_z)
     if getattr(live.args, "pick_only", False) and isinstance(getattr(gemini, "roi", None), np.ndarray):
         # 单独夹取允许从已配置的候选俯角中选择可见路径，联动叠放仍优先竖直。
         camera = cfg["gemini305"]
@@ -503,6 +516,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             raw = frames.submit(frame) if recording and frame is not None else None
             paired = external_frames.submit(detection) if recording and detection is not None else None
             timing = {
+                "tracking_top_z_mm": top,
                 "gemini_frame_s": None if detection is None else detection.timestamp_s,
                 "gemini_npz": paired, "gemini_queue_full": recording and detection is not None and paired is None,
                 "sample_id": sample_id, "read_start_s": before, "read_end_s": now,
@@ -549,6 +563,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 "event": event, "phase": "M2.1", "state": machine.state.name, "cycle_s": cycle, **timing,
                 "tcp_mm": kin.forward_tcp(pose[:5])[:3, 3].round(3).tolist(),
                 "wrist_mm": None if wrist_obs is None else wrist_obs.center_base_mm.round(3).tolist(),
+                "wrist_yaw_deg": None if wrist_obs is None else getattr(wrist_obs, "base_yaw_deg", None),
                 "wrist_age_s": None if wrist_obs is None else round(now - wrist_obs.timestamp_s, 4),
                 "wrist_prev_age_s": None if previous_stamp is None else round(now - previous_stamp, 4),
                 "wrist_dt_s": None if wrist_obs is None or previous_stamp is None
@@ -599,7 +614,8 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 if wrist_obs is None or not 0 <= t-wrist_obs.timestamp_s <= settings["wrist_max_age_s"]:
                     stream_fault = "wrist observation expired before stream write"
                     return True
-                if (machine.state != PickState.IBVS_DESCENT and recovery_source is None) or gemini is None:
+                if gemini is None or (machine.state != PickState.IBVS_DESCENT and recovery_source is None
+                                      and table_z is None):
                     return False
                 reference = recovery_source if recovery_source is not None else ext
                 if (reference is None or reference.timestamp_s is None
@@ -793,7 +809,10 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                     machine.last_grasp_q_deg = actual[:5].copy()
                     control = _stack_controller(cfg, kin, live.bounds, machine)
                     carried = control.blue_pose(actual[:5])
-                    floor = min(cfg["geometry"]["table_z_mm"] - .4,
+                    floor_z = cfg["geometry"]["table_z_mm"]
+                    if table_z is not None:
+                        floor_z = max(floor_z, table_z)
+                    floor = min(floor_z - .4,
                                 control.lowest_bottom_z(actual[:5], carried) - .25)
 
                     def lift_guard(a: np.ndarray, b: np.ndarray) -> None:
@@ -1431,6 +1450,21 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
             _check_observation_pose(cfg, actual)
             live.poll()
         if wrist is not None:
+            if cfg["state_machine"].get("blue_on_table", False):
+                table_z = _pick_table_z_mm(cfg, gemini.plane_report)
+                edge = cfg["m22_stack"]["cube_edge_mm"]
+                live.pick_table_z_mm = table_z
+                # 实测桌面更高时同步增加净空。实测偏低也保留原几何安全下限。
+                cleanup.callback(setattr, kin, "clearance_z_mm", kin.clearance_z_mm)
+                kin.clearance_z_mm = max(kin.clearance_z_mm, table_z + cfg["geometry"]["table_clearance_mm"])
+                kin.check_step_safety(actual[:5], actual[:5], bounds=bounds)
+                tolerance = cfg["state_machine"]["blue_height_tol_mm"]
+                print(f"M2.1 本轮桌面 Z={table_z:.2f} mm，蓝块中心 Z={table_z+edge/2:.2f} mm，"
+                      f"顶面 Z={table_z+edge:.2f} mm，测高容差 ±{tolerance:g} mm", flush=True)
+                if motion_log is not None:
+                    motion_log({"event": "pick_table", "table_z_mm": table_z, "center_z_mm": table_z + edge/2,
+                                "top_z_mm": table_z + edge, "height_tol_mm": tolerance,
+                                "clearance_z_mm": kin.clearance_z_mm})
             # 独立清理订阅，正常转入 M2.2 和抓取异常退出时都先解除关联。
             pose_cleanup = cleanup.enter_context(ExitStack())
             pose_cleanup.callback(gemini.disable_robot_exclusion)

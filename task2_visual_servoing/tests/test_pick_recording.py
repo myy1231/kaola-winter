@@ -39,11 +39,13 @@ class RecordingTests(unittest.TestCase):
             wrist.read_latest.side_effect = ([None] * self.cfg["camera_warmup_frames"] +
                                              [WristFrame(bgr, now - 0.01 + i * 0.001, i, 30.) for i in range(8)])
         gemini = Mock()
+        gemini.plane_report = Mock(passed=True, offset_error_mm=.9)
         frame = DetectionFrame(bgr, np.full((4, 6), 321.4, np.float32), bgr[:, :, 0], now)
         gemini.get_latest_detection.return_value = (None, frame)
         with (patch.object(runner, "Gemini305Stream", return_value=gemini),
               patch.object(runner, "WristCameraStream", return_value=wrist),
               patch.object(runner, "SO101ServoBus", return_value=arm),
+              patch.object(runner.WristBlueTracker, "observe", return_value=None),
               patch.object(runner.M21StateMachine, "step") as step):
             if failure:
                 with self.assertRaisesRegex(RuntimeError, "disconnect"):
@@ -56,6 +58,13 @@ class RecordingTests(unittest.TestCase):
         self.assertFalse({call[0] for call in arm.method_calls} - allowed)
         arm.disconnect.assert_called_once()
         rows = [json.loads(line) for line in self.log.read_text().splitlines()]
+        table, = [e for e in rows if e["event"] == "pick_table"]
+        self.assertAlmostEqual(table["table_z_mm"], -3.3)
+        self.assertAlmostEqual(table["center_z_mm"], 16.7)
+        self.assertAlmostEqual(table["top_z_mm"], 36.7)
+        self.assertAlmostEqual(table["clearance_z_mm"], .6)
+        self.assertTrue(all(e["tracking_top_z_mm"] == table["top_z_mm"]
+                            for e in rows if e["event"] == "pick_sample"))
         rows[0].update(image_size=[6, 4], profile=[6, 4, 30])
         self.save(rows)
         return rows

@@ -4,7 +4,7 @@
 > **编写原则**：与即将开展的真机调试、参数微调、异常排障强相关的内容**结合当前代码逐层讲透**；纯数学推导和外围理论**只讲工程直觉并附优质外部链接**。  
 > **适用代码基线**：独立目录 [task2_visual_servoing/](../task2_visual_servoing/)（不改动 Task 1 的 `src/` 与 `config/local.json`）及 2026-12-11 重固机位封板标定 [gemini305_calibration.json](../task2_visual_servoing/config/gemini305_calibration.json)。
 >
-> **空爪启动**　[先到第一观察位再验裸桌](#observation-1)，观察位自检 7/7 通过。[蓝块轮廓与可见性选档](#pick-view)已实测至预抓位。
+> **当前入口**　[空爪先到观察位 1](#observation-1)，[每轮实测桌面高度](#pick-table)。蓝块允许平移与转向，不垫高。[静止块排查](#pick-view)已验证缓降，末段单抓仍待验收。
 >
 > **阅读方式**：本文为 79 KB 完整实机手册。新会话或排障时仅先读下方目录，按章或锚点（如独立裸桌复核 [`#table-only`](#table-only)）局部查阅，勿整文件通读。
 
@@ -13,7 +13,7 @@
 ## 目录
 
 - [第 0 章：全局地图与四步渐进式真机开跑](#第-0-章全局地图与四步渐进式真机开跑)
-  - [空爪启动与第一观察位](#observation-1)
+  - [空爪启动与第一观察位](#observation-1) · [每轮桌高与容差](#pick-table)
 - [第 1 章（详讲）：M2.1 腕部 IBVS 闭环伺服与调参实战](#第-1-章详讲m21-腕部-ibvs-闭环伺服与调参实战)
 - [第 2 章（详讲）：状态机门限、遮挡判定与盲区下探抓取](#第-2-章详讲状态机门限遮挡判定与盲区下探抓取)
   - [静止块缺测与下探视野](#pick-view)
@@ -59,7 +59,7 @@ flowchart TD
 
 ### 0.2 四步渐进式真机开跑（强烈建议按顺序过关）
 
-永远不要一上来就跑全自动带垫块抓取叠放。**所有实机联调统一使用已加固的主入口 [run_task2_pick_stack.py](../task2_visual_servoing/scripts/run_task2_pick_stack.py)**（内含启动模式校验门控、写前观测时效保护、目标驱动平滑轨迹断流取消与量化限速）；原独立脚本 [run_m21_ibvs_pick.py](../task2_visual_servoing/scripts/run_m21_ibvs_pick.py) 冻结保留作历史 M2.1 归档基线，不再用于实机联调（其 `--no-gemini --fixed-top-z-mm` 仅作离线/归档对照）。
+先验证桌面蓝块单抓，再联动叠放。**所有实机联调统一使用已加固的主入口 [run_task2_pick_stack.py](../task2_visual_servoing/scripts/run_task2_pick_stack.py)**（内含启动模式校验门控、写前观测时效保护、目标驱动平滑轨迹断流取消与量化限速）；原独立脚本 [run_m21_ibvs_pick.py](../task2_visual_servoing/scripts/run_m21_ibvs_pick.py) 冻结保留作历史 M2.1 归档基线，不再用于实机联调（其 `--no-gemini --fixed-top-z-mm` 仅作离线/归档对照）。
 
 <a id="observation-1"></a>
 
@@ -67,13 +67,19 @@ flowchart TD
 
 若提示夹爪可能持物、路径过低或反馈偏差过大，停止检查起姿和夹持状态。自检失败会保力矩冻结，保留已采满的 `startup_plane.npz`。独立 `check`、`observe` 保持原姿态只读。`dry-run` 离线。`stack` 要求已有持物，跳过空爪归位，继续先做自检。
 
+<a id="pick-table"></a>
+
+**每轮桌高与容差**　蓝块直接平放，可改变 XY 和面内朝向。自检通过后查看 `M2.1 本轮桌面` 一行。程序从当次桌高加半个边长算中心 Z，加一个边长算顶面 Z。腕部按本轮顶面反投影，悬停、预抓和闭爪目标分别为顶面加 65 mm、加 25 mm、减 18 mm。每次启动重测。当前默认 `state_machine.blue_on_table=true`，旧配置缺项保持原测高模式。
+
+`blue_height_tol_mm` 默认 6 mm，约束单帧外置顶高相对本轮预期顶高的误差。容差内不追随深度噪声，超差视作外置估计无效，先排查摆放和深度。独立保留裸桌自检 ±3 mm、蓝块 7.5 mm 移位与 TCP 5 mm 横偏保护。只读 `observe` 使用当前姿态自检。
+
 先用 `--pick-only` 按以下 4 步隔离验证 M2.1 上半场，再按第 5 章推进到 M2.2 叠放与全流程：
 
 | 阶段 | 推荐命令（先在手边准备好随时 `Ctrl+C`） | 本步只验证什么？ | 过关标准 |
 | :--- | :--- | :--- | :--- |
 | **Step 0：离线体检** | `.venv-arm/bin/python -m task2_visual_servoing.scripts.run_task2_pick_stack --dry-run --pick-only` | 配置、URDF、FK/IK、竖直下探与安全包络无误（**不动机械臂**） | 输出 `离线预检通过 / Offline preflight passed. Grasp 0° and lift.` |
 | **Step 1：只读桌面测姿体检** | `.venv-arm/bin/python -m task2_visual_servoing.scripts.check_green_cube_rgbd --save outputs/rgbd_check.png` | **不动机械臂**，验证 Gemini 305 裸桌自检、AE/AWB 预热、蓝/绿双块 HSV 分离与测高 | 裸桌自检通过；绿块/蓝块线框贴合、高度约 `37.6 mm`、置信度达标 |
-| **Step 2：M2.1 接入 Gemini 悬停跟踪** | `.venv-arm/bin/python -m task2_visual_servoing.scripts.run_task2_pick_stack --pick-only --track-only --save-overlay outputs/m21_overlay.png` | 启动自检 + 腕部 IBVS 实时追静态/缓慢挪动蓝块 + 未知高度垫块自适应抬升（注：M2.1 依赖腕部遮挡/速度异常门限，不含 M2.2 深度人手守卫） | 用**长柄惰性工具**缓慢挪动或垫高蓝块（通电期间严禁将手伸入工作区），手臂柔顺跟随无震荡；绿十字与黄点重合；`F5` 随块转动 |
+| **Step 2：M2.1 接入 Gemini 悬停跟踪** | `.venv-arm/bin/python -m task2_visual_servoing.scripts.run_task2_pick_stack --pick-only --track-only --save-overlay outputs/m21_overlay.png` | 启动自检 + 腕部 IBVS 实时追静态/缓慢挪动蓝块 + 平移和面内偏航跟踪（注：M2.1 依赖腕部遮挡/速度异常门限，不含 M2.2 深度人手守卫） | 用**长柄惰性工具**缓慢平移或转动平放的蓝块（通电期间严禁将手伸入工作区），手臂柔顺跟随无震荡；绿十字与黄点重合；`F5` 随块转动 |
 | **Step 3：M2.1 完整动态追抓** | `.venv-arm/bin/python -m task2_visual_servoing.scripts.run_task2_pick_stack --pick-only --save-overlay outputs/m21_overlay.png` | 全套抓取：悬停跟踪 → 手离场静止收敛 → 受控缓降 → 竖直盲区下探闭爪 → 抬升验证 | 稳稳抓起、居中不侧推打翻、抬升不脱手（注意 `--pick-only` 结束时持物保力矩，需人工接稳再处理） |
 
 > **小提示**：在 WSL2 下如果没有开 X11/WSLg 弹窗，用 `--save-overlay outputs/m21_overlay.png`（约每秒刷新 2 次，原子覆写不花屏）直接在 VS Code 里打开该图片即可实时盯着看。如果开了显示环境，再加 `--show`（按 `Esc` 或 `q` 安全退出并保力矩冻结）。
@@ -198,7 +204,7 @@ flowchart TD
 
 | 当前状态 | 进入下一步的条件 | 回退或终止的条件 |
 | :--- | :--- | :--- |
-| 初始悬停 | 读到 Gemini 顶面高度，`SMOOTH_MOVE` 到达初始悬停位后开始跟踪 | 等待超时或找不到安全的 IK 解时终止 |
+| 初始悬停 | 本轮桌面测量通过并读到 Gemini 目标，`SMOOTH_MOVE` 到达初始悬停位后开始跟踪 | 等待超时或找不到安全的 IK 解时终止 |
 | 悬停跟踪 | 第 2.2 节的 9 项条件连续满足 `settle_s = 0.6 s` 后缓降 | 腕部连续丢失目标达到 `lost_s = 0.25 s` 时进入恢复 |
 | 跟踪缓降 | 到达顶面上方 `25 mm`，连续稳定 `final_settle_s = 0.13 s` 后下探 | 目标被推、突然加速、遮挡无法恢复或误差超限时，按高度保持或回抬 |
 | 下探抓取 | 闭爪核验通过，抬升至顶面上方 `65 mm` 且未脱手，进入 `DONE` | Gemini 检出移位超过 `7.5 mm` 等情况时中断下探，返回跟踪。空夹或脱手时进入恢复，最多重试 1 次，再失败则终止 |
@@ -472,7 +478,7 @@ STS3215 是位置控制舵机，没有力矩前馈环，靠自身 PID 扛重力�
 | 4 | **对得很准但死活不进入 `IBVS_DESCENT`** | Overlay 十字颜色（黄还是橙？） | 9 项静止条件之一未过（最常见：十字变橙触发 `partial_occlusion`、偏航 `> 3°`、或 `target_speed_mm_s` 抖动 `> 10`） | 让我输出 9 项条件的实时逐项布尔日志，一帧定位卡点 |
 | 5 | **降到一半突然缩回悬停** | 终端打印的跳转 reason | 夹爪横漂、目标移位、遮挡或观测失效 | 按第 2.3 节对比 `descent` 中 TCP 与两路目标的轨迹 |
 | 6 | **绿黄重合，但下探闭爪总偏固定指/活动指一侧** | 侧前方手机慢动作视频 | ① 下探前就偏：`open_tcp_offset_delta_mm` 或 `T_tool_cam`；② 闭爪后被推偏：夹爪推距正常但初始偏置不够 | 微调 `open_tcp_offset_delta_mm[0]`（1 mm 步进） |
-| 7 | **下探浅了/深了（差 3–8 mm）** | 对比实测垫块高 vs 程序 `z_top_mm` | ① Gemini 深度塌陷（查纹理/曝光）；② `grasp_depth_mm` 需微调；③ `F2/F3` 下行重力静差 | 先跑只读工具 `check_green_cube_rgbd --save ...` 对比测高与卡尺实测值，立刻分清是深度问题还是机械问题 |
+| 7 | **下探浅了/深了（差 3–8 mm）** | 核对本轮 `pick_table` 与实际桌面、边长 | ① Gemini 深度塌陷（查纹理/曝光）；② `grasp_depth_mm` 需微调；③ `F2/F3` 下行重力静差 | 先跑只读工具 `check_green_cube_rgbd --save ...` 对比测高与卡尺实测值，立刻分清是深度问题还是机械问题 |
 | 8 | **启动就报 `bare-table self-check failed`** | 终端打印的 `normal_error_deg` / `offset_error_mm` | ① 桌面上放了大物体挡住采样点；② 支架碰歪了；③ 桌面反光严重 | 清空工作区后用 [`task2-so101-save check --plane-only`](#table-only) 复测。若持续超限，停止运动测试，用棋盘格复核机位，必要时重标 |
 | 9 | **Gemini 报 `No fresh Gemini cube estimate` 或 `Initial hover` 反复取消** | 确认蓝块在 `workspace_xy_mm` 内且未被夹爪完全遮埋 | 冷光灯偏暗、`S >= 165` 切太狠、无纹理导致深度有效率 `< 30%`，或张爪下探/悬停时遮挡过重触发歧义保护/位姿超时 | 拍一帧 Gemini RGB+Depth 诊断图看掩膜和有效深度率；若在 `Initial hover` 阶段发生，检查 `robot_mask_dilate_px`（默认 `4`）与 `max_cube_top_z_mm`（默认 `115 mm`） |
 | 10 | **抓起后报 `holding False` 或抬升中途停下** | 终端 `Gripper tick ..., load ...` | `tick` 掉出 `[1804, 1830]`（滑脱/偏夹咬边角）或 `load < 35` | 核对实测读数：若抓稳了但 tick 略偏，微调 `holding_tick_range` |
@@ -488,7 +494,7 @@ STS3215 是位置控制舵机，没有力矩前馈环，靠自身 PID 扛重力�
 ```markdown
 ### 实机测试反馈
 1. **运行模式与命令**：（例如：Step 2 `run_task2_pick_stack --pick-only --track-only`，或 Step D `--m22-only` / Step E 全流程）
-2. **现场物理布置**：（蓝/绿块大概在桌面什么位置？有无垫块？静止还是用长柄惰性工具缓慢移动？灯光/纹理有无变化？）
+2. **现场物理布置**：（蓝/绿块大概在桌面什么位置？蓝块是否平放？静止还是用长柄惰性工具缓慢移动？灯光/纹理有无变化？）
 3. **终端关键输出**：（粘贴状态切换日志、报错信息、或 `Gripper tick / load` 数值）
 4. **视觉与动作观察**：
    - Overlay 里黄/橙十字和绿十字的位置关系：（稳不稳？是否变橙？差大概多少像素/往哪偏？）

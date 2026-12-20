@@ -168,6 +168,8 @@ class M21StateMachine:
         if (ext is not None and ext.confidence >= self.cfg["min_external_confidence"]
                 and np.isfinite(ext.center_xyz_base_mm).all() and np.isfinite(ext.top_z_base_mm)
                 and self._min_external_z_mm <= ext.top_z_base_mm <= self._max_external_z_mm
+                and (self.fixed_z is None or not self.require_external
+                     or abs(ext.top_z_base_mm - self.fixed_z) <= self.cfg["blue_height_tol_mm"])
                 and (ext.timestamp_s is None or 0 <= now - ext.timestamp_s <= self.cfg["external_max_age_s"])
                 and self.kin.point_in_workspace(ext.center_xyz_base_mm[:2])):
             return ext
@@ -296,6 +298,9 @@ class M21StateMachine:
         """选择同时满足下探与闭爪抬升净空的最小俯角。"""
         bounds = self.controller.bounds
         nominal_tilt = self.cfg["tilt_deg"]
+        visibility_target = self._descent_external
+        if visibility_target is not None and self.fixed_z is not None:
+            visibility_target = np.r_[visibility_target[:2], self.fixed_z]
         segments = max(4, int(np.ceil((tcp[2] - final_z) / 6.0)))
         for tilt in (self.grasp_tilt_deg, *self.grasp_tilt_fallbacks_deg):
             self._poll()
@@ -310,8 +315,8 @@ class M21StateMachine:
                     # 正方形的 90° 等价解不等于夹爪能在贴近物块时切换抓取方向。
                     if abs(goal[4] - prev[4]) >= 45.:
                         raise ValueError("Wrist roll branch change during plunge")
-                    if (self.plunge_visible is not None and self._descent_external is not None
-                            and not self.plunge_visible(goal, self._descent_external, yaw_deg)):
+                    if (self.plunge_visible is not None and visibility_target is not None
+                            and not self.plunge_visible(goal, visibility_target, yaw_deg)):
                         raise ValueError("Gemini view obstructed during plunge")
                     self.kin.check_step_safety(prev, goal, bounds=bounds,
                                                max_step_deg=float(max(abs(goal - prev))))
@@ -414,7 +419,8 @@ class M21StateMachine:
             self.z_top_mm = (ext.top_z_base_mm if self.z_top_mm is None
                              else self.z_top_mm + min(1.0, dt / 0.15) * (ext.top_z_base_mm - self.z_top_mm))
         if self.state == State.ACQUIRE_HOVER:
-            if self.z_top_mm is None:
+            # 固定桌面高度不能触发无外置观测的搜索运动。
+            if self.z_top_mm is None or (self.fixed_z is not None and self.require_external and ext is None):
                 if not self.track_only and now - self._entered > cfg["recovery_timeout_s"]:
                     return self._abort(now, "No fresh Gemini cube estimate for acquisition")
                 return StateAction(ActionType.HOLD, reason="Waiting for Gemini cube")
@@ -564,6 +570,10 @@ class M21StateMachine:
             return self._retreat_to_hover(tcp, q, "Below hover floor")
         self._verify_retreat = False
 
+        if self.fixed_z is not None and self.require_external and ext is None:
+            self.controller.reset()
+            self._stable_since = None
+            return StateAction(ActionType.HOLD, reason="Waiting for Gemini cube within table height tolerance")
         if obs is None:
             self.controller.reset()
             self._stable_since = None

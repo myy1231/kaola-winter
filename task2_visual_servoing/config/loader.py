@@ -197,6 +197,10 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     for key in ("velocity_tau_s", "max_dt_s"):
         _number(cfg["wrist_tracker"][key], f"wrist_tracker.{key}", 1e-9)
     _number(cfg["state_machine"]["lost_s"], "state_machine.lost_s", 1e-9)
+    if type(cfg["state_machine"].setdefault("blue_on_table", False)) is not bool:
+        raise ValueError("state_machine.blue_on_table must be a boolean")
+    tol = cfg["state_machine"].setdefault("blue_height_tol_mm", defaults["state_machine"]["blue_height_tol_mm"])
+    _number(tol, "state_machine.blue_height_tol_mm", 1e-9, cfg["state_machine"]["push_shift_mm"])
     _validate_descent_speed_review(cfg["state_machine"], defaults["state_machine"])
     recovery = cfg["wrist_tracker"].setdefault("rgbd_recovery", defaults["wrist_tracker"]["rgbd_recovery"])
     if not isinstance(recovery, dict):

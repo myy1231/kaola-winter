@@ -439,6 +439,8 @@
     "occluded_position_scale": 0.35
   },
   "state_machine": {
+    "blue_on_table": true,
+    "blue_height_tol_mm": 6.0,
     "tilt_deg": 25.0,
     "hover_offset_mm": 65.0,
     "grasp_depth_mm": 18.0,

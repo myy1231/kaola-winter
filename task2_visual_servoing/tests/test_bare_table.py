@@ -52,6 +52,24 @@ def table_window(stream, tilt_deg=0., height_mm=0., *, ripple=False):
 
 
 class BareTableTest(unittest.TestCase):
+    def test_table_height_uses_this_window_and_the_reference_normal(self):
+        cfg = load_config()
+        stream = stream_model()
+        get_z = run_task2_pick_stack._pick_table_z_mm
+        with self.assertRaisesRegex(RuntimeError, "passing bare-table"):
+            get_z(cfg, None)
+        for shift in (-2., 1.35, 0.):
+            stream._check_startup_plane(*table_window(stream, height_mm=shift))
+            table = get_z(cfg, stream.plane_report)
+            self.assertAlmostEqual(table, cfg["geometry"]["table_z_mm"] + shift, places=3)
+        stream._check_startup_plane(*table_window(stream, tilt_deg=.6))
+        report = stream.plane_report
+        self.assertAlmostEqual(get_z(cfg, report), cfg["geometry"]["table_z_mm"] - report.offset_error_mm)
+        with self.assertRaisesRegex(RuntimeError, "self-check failed"):
+            stream._check_startup_plane(*table_window(stream, height_mm=3.2))
+        with self.assertRaisesRegex(RuntimeError, "passing bare-table"):
+            get_z(cfg, stream.plane_report)
+
     def test_bias_on_unstable_pixels_and_real_tilts(self):
         for width in (848, 1280):
             stream = stream_model(width)

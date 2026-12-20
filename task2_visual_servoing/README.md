@@ -2,7 +2,7 @@
 
 本目录是 Task 2 的独立实现模块（所在分支：`task2`），基于 **SO-ARM101 Pro 从臂 + 腕部 USB 相机 + 外置 Orbbec Gemini 305 深度相机**（不启用主臂），采用两段闭环架构：
 
-- **M2.1（Eye-in-Hand IBVS 追抓）**：Gemini 305 负责 D2C、裸桌自检与未知支撑高度测距；腕部 RGB 执行 5 任务加权阻尼最小二乘（DLS）IBVS 实时追抓（跟踪/缓降保持 `25°` 俯角，`FINAL_GRASP` 联动叠放时平滑竖直至 `0°–5°`）。
+- **M2.1（Eye-in-Hand IBVS 追抓）**：Gemini 305 负责 D2C、每轮测桌高与外置移位守卫。蓝块平放，中心高度由当次桌高和半边长决定，默认测高容差 ±6 mm，允许平移与转向。腕部 RGB 执行 5 任务加权阻尼最小二乘（DLS）IBVS 实时追抓（跟踪/缓降保持 `25°` 俯角，`FINAL_GRASP` 联动叠放时平滑竖直至 `0°–5°`）。
 - **M2.2（Eye-to-Hand Look-at-Both PBVS 叠放）**：面向橙框内静止 `40×40×40 mm` 铅笔涂痕绿块（顶面约 `37.6 mm`），采用 Model-Based RGB-D 轮廓联合拟合 + FK 蓝色夹爪遮挡剔除 + 30 Hz PBVS + 7 态受保护状态机 + 3 态深度人手/空洞守卫，放稳抽离后自动回 `home_deg` 做同帧验收。
 
 > **独立基线约定**：本模块使用独立配置 `config/task2.json` 与 `config/gemini305_calibration.json`，严禁修改仓库 Task 1 基线代码（`src/`）与 `config/local.json`。

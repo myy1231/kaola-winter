@@ -518,11 +518,14 @@ class TestM22(unittest.TestCase):
     def test_live_warms_up_wrist_and_closes_it_between_pick_and_stack(self):
         cfg = {**self.cfg, "camera_warmup_frames": 3}
         devices = Mock()
+        devices.gemini.plane_report = SimpleNamespace(passed=True, offset_error_mm=-1.3)
         devices.arm.read_joint_bounds.return_value = self.kin.bounds
         devices.arm.motor_snapshot.side_effect = [
             (np.r_[q, 50.], {"gripper": 2150}) for q in (self.q, self.home, self.home)]
 
         def pick(*_args):
+            self.assertAlmostEqual(_args[2].pick_table_z_mm, -1.1)
+            self.assertAlmostEqual(self.kin.clearance_z_mm, -1.1 + cfg["geometry"]["table_clearance_mm"])
             devices.arm.set_pose_listener.assert_called_once_with(devices.gemini.update_robot_pose)
             devices.gemini.update_robot_pose.assert_called_once()
             np.testing.assert_array_equal(devices.gemini.update_robot_pose.call_args.args[1], self.home)
@@ -607,6 +610,7 @@ class TestM22(unittest.TestCase):
         self.assertIn("not allowed with argument --pick-only", stderr.getvalue())
 
         devices = Mock()
+        devices.gemini.plane_report = SimpleNamespace(passed=True, offset_error_mm=-1.3)
         devices.arm.read_joint_bounds.return_value = self.kin.bounds
         devices.arm.motor_snapshot.return_value = (np.r_[self.home, 50.], {"gripper": 2150})
         devices.yolo.device = "cuda:0"
