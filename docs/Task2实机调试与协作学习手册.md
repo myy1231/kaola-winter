@@ -4,6 +4,8 @@
 > **编写原则**：与即将开展的真机调试、参数微调、异常排障强相关的内容**结合当前代码逐层讲透**；纯数学推导和外围理论**只讲工程直觉并附优质外部链接**。  
 > **适用代码基线**：独立目录 [task2_visual_servoing/](../task2_visual_servoing/)（不改动 Task 1 的 `src/` 与 `config/local.json`）及 2026-12-11 重固机位封板标定 [gemini305_calibration.json](../task2_visual_servoing/config/gemini305_calibration.json)。
 >
+> **静止抓取排查**　已增加[蓝块轮廓检查和单抓可见性选档](#pick-view)，静臂复测通过，尚待抓取验证。
+>
 > **阅读方式**：本文为 79 KB 完整实机手册。新会话或排障时仅先读下方目录，按章或锚点（如独立裸桌复核 [`#table-only`](#table-only)）局部查阅，勿整文件通读。
 
 ---
@@ -13,6 +15,7 @@
 - [第 0 章：全局地图与四步渐进式真机开跑](#第-0-章全局地图与四步渐进式真机开跑)
 - [第 1 章（详讲）：M2.1 腕部 IBVS 闭环伺服与调参实战](#第-1-章详讲m21-腕部-ibvs-闭环伺服与调参实战)
 - [第 2 章（详讲）：状态机门限、遮挡判定与盲区下探抓取](#第-2-章详讲状态机门限遮挡判定与盲区下探抓取)
+  - [静止块缺测与下探视野](#pick-view)
 - [第 3 章（详讲）：Gemini 305 被动双目与腕部 RGB 实机避坑](#第-3-章详讲gemini-305-被动双目与腕部-rgb-实机避坑)（含独立裸桌自检与启动窗口重放 [`#table-only`](#table-only)）
 - [第 4 章（详讲）：SO-ARM101 机械特性、舵机总线与 6 道安全护栏](#第-4-章详讲so-arm101-机械特性舵机总线与-6-道安全护栏)
 - [第 5 章（详讲）：M2.2 绿块 40×40 四边对齐叠放（PBVS）与全流程联调](#第-5-章详讲m22-绿块-4040-四边对齐叠放pbvs与全流程联调)
@@ -251,6 +254,12 @@ scripts/task2-so101-save observe 360 --compare-frames
 断帧或写前取消后，跟踪器重建的首帧可能没有速度。仅当上次有效测速距今不超过 `250 ms`、腕部帧更新且其余检查全部通过，程序才会在 `IBVS_DESCENT` 原位保持一个控制周期，打印 `HOLD  Waiting for next wrist frame to measure velocity`。期间不发下降指令，预抓稳定计时清零。下一周期测速仍无效、任一相机移位超限或其他检查失败，立即中断缓降。单次写前拦截仍会冻结手臂。
 
 这里用滞回避免小扰动导致反复起落。进入缓降要求对准误差不超过 `2 mm`、偏航不超过 `3°`、速度不超过 `10 mm/s`，缓降时对准误差超过 `5 mm` 或偏航超过 `6°` 会中断，速度超过 `25 mm/s` 则先暂停复核。
+
+<a id="pick-view"></a>
+
+**静止块缺测与下探视野**　`Descent interrupted` 表示某项保护未通过。若原因是 `Gemini estimate missing, stale or invalid`，先看本次 `gemini_mm`、`gemini_age_s`、`confidence`，再检查 `pick_stream.veto`。有腕部中心不表示外置测高仍有效。受监护短时复现可用 `scripts/task2-so101-save pick --sync-frames`，会实际运动，保留双路原图与遮罩。把 `gemini_npz` 中的已校正深度直接传给检测器并指定 `fit_contour=True`，不要重复视差校正。详见[实录对照](Task2视觉伺服与深度感知规划.md#pick-contour)。
+
+单独夹取在最终下探前会用 FK 排除预计看不见顶面或轮廓的候选。按当前配置依次尝试 0°、5°、10°、15°、25°，下探与抬升都要满足几何检查。若无解，保持工作区清空，停机后调整物块摆位。不得关闭遮罩或延长缓存放行。
 
 **排查静止蓝块反复回退**　看到 `TCP XY error` 时对比 `motion.jsonl` 的 `descent` 记录中 `tcp_mm`、`wrist_mm` 和 `gemini_mm`。若两路目标稳定而 TCP 偏离，优先检查关节反馈和预紧。看到 `wrist velocity unavailable` 时对比当前帧龄 `wrist_age_s`、前帧龄 `wrist_prev_age_s` 和帧间隔 `wrist_dt_s`。间隔为 `0` 表示未更新，缺少前帧或当前帧时为 `null`。`speed_mm_s=null` 表示无法测速。写前取消会单独打印 `HOLD` 原因，Gemini 移位超限时显示实际偏移和门限。
 

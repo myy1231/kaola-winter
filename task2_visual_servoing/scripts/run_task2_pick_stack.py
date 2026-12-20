@@ -32,7 +32,7 @@ from ..core.servo_bus import MotionCanceled, SO101ServoBus, load_magnitude
 from ..core.wrist_stream import WristCameraStream
 from ..perception.cube_model_rgbd import (
     CubePoseEstimate, HandStatus, detect_hand_intrusion_rgbd, detect_held_blue_cube_rgbd, draw_cube_wireframe,
-    fit_cube_pose_rgbd, project_cube_silhouette, project_fk_exclusion_mask, verify_stacked_cubes_rgbd,
+    fit_cube_pose_rgbd, pick_target_visible, project_cube_silhouette, project_fk_exclusion_mask, verify_stacked_cubes_rgbd,
 )
 from ..perception.gemini305_rgbd import Gemini305Stream, build_workspace_roi_mask, color_mask
 from ..perception.wrist_tracker import WristBlueTracker, YoloBlueGate
@@ -417,6 +417,14 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             last_plan_sample = now
 
     machine = _pick_machine(cfg, kin, live.bounds, live.args.track_only, poll_planning)
+    if getattr(live.args, "pick_only", False) and isinstance(getattr(gemini, "roi", None), np.ndarray):
+        # 单独夹取允许从已配置的候选俯角中选择可见路径，联动叠放仍优先竖直。
+        camera = cfg["gemini305"]
+        dilation = camera["robot_mask_dilate_px"]
+        machine.plunge_visible = partial(
+            pick_target_visible, kin=kin, K=gemini.K, dist=gemini.dist, T=gemini.T_base_ext, roi=gemini.roi,
+            edge_mm=camera["cube_edge_mm"],
+            dilate_px=max(1, round(dilation * gemini.width / 848)) if dilation else 0)
     tracker = WristBlueTracker(cfg, kin) if yolo_gate is None else WristBlueTracker(cfg, kin, yolo_gate=yolo_gate)
     settings = cfg["state_machine"]
     history = deque(maxlen=14)
@@ -555,6 +563,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 "speed_mm_s": None if wrist_obs is None or not wrist_obs.velocity_valid
                 else round(wrist_obs.target_speed_mm_s, 2),
                 "gemini_mm": None if ext is None else ext.center_xyz_base_mm.round(3).tolist(),
+                "gemini_yaw_deg": None if ext is None else getattr(ext, "yaw_deg", None),
                 "gemini_age_s": None if ext is None or ext.timestamp_s is None else round(now - ext.timestamp_s, 4),
                 "confidence": None if ext is None else round(ext.confidence, 3),
             })
@@ -718,6 +727,9 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             history.clear()
             obs = None
         elif action.kind == PickAction.EXECUTE_GRASP:
+            if log is not None:
+                log({"event": "pick_plunge", "sample_id": sample_id,
+                     "tilt_deg": getattr(machine, "last_grasp_tilt_deg", None)})
             observation_deadline: float | None = None
             observation_source = observation_q = None
 

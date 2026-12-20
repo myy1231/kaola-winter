@@ -106,6 +106,7 @@ class M21StateMachine:
         self.last_grasp_top_z_mm: float | None = None
         self._lift_path: tuple[np.ndarray, ...] = ()
         self.poll_fn = poll_fn
+        self.plunge_visible: Callable[[np.ndarray, np.ndarray, float], bool] | None = None
 
     def _poll(self) -> None:
         if self.poll_fn is not None:
@@ -306,6 +307,12 @@ class M21StateMachine:
                     goal = self.kin.topdown_ik(
                         np.r_[tcp[:2], tcp[2] + t * (final_z - tcp[2])],
                         nominal_tilt + t * (tilt - nominal_tilt), yaw_deg, bounds=bounds, seed=prev)
+                    # 正方形的 90° 等价解不等于夹爪能在贴近物块时切换抓取方向。
+                    if abs(goal[4] - prev[4]) >= 45.:
+                        raise ValueError("Wrist roll branch change during plunge")
+                    if (self.plunge_visible is not None and self._descent_external is not None
+                            and not self.plunge_visible(goal, self._descent_external, yaw_deg)):
+                        raise ValueError("Gemini view obstructed during plunge")
                     self.kin.check_step_safety(prev, goal, bounds=bounds,
                                                max_step_deg=float(max(abs(goal - prev))))
                     path.append(goal)
@@ -344,6 +351,8 @@ class M21StateMachine:
                     self._poll()
                     goal = self.kin.topdown_ik(np.r_[xyz[:2], z], tilt, yaw_deg,
                                                tcp_mm=closed_tcp, bounds=bounds, seed=prev)
+                    if abs(goal[4] - prev[4]) >= 45.:
+                        raise ValueError("Wrist roll branch change during lift")
                     self.kin.check_carried_cube_clearance(
                         prev, goal, bottom, floor, bounds=bounds,
                         max_step_deg=float(max(abs(goal - prev))), cube_rotation_tool=cube_rotation)

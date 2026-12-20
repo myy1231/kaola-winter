@@ -19,7 +19,7 @@ from ..core.kinematics import SO101Kinematics
 
 @dataclass(frozen=True)
 class ExternalCubeEstimate:
-    """base 系顶面中心及 Z（mm），附 RGB 像素范围、置信度和单调时钟时间戳（s）。"""
+    """base 系顶面中心及 Z（mm），附 RGB 像素范围、置信度和单调时钟时间戳（s）。轮廓模式另返回偏航（度，90° 对称）。"""
 
     center_xyz_base_mm: np.ndarray
     top_z_base_mm: float
@@ -28,6 +28,7 @@ class ExternalCubeEstimate:
     confidence: float
     bbox: tuple[int, int, int, int]
     timestamp_s: float | None = None
+    yaw_deg: float | None = None
 
 
 @dataclass(frozen=True)
@@ -358,6 +359,7 @@ def detect_blue_cube_from_rgbd(rgb_bgr: np.ndarray, depth_corr_mm: np.ndarray, K
                               max_top_z_mm: float | None = None,
                               max_footprint_mm: float | None = None,
                               cube_edge_mm: float = 40.0,
+                              fit_contour: bool = False,
                               ) -> ExternalCubeEstimate | None:
     """从 D2C 对齐的 BGR 图与已校正深度（mm）提取蓝块顶面。
 
@@ -365,7 +367,8 @@ def detect_blue_cube_from_rgbd(rgb_bgr: np.ndarray, depth_corr_mm: np.ndarray, K
     和可选工作区多边形也用 base 系 mm。erode_px 是掩膜内缩半径（px），
     top_percentile 是顶面高度分位数（0–100）。可排除机器人像素、限制绝对
     顶高和顶面薄层的 XY 跨度。单侧被机器人遮挡时按边长 cube_edge_mm 补偿
-    中心并降低置信度。返回最佳顶面估计或 None。
+    中心并降低置信度。开启 fit_contour 时以同帧立方体轮廓和深度联合估计 XYZ，
+    拟合失败不回退至残条中心。
     """
     if rgb_bgr.shape[:2] != depth_corr_mm.shape or roi_mask.shape != depth_corr_mm.shape:
         raise ValueError("Gemini RGB, aligned depth and ROI sizes disagree")
@@ -378,9 +381,12 @@ def detect_blue_cube_from_rgbd(rgb_bgr: np.ndarray, depth_corr_mm: np.ndarray, K
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
     mask[roi_mask == 0] = 0
     occ_near = occ_touch = None
+    unknown = roi_mask == 0
     if ignore_mask is not None:
+        unknown |= ignore_mask != 0
+        mask[unknown] = 0
+    if ignore_mask is not None and not fit_contour:
         ign = (ignore_mask != 0).astype(np.uint8)
-        mask[ign != 0] = 0
         # 在深度过滤前判断轮廓是否贴靠遮罩，边缘深度空洞不能抹掉遮挡证据。
         occ_touch = cv2.dilate(ign, np.ones((5, 5), np.uint8)) != 0
         # 越过轮廓内缩的距离，标出紧贴机器人遮罩的第一圈测深像素。
@@ -396,10 +402,8 @@ def detect_blue_cube_from_rgbd(rgb_bgr: np.ndarray, depth_corr_mm: np.ndarray, K
         component = cv2.drawContours(np.zeros_like(mask), [contour], -1, 255, cv2.FILLED)
         touches_ignore = bool(occ_touch is not None and np.any((component != 0) & occ_touch))
         # 内缩去掉边缘容易混入背景视差的像素，有效深度过少的轮廓直接舍弃。
-        core = (cv2.erode(component, kernel) != 0) & (roi_mask != 0)
-        if ignore_mask is not None:
-            # RETR_EXTERNAL 填充轮廓时会填回内部空洞，测深前再次排除。
-            core &= ignore_mask == 0
+        # RETR_EXTERNAL 填充轮廓时会填回内部空洞，测深前再次排除。
+        core = (cv2.erode(component, kernel) != 0) & ~unknown
         valid = core & valid_map
         ratio = np.count_nonzero(valid) / max(1, np.count_nonzero(core))
         if ratio < 0.3:
@@ -435,6 +439,26 @@ def detect_blue_cube_from_rgbd(rgb_bgr: np.ndarray, depth_corr_mm: np.ndarray, K
             continue
         low, high = np.percentile(upper[:, :2], [5, 95], axis=0)
         xy = 0.5 * (low + high)
+        if fit_contour:
+            from .cube_model_rgbd import fit_pick_patch
+
+            bbox = cv2.boundingRect(contour)
+            fit = fit_pick_patch(component, unknown, bbox, np.r_[xy, top], base, K, dist, T_base_ext,
+                                 cube_edge_mm)
+            if fit is None or fit.top_z_mm < table_z_mm + 10.0:
+                continue
+            if max_top_z_mm is not None and fit.top_z_mm > max_top_z_mm:
+                continue
+            if workspace_xy_mm is not None and cv2.pointPolygonTest(
+                    polygon.astype(np.float32), tuple(fit.center_xyz_base_mm[:2]), False) < 0:
+                continue
+            confidence = float(ratio * fit.confidence)
+            score = len(upper) * confidence
+            if score > best_score:
+                best = ExternalCubeEstimate(fit.center_xyz_base_mm, fit.top_z_mm, area, ratio,
+                                            confidence, bbox, yaw_deg=fit.yaw_deg)
+                best_score = score
+            continue
         vis_factor = 1.0
         ambiguous = False
         if occ_near is not None:
@@ -865,6 +889,7 @@ class Gemini305Stream:
                     ignore_mask=robot_mask, max_top_z_mm=self.cfg.get("max_cube_top_z_mm"),
                     max_footprint_mm=self.cfg.get("max_cube_footprint_mm"),
                     cube_edge_mm=self.cfg.get("cube_edge_mm", 40.0),
+                    fit_contour=robot_mask is not None,
                 )
                 with self._pose_lock:
                     # 采集或检测期间可能切换遮挡状态或跨过位姿断档，禁止旧纪元结果回写。

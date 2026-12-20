@@ -3,10 +3,12 @@
 ## 当前摘要与记录导航
 
 - **生效基线（2026-12-20）**：默认启用 `56 ms` 腕部延迟补偿、三帧联合测速 + 暂停复核（`descent_speed_review`）、逐像素去重与全帧 64-bit CRC32 双层冻结防护、Linux 串口设备互斥锁及 YOLO CUDA Graph 加速（静臂实测 `19.46 → 28.93 Hz`，组合同步巡检与后台叠加待实机复测）。
+- **12 月 20 日晚**　[静止蓝块与 Gemini 轮廓](#gemini-pick)只读 90 周期配对通过，23.94 Hz，运动仍待复测。
 - **验证边界**：边界修复与全量单测、离线回放、只读静臂同步对照均已通过；**新版闭环实机验收仍待开展**（先核对机位与设备独占，再执行 `observe 180` 与 `check → pick --track-only → pick`）。
 
 | 锚点 / 章节 | 涵盖内容 |
 | --- | --- |
+| [静止蓝块与 Gemini 轮廓](#gemini-pick) | 外置偏航、下探角度与 18:49 回抬 |
 | [裸桌自检日志补充](#2026-12-20-裸桌自检日志补充) | `PlaneCheck` 新增字段与 `startup_plane.npz` 存档格式 |
 | [`#serial-exclusion`](#serial-exclusion) | 03:33 串口并发排查与 `SO101ServoBus` 非阻塞文件锁 |
 | [`#pick-performance`](#pick-performance) | 静臂 180 周期耗时分解、YOLO CUDA Graph 与六轴同步巡检 |
@@ -16,6 +18,12 @@
 | [`#p0-review`](#p0-review) / [`#p0-fixes`](#p0-fixes) | `452a3df` 默认启用复核、冻结双层防护与三项边界修复回归 |
 
 ---
+
+<a id="gemini-pick"></a>
+
+## 2026-12-20 静止蓝块与 Gemini 轮廓
+
+`184914-Ml7vf2` 第 277 和 339 号缺少外置估计，写前拦截后速度也可能为空。新版本 `pick_sample` 和 `descent` 增加 `gemini_yaw_deg`（度，90° 对称，未定位可为空），`pick_plunge.tilt_deg` 记录规划选择的俯角（度），仅说明准备执行。旧日志可缺省。单独夹取启用规划可见性筛选，仍需通过写前实际位置、时效和移位检查。详见[18:49 复盘与 19:09 只读对照](Task2视觉伺服与深度感知规划.md#pick-contour)。
 
 ## 2026-12-20 裸桌自检日志补充
 

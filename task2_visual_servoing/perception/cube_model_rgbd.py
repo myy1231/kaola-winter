@@ -172,12 +172,34 @@ def _surface_residual(points: np.ndarray, top: np.ndarray, rotation: np.ndarray,
     return np.linalg.norm(np.maximum(outside, 0.), axis=1) + np.minimum(outside.max(axis=1), 0.)
 
 
+def _solve_pick_edges(initial, geometry, observed):
+    """以当前测高固定 Z，按可见 RGB 边的带符号像素距离更新 X、Y、偏航。"""
+    def distances(params):
+        poly = geometry(params)[0]
+        return np.fromiter((cv2.pointPolygonTest(poly, p, True) for p in observed),
+                           dtype=float, count=len(observed))
+
+    params = initial.copy()
+    # 投影凸包是 float32。用有限步长（mm、mm、度）避免数值差分落到同一像素。
+    steps = np.array([.05, .05, .1])
+    for _ in range(7):
+        errors = distances(params)
+        jac = np.column_stack([distances(params + step) - errors for step in np.diag(steps)]) / steps
+        weights = 1. / np.maximum(1., abs(errors) / 1.5)
+        delta = np.linalg.solve((jac.T * weights) @ jac + .01 * np.eye(3), jac.T @ (weights * errors))
+        params -= np.clip(delta, -6., 6.)
+        if max(abs(delta)) < .02:
+            break
+    return params
+
+
 def _fit_patch(mask: np.ndarray, ignored: np.ndarray, origin: np.ndarray, seed: np.ndarray,
                K: np.ndarray, dist: np.ndarray, T: np.ndarray, edge_mm: float,
                tilt_R: np.ndarray | None, prior: np.ndarray | None,
                refine_z: bool, reference_yaw_deg: float | None,
                tracking_hint: CubePoseEstimate | None, depth_points: np.ndarray,
-               estimate_tilt: bool, independent_z: bool = False) -> tuple | None:
+               estimate_tilt: bool, independent_z: bool = False, *,
+               pick_mode: bool = False) -> tuple | None:
     """用可见边界的双向距离和深度锚点拟合局部位姿。"""
     known = ~ignored
     dist_type = cv2.DIST_L2
@@ -317,8 +339,14 @@ def _fit_patch(mask: np.ndarray, ignored: np.ndarray, origin: np.ndarray, seed: 
                       or abs(wrap_angle_90(p[2]-initial[2])) >= 5.), other)
     if other is None and tracking_hint is None:
         other = options[1][1]
-    best_params, best_cost = initial, loss(initial)
-    for params in (initial,) if other is None else (initial, other):
+    if pick_mode:
+        # 测高固定，按可见轮廓做三变量优化。每帧独立求解，避免历史位置掩盖真实推移。
+        best_params = _solve_pick_edges(initial, geometry, observed)
+        starts = ()
+    else:
+        best_params, best_cost = initial, loss(initial)
+        starts = (initial,) if other is None else (initial, other)
+    for params in starts:
         if tracking_hint is not None and best_cost < .12 and not independent_z:
             break
         delta = [1., 1., 2., .6] if refine_z else [1., 1., 2.]
@@ -374,6 +402,50 @@ def _fit_patch(mask: np.ndarray, ignored: np.ndarray, origin: np.ndarray, seed: 
         yaw = np.rad2deg(np.arctan2(rotation[1, 0], rotation[0, 0])) % 90.
     surface_median = float(np.median(abs(_surface_residual(samples, xyz, rotation, half))))
     return xyz, yaw, overlap, rmse, visible, rotation, surface_median
+
+
+def pick_target_visible(q_deg: np.ndarray, top_xyz_mm: np.ndarray, yaw_deg: float, *,
+                        kin: SO101Kinematics, K: np.ndarray, dist: np.ndarray, T: np.ndarray,
+                        roi: np.ndarray, edge_mm: float, dilate_px: int) -> bool:
+    """用张爪 FK 预筛候选路径。规划预测只可否决，不能代替写前的实测。"""
+    robot = project_robot_exclusion_mask(roi.shape, K, dist, T, kin, q_deg,
+                                         open_gripper=True, dilate_px=dilate_px)
+    poly, top = project_cube_silhouette(top_xyz_mm, yaw_deg, K, dist, T, cube_edge_mm=edge_mm)
+    u, v = np.rint(_sample_perimeter(poly)).astype(int).T
+    if np.any((u < 0) | (v < 0) | (u >= roi.shape[1]) | (v >= roi.shape[0])):
+        return False
+    hidden = (robot != 0) | (roi == 0)
+    near = cv2.dilate(hidden.astype(np.uint8), np.ones((3, 3), np.uint8))
+    if np.mean(near[v, u] == 0) < .4:
+        return False
+    # 仅剩立面时，75% 高分位不再能代表顶面。保留足够顶面用于内缩测深。
+    face = np.zeros(roi.shape, np.uint8)
+    cv2.fillConvexPoly(face, np.rint(top).astype(np.int32), 1)
+    return np.count_nonzero(face & ~hidden) >= .4 * max(1, np.count_nonzero(face))
+
+
+def fit_pick_patch(component: np.ndarray, unknown: np.ndarray, bbox: tuple[int, int, int, int],
+                   seed: np.ndarray, base: np.ndarray, K: np.ndarray, dist: np.ndarray, T: np.ndarray,
+                   edge_mm: float) -> CubePoseEstimate | None:
+    """从本帧可见轮廓和内缩测深点拟合平放蓝块，不把遮罩边缘当作物块边缘。"""
+    x, y, w, h = bbox
+    pad = max(23, min(45, max(w, h) // 2))
+    a, b = max(0, x - pad), max(0, y - pad)
+    patch = np.s_[b:y+h+pad, a:x+w+pad]
+    ignored = unknown[patch]
+    visible = ((component[patch] != 0) & ~ignored).astype(np.uint8)
+    fit = _fit_patch(visible, ignored, np.array([a, b]), seed, K, dist, T, edge_mm,
+                     None, None, False, None, None, base, False, pick_mode=True)
+    if fit is None:
+        return None
+    xyz, yaw, iou, rmse, fraction, rotation, _ = fit
+    # 以全部内缩点验证顶面与立面，不能仅用稀疏的斜拍侧面评价深度一致性。
+    residual = float(np.median(abs(_surface_residual(base, xyz, rotation, edge_mm / 2))))
+    if not (iou >= .76 and rmse <= 2. and fraction >= .4 and residual <= 3.):
+        return None
+    confidence = iou * min(1., fraction / .7) / (1. + rmse / 6.)
+    return CubePoseEstimate(xyz, yaw, iou, rmse, confidence, visible_edge_fraction=fraction,
+                            rotation_base_cube=rotation, surface_residual_median_mm=residual)
 
 
 def fit_cube_pose_rgbd(rgb_bgr: np.ndarray, depth_corr_mm: np.ndarray, K: np.ndarray,
