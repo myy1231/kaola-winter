@@ -7,13 +7,13 @@
 1. 新会话首次处理项目任务时，以及切换分支或工作树后，先运行 `git rev-parse --show-toplevel`、`git status --short --branch` 和 `git log -5 --oneline`，确认当前目录、分支、未提交改动和近期进展。跨工作树操作时，先读取目标工作树的 `AGENTS.md`。
 2. 根据用户当前目标选择任务，开始分析或修改前按 **“先读摘要与目录，正文按需查”** 原则读取下表对应文档（涉及多个任务时分别读取；分支名仅作线索）：
 
-| 任务 | 启动先读（摘要 / 目录） | 专题与正文（按需局部读取） |
+| 任务（权威分支） | 启动先读（摘要 / 目录） | 专题与正文（按需局部读取） |
 | --- | --- | --- |
-| Task 1 单臂夹取 | `docs/项目设备与当前方案.md` 文首至首个 `---` | 同文档中对应标定、控制与历史检查章节 |
-| Task 2 实机与 P0 | `docs/Task2视觉伺服与深度感知规划.md` 文首至首个 `---` 及紧随的章节导航；同时只读 `git show codex/task2-sim:docs/Task2离线仿真方案与验证记录.md \| sed -n '1,/^---$/p'` | `docs/Task2实机调试与协作学习手册.md`（先看文首目录再按章/锚点读）、`docs/Task2腕部时序与缓降对照.md`（先看文首导航再按锚点读） |
-| Task 2 仿真（`codex/task2-sim`） | `docs/Task2离线仿真方案与验证记录.md` 文首至首个 `---` 及紧随的章节导航；同时只读 `git show task2:docs/Task2视觉伺服与深度感知规划.md \| sed -n '1,/^---$/p'` | 同文档各 `#sim-*` 锚点章节；需要对照实机实现时按需用 `git show task2:<路径>` 只读核对 |
-| Task 3 主从臂模仿学习 | `task3/README.md` 与 `task3/实机验收.md` 文首至首个 `---` | 两文档中的对应命令、操作清单或日期实验记录章节 |
-| Gemini 305 标定 / 深度 / 曝光 | 本文件文末 7 条硬约束速查 | `docs/Gemini305标定基线与工程铁律.md`（完整标定指标、脚本口径与实测证据） |
+| Task 1 单臂夹取（`main`） | `docs/项目设备与当前方案.md` 文首至首个 `---`（Task 2 的 12-18/19 柔度与 TCP 精校见 `task2` 同名文档） | 同文档中对应标定、控制与历史检查章节 |
+| Task 2 实机与 P0（`task2`） | `docs/Task2视觉伺服与深度感知规划.md` 文首至首个 `---` 及紧随的章节导航（非 `task2` 分支用 `git show task2:<路径>`）；同时只读 `git show codex/task2-sim:docs/Task2离线仿真方案与验证记录.md \| sed -n '1,/^---$/p'` | `docs/Task2实机调试与协作学习手册.md`（先看文首目录再按章/锚点读）、`docs/Task2腕部时序与缓降对照.md`（先看文首导航再按锚点读）；非 `task2` 分支统一用 `git show task2:<路径>` 只读查看 |
+| Task 2 仿真（`codex/task2-sim`） | `git show codex/task2-sim:docs/Task2离线仿真方案与验证记录.md \| sed -n '1,/^---$/p'`（仿真树内直接读本树同路径）及紧随的章节导航；同时只读 `git show task2:docs/Task2视觉伺服与深度感知规划.md \| sed -n '1,/^---$/p'` | `codex/task2-sim` 同文档各 `#sim-*` 锚点章节；对照实机实现时用 `git show task2:<路径>` 只读核对 |
+| Task 3 主从臂模仿学习（`task3`） | `task3/README.md` 与 `task3/实机验收.md` 文首至首个 `---`（非 `task3` 分支用 `git show task3:<路径>` 只读查看） | 两文档中的对应命令、操作清单或日期实验记录章节 |
+| Gemini 305 标定 / 深度 / 曝光（全活跃分支共用） | 本文件文末 7 条硬约束速查 | `docs/Gemini305标定基线与工程铁律.md`（完整标定指标、脚本口径与实测证据） |
 
 3. **上下文控制原则**：禁止新会话整文件通读大文档（`> 20 KB` 的规划、手册、验收单或长日志）。一律先读文首摘要/目录（通常前 40–80 行），再用关键词搜索或按行号区间局部读取所需段落；跨多文件排查或翻检长日志优先委派只读子代理或脚本过滤，仅带回精炼结论。
 4. 核对技术方案、已完成工作、实验结果、待验证项、已知问题和下一步。文档缺失时用 `git worktree list`、`git branch -a` 定位对应版本，必要时用 `git show <分支>:<路径>` 只读查阅并注明来源。避免把其他分支的实现当作当前工作树的状态。
@@ -46,11 +46,9 @@
 
 - 用户是组长兼算法负责人。已购设备为 Seeed Studio SO-ARM101 Pro 主从臂套件、刚性固定在从臂第 5 轴（`wrist_roll`）夹爪主体的腕部 USB 相机（开合夹爪时相机不动）及外置 Orbbec Gemini 305 深度相机；上位机为 Windows 电脑，正式运行环境为 **WSL2 + Ubuntu**。
 - **Task 1（单臂夹取，已闭环）**：识别粉色框内蓝色物块并移至橙色框内桌面；设备细节、历史检查结果与待验证项见 [项目设备与当前方案.md](docs/项目设备与当前方案.md)。
-- **Task 2（2026-12-15 定版，主线 `task2` / 本仿真分支 `codex/task2-sim`）**：基于从臂 + 腕部 USB 相机 + 外置 Gemini 305（不启用主臂），采用 **M2.1 腕部 Eye-in-Hand IBVS 追抓 + M2.2 外置 Eye-to-Hand Look-at-Both PBVS 叠放**两段闭环（详细架构、状态机与门限见 [Task2视觉伺服与深度感知规划.md](docs/Task2视觉伺服与深度感知规划.md) 与 [Task2实机调试与协作学习手册.md](docs/Task2实机调试与协作学习手册.md)）：
-  - **M2.1**：Gemini 305 负责 D2C、桌面拟合与未知高度测距；腕部 RGB 执行 5 任务加权 DLS IBVS（跟踪/缓降保持 `25°` 俯角，联动叠放 `FINAL_GRASP` 平滑竖直至 `0°–5°`）。实机单跑统一用 `task2_visual_servoing/scripts/run_task2_pick_stack.py --pick-only`；旧入口 `run_m21_ibvs_pick.py`（`grasp_tilt_deg: null`）冻结归档。
-  - **M2.2**：目标为橙框内静止平放桌面的 `40×40×40 mm` 铅笔涂痕绿块（顶面约 `37.6 mm`），验收目标中心 `≤ 2–3 mm`、90° 对称偏航 `≤ 2°`。不采用 RGB-D 神经网络，改用 Model-Based RGB-D 轮廓联合拟合 + FK 蓝色夹爪遮挡剔除 + 30 Hz PBVS + 7 态受保护状态机 + 3 态深度人手/空洞守卫，放稳垂直抽离后自动回 `home_deg` 并做同帧叠放验收。实机主入口 `run_task2_pick_stack.py`，只读诊断 `check_green_cube_rgbd.py`。
+- **Task 2**　从臂配合腕部 USB 相机和 Gemini 305，主臂停用。M2.1 用腕部 IBVS 追抓，M2.2 用外置 RGB-D PBVS 叠放。实机状态机、门限和操作步骤查 `task2` 的规划与手册。本树只做[离线验证](task2_visual_servoing/README.md)。
   - **独立基线约定**：Task 2 代码位于独立目录 `task2_visual_servoing/`，**严禁直接修改 Task 1 基线代码（`src/kaola_arm/`、`src/kaola_vision/`、`src/run_pick_place.py` 等）与 `config/local.json`**；底层能力仅显式迁移或只读复用。
-- **Task 3（主从臂模仿学习）**：在独立 `task3` 分支推进（见 `task3/README.md`）；旧 [第二阶段模仿学习规划.md](docs/第二阶段模仿学习规划.md) 与 `stage2_imitation/` 仅作参考。
+- **Task 3（主从臂模仿学习）**：在独立 `task3` 分支推进（`git show task3:task3/README.md`）；旧 [第二阶段模仿学习规划.md](docs/第二阶段模仿学习规划.md) 与 `stage2_imitation/` 仅作参考。
 
 ## Task 2 仿真平台分工与共有项目记忆
 
@@ -58,15 +56,7 @@
 
 **并行边界**　`task2` 继续负责 P0 感知与控制、时序回放、缓降策略对照、同步诊断和实机验收，可独立维护相应脚本和测试。仿真专责会话负责通用仿真接口、扰动与评估工具、MuJoCo 场景和物理验证，复用已提交的 P0 成果。共用接口有变动时，维护方写明输入输出、单位、时间戳语义、兼容性及受影响的测试，另一方核对后再适配。
 
-### 仿真平台接下来的工作
-
-| 顺序 | 工作 | 完成后记录的证据 |
-| --- | --- | --- |
-| P1 第一步 | 对齐基座、五轴零位与柔度、工具系、张闭爪 TCP、腕部相机和 Gemini 305 | 多姿态位姿差、两路重投影残差与典型失败例，核对柔度与分档深度校正的适用环节，避免重复补偿 |
-| P1 第二步 | 建立独立的蓝绿双块、双相机场景，复用原模型和标定 | 桌面与框位置、物块尺寸、相机视域、夹指开度及可复现的加载检查 |
-| P1 第三步 | 回放抓取、转运、叠放、撤离轨迹，检查碰撞与遮挡 | 区分预期接触和禁止碰撞，记录首次异常姿态、目标可见性及 FK 遮罩偏差 |
-| P1 第四步 | 对接轻量仿真和 MuJoCo 的时钟、设备、故障注入与评分，保留原回归场景 | 用相同时序和种子对照，核查控制侧未读取真值、实机无 MuJoCo 依赖 |
-| P2 | 几何验证后辨识舵机、摩擦和夹持参数，验证侧推、滑移、释放和撤爪 | 独立实测轨迹对照，开爪前后与稳定后的中心、偏航和层高误差，列出模型局限 |
+P1 几何与 P2 动力学的进度见[仿真记录](docs/Task2离线仿真方案与验证记录.md)，现场待办及验收条件见[当前交接](docs/Task2离线仿真方案与验证记录.md#sim-handoff)。
 
 ### 两个工作树如何同步
 
@@ -77,7 +67,7 @@ git show task2:docs/Task2视觉伺服与深度感知规划.md | sed -n '1,/^---$
 git show codex/task2-sim:docs/Task2离线仿真方案与验证记录.md | sed -n '1,/^---$/p'
 ```
 
-- 任务完成或达到上文的阶段性同步条件时，`task2` 更新本树规划顶部，`codex/task2-sim` 更新本树仿真记录顶部。摘要放在文首第一条分隔线之前，写明日期、基线或证据、已验证范围、阻塞、对另一方的影响与下一步。详细过程放对应专题文档，保留历史结论和复现条件。
+- 任务完成或达到上文的阶段性同步条件时，`task2` 维护实机规划，`codex/task2-sim` 维护仿真记录。摘要放在文首第一条分隔线之前，写明日期、基线或证据、已验证范围、阻塞、对另一方的影响与下一步。详细过程放对应专题文档，保留历史结论和复现条件。
 - 同步时只提交本方负责的内容。提交后用上述命令核对可见性。对方要使用新结果时记录来源分支与提交，区分“已知进展”和“本树已集成”。分支缺失时按公共规范定位并注明缺口。共享记忆不要求切换对方工作树、复制未提交文件或合并分支。
 
 ## Task 2 仿真工作树协作约定
@@ -85,22 +75,26 @@ git show codex/task2-sim:docs/Task2离线仿真方案与验证记录.md | sed -n
 仅适用于 `codex/task2-sim`。从 `task2` 的 `e58b0c3` 建立，位置为 `~/projects/kaola-winter-task2-sim`，使用普通 Git worktree。与 `~/projects/kaola-winter` 共用 Git 仓库，各有工作目录和暂存区。
 
 1. **先确认操作目录。** 处理仿真任务时在仿真树根目录执行公共检查，核对分支。若会话仍在原目录，显式指定仿真工作目录。编辑、测试输出、暂存和提交均留在仿真树或其专用临时目录。不要切换、清理、暂存或提交原树的文件。
-2. **按任务分工。** 本树先做 P1 坐标与相机对齐、双块场景、碰撞和遮挡验证，再做 P2 动力学与接触。P0 联合测速、缓降复核、对应的轻量时序实验和实机调试由 `task2` 负责。先读[仿真分工与基线](docs/Task2离线仿真方案与验证记录.md#sim-worktree)，再按下表核对相关实现。
+2. **按任务分工。** 先查[仿真分工与基线](docs/Task2离线仿真方案与验证记录.md#sim-worktree)，再按下表定位实现。P0 联合测速、缓降复核、轻量时序实验和实机调试由 `task2` 负责。
 3. **减少重叠改动。** 新仿真代码、场景和测试优先放在 `task2_visual_servoing/` 下独立模块中。默认只读复用控制、感知、配置、实机入口及现有 P0 仿真脚本。需要改共用接口时先查 `task2` 的最新提交和在做的改动，协调接口归属。离线运行不连接串口或相机，不改共享 Python 环境，不向原树回写日志或报告。
-4. **同步有据可查。** 需要 P0 结果时先用 `git log --oneline HEAD..task2` 查看已提交进展，按需用 `git show task2:<路径>` 只读核对。记录实际采用的提交、配置与验证范围，未引入的改动只记为外部分支进展。不可直接复制原树未提交代码、整份覆盖项目记忆或自动合并。仿真实验细节维护在仿真记录，里程碑同步本树规划。公共规则及硬件约束继续生效。
+4. **同步有据可查。** 需要 P0 结果时先用 `git log --oneline HEAD..task2` 查看已提交进展，按需用 `git show task2:<路径>` 只读核对。记录实际采用的提交、配置与验证范围，未引入的改动只记为外部分支进展。不可直接复制原树未提交代码、整份覆盖项目记忆或自动合并。里程碑写入仿真记录文首，由 `task2` 按需只读核对。
 
 ## Task 2 按需读代码与同步记忆
 
-读完对应任务文档的文首摘要与目录后，按本次目标选读下表对应的实际调用路径、配置和测试。涉及多个环节就沿数据流追到决策和执行处。下表路径相对 `task2_visual_servoing/`，模型和文档另标。先核对当前分支的实现与最近相关日志，再判断进度和原因。
+下表路径相对 `task2_visual_servoing/`。先按[模块索引](task2_visual_servoing/README.md)核对本树实现、配置和日志，涉及实机行为再用 `git show task2:task2_visual_servoing/<路径>` 核对该分支。沿数据流追到决策与执行处。
 
 | 本次问题 | 优先核对 |
 | --- | --- |
+| P1 坐标、双块场景与轨迹 | `sim/geometry.py`、`sim/scene.py`、`sim/trajectory.py`、`sim/sensors.py`，`scripts/check_mujoco_alignment.py`、`scripts/check_mujoco_scene.py`、`scripts/check_mujoco_trajectory.py`、`scripts/check_wrist_housing.py`、`scripts/check_loaded_jaw.py`，`tests/test_mujoco_geometry.py` |
+| 低位遮挡、双流时序与故障 | `sim/foreground.py`、`sim/low_view.py`、`sim/visibility.py`、`sim/timing.py`，`scripts/check_plunge_visibility.py`、`scripts/compare_plunge_guards.py`、`scripts/replay_preclose.py`、`scripts/compare_mujoco_timing.py`，`tests/test_low_view.py`、`tests/test_mujoco_timing.py` |
+| P2 舵机响应与夹持 | `sim/response.py`、`sim/jaw_drive.py`、`sim/dynamics.py`、`sim/contacts.py`，`scripts/fit_mujoco_response.py`、`scripts/fit_mujoco_jaw.py`、`scripts/fit_jaw_response.py`、`scripts/fit_mujoco_contact.py`，`tests/test_servo_response.py`、`tests/test_jaw_drive.py`、`tests/test_mujoco_contact.py` |
+| 转运、释放与实拍对照 | `sim/transport.py`、`sim/recorded_rgbd.py`，`scripts/replay_mujoco_stack.py`、`scripts/align_recorded_rgbd.py`、`scripts/replay_recorded_transport.py`、`scripts/check_held_projection.py`，`tests/test_mujoco_stack.py`、`tests/test_recorded_rgbd.py` |
 | M2.1 腕部追踪、测速、暂停与回抬 | `scripts/run_task2_pick_stack.py` 的 `_pick_machine`、`_run_pick`、`_sample_q`，`core/wrist_stream.py`，`perception/wrist_tracker.py`，`control/ibvs_controller.py`、`control/m21_state_machine.py` |
-| 相机与编码器时差、原图与日志配对 | 先读[腕部时序与缓降对照](docs/Task2腕部时序与缓降对照.md)，再查实机入口的 `_WristFrames` 和 `_run_pick`、`scripts/calibrate_wrist_latency.py`、`perception/wrist_latency.py`、`tests/test_wrist_latency.py`，对照采集报告、`config/task2.json` 与实机入口的历史插值 |
+| 相机与编码器时差、原图与日志配对 | 先用 `git show task2:docs/Task2腕部时序与缓降对照.md` 按导航查阅，再查实机入口的 `_WristFrames` 和 `_run_pick`、`scripts/calibrate_wrist_latency.py`、`perception/wrist_latency.py`、`tests/test_wrist_latency.py`，对照采集报告、`config/task2.json` 与实机入口的历史插值 |
 | Gemini 测高、遮挡、M2.2 叠放 | `perception/gemini305_rgbd.py`、`perception/cube_model_rgbd.py`，实机入口的 `_StackVision`、`_run_stack`、`_execute_stack_move`，`control/pbvs_controller.py`、`control/m22_state_machine.py` |
-| 离线仿真、回放、模型与实机差异 | 先读[离线仿真方案与验证记录](docs/Task2离线仿真方案与验证记录.md)文首摘要与对应 `#sim-*` 章节，对照 `scripts/test_ibvs_sim_offline.py`、`scripts/test_task2_pbvs_sim_offline.py` 和对应实机路径。涉及运动或接触再读 `core/kinematics.py`、`core/servo_bus.py` 与仓库根目录下的 `models/so101/mujoco/README.md`、相关 XML |
+| 轻量仿真与模型差异 | `scripts/test_ibvs_sim_offline.py`、`scripts/test_task2_pbvs_sim_offline.py`、`core/kinematics.py`、`core/servo_bus.py` 与[原模型说明](models/so101/mujoco/README.md) |
 
-- **同步规则**　完成决策、实现、实验或排错后，在[仿真记录](docs/Task2离线仿真方案与验证记录.md)更新文首摘要与对应章节，里程碑同步[规划](docs/Task2视觉伺服与深度感知规划.md)。操作或排障口径变化同步[实机手册](docs/Task2实机调试与协作学习手册.md)，腕部时差或日志字段变化同步[时序记录](docs/Task2腕部时序与缓降对照.md)。入口或长期约定变化再更新本节。提交前检查文档间的链接、状态和配置值是否一致。
+- **同步规则**　本树的 Task 2 项目记忆只更新[仿真记录](docs/Task2离线仿真方案与验证记录.md)的摘要、导航与正文。跨树结论、接口变化和实机需求写入摘要。实机规划、手册和腕部时序记录由 `task2` 维护，本树三份副本仅作历史快照，不在此更新。入口或长期约定变化再更新本节。
 - **区分验证范围**　分开记录已讨论、已实现、离线通过、实机采集和实机闭环验收。注明数据日期、机位、配置和适用条件。复测改善后保留历史故障及复现条件，更新当前结论，避免把压力测试参数当作实测常态，或把标定建议当作生效配置。
 - **运行边界**　保留轻量仿真，MuJoCo 仅用于可选离线验证。实机 IBVS/PBVS 不依赖 MuJoCo，禁止向正常闭环提供仿真真值。Task 2 的场景扩展放在独立目录，原 Task 1 模型和资产只读复用。
 
