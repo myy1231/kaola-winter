@@ -29,6 +29,7 @@ class LowViewTest(unittest.TestCase):
         for value in (0., -1., np.nan):
             invalid = np.full_like(cam.gem.table, value)
             np.testing.assert_array_equal(view.depth_mask(LAST_Q, invalid, anchor), full)
+            np.testing.assert_array_equal(view.depth_mask(LAST_Q, invalid, anchor, local=True), full)
         clear = view.depth_mask(LAST_Q, cam.gem.table, anchor)
         self.assertFalse(np.any((full == 0) & (clear != 0)))
         self.assertTrue(np.any((full != 0) & (clear == 0)))
@@ -70,6 +71,31 @@ class ForegroundTest(unittest.TestCase):
         self.assertEqual(gated["faults"], 46)
         self.assertEqual(gated["missed"], [])
         self.assertFalse(any(row["arm_recovered_px"] for row in report["rows"]))
+        self.assertEqual(report["summary"]["bounded"]["accepted"], 2)
+        self.assertEqual(report["summary"]["bounded"]["missed"], [])
+
+    def test_full_contour_vetoes_marginal_eight_mm_push(self):
+        from task2_visual_servoing.scripts.compare_plunge_guards import frame, measure
+        from task2_visual_servoing.scripts.check_plunge_visibility import plunge_samples
+        from task2_visual_servoing.sim.scene import Layout
+
+        for profile, noise in (((848, 530), True), ((1280, 800), False)):
+            cam = cameras(profile, "solid")
+            view = cam.vision
+            hover, _, path = plunge_samples(cam.cfg, cam.kin, Layout())
+            xyz = np.array([225., 85., 37.6])
+            angle = 50.802704
+            rgb, depth, _, _ = frame(cam, cam.arm_layer(hover, angle), xyz, Layout(), "static",
+                                     np.random.default_rng(7) if noise else None)
+            prior = view.fit(rgb, depth, view.mask(hover), 0.).center_xyz_base_mm
+            q = dict(path)[277]
+            pushed = xyz + np.array([-1., -1., 0.]) * 8/np.sqrt(2.)
+            rgb, depth, _, _ = frame(cam, cam.arm_layer(q, angle), pushed, Layout(), "push_8_225",
+                                     np.random.default_rng([7, 277, 11]) if noise else None)
+            est, _, _, _, source = measure(view, q, 7., rgb, depth, prior)
+            self.assertEqual(source, "full")
+            self.assertGreater(np.linalg.norm(est["bounded"].center_xyz_base_mm-prior), view.push_limit)
+            self.assertLess(np.linalg.norm(est["adaptive"].center_xyz_base_mm-prior), view.push_limit)
 
     def test_ray_tiles_match_full_roi_and_camera_depth(self):
         for profile in ((848, 530), (1280, 800)):

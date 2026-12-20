@@ -1,4 +1,4 @@
-"""只在规定轨迹上评估三路下探观测。相同的 RGB-D、反馈、时间戳和生产守卫。"""
+"""只在规定轨迹上评估四路下探观测。相同的 RGB-D、反馈、时间戳和生产守卫。"""
 
 import argparse
 from collections import Counter
@@ -18,7 +18,7 @@ from .check_plunge_visibility import plunge_samples
 from .run_task2_pick_stack import _pick_machine
 from .test_task2_pbvs_sim_offline import observation, rotation_z
 
-METHODS = ("top", "contour", "adaptive")
+METHODS = ("top", "contour", "adaptive", "bounded")
 
 
 def challenges(enabled):
@@ -71,7 +71,8 @@ def measure(view, q, stamp, rgb, depth, prior):
     gated = view.depth_mask(q, depth, prior)
     adjusted = pose if np.array_equal(gated, full) else view.fit(rgb, depth, gated, stamp, prior)
     adaptive = view.external(adjusted, rgb, depth, gated)
-    return dict(top=top, contour=contour, adaptive=adaptive), full, gated
+    bounded, used, source = view.bounded(q, rgb, depth, stamp, prior, contour)
+    return dict(top=top, contour=contour, adaptive=adaptive, bounded=bounded), full, gated, used, source
 
 
 def score(machine, now, q, est, anchor, truth):
@@ -106,8 +107,9 @@ def summarize(rows):
     return summary
 
 
-def compare(fit, *, profile="848x530", riser_mm=0., yaw_deg=8., every=1, faults=False, noise=False, seed=7):
-    if every < 1 or not 0 <= riser_mm <= 30 or not 0 <= yaw_deg < 90 or seed < 0:
+def compare(fit, *, profile="848x530", riser_mm=0., yaw_deg=8., every=1,
+            faults=False, noise=False, seed=7, lag_steps=0):
+    if every < 1 or not 0 <= riser_mm <= 30 or not 0 <= yaw_deg < 90 or seed < 0 or lag_steps < 0:
         raise ValueError("Invalid sampling stride, riser, yaw or random seed")
     cfg = load_config()
     cfg["gemini305"]["profile"] = [*map(int, profile.split("x")), 30]
@@ -129,27 +131,33 @@ def compare(fit, *, profile="848x530", riser_mm=0., yaw_deg=8., every=1, faults=
     if machine._external(0., top) is None or machine._external(0., contour) is None:
         raise ValueError("Cannot construct reliable hover measurements")
     prior = contour.center_xyz_base_mm
-    anchors = dict(top=top.center_xyz_base_mm, contour=prior, adaptive=prior)
+    anchors = dict(top=top.center_xyz_base_mm, contour=prior, adaptive=prior, bounded=prior)
     rows = []
     for step, (index, q) in enumerate(path):
         if step % every and step != len(path)-1:
             continue
         layer = cam.arm_layer(q, angle)
+        # 只对反馈错位。几何按当前真实姿态渲染，守卫和 FK 只能读到滞后的编码器。
+        feedback = path[step-lag_steps][1] if step >= lag_steps else pregrasp
         now = index / cfg["motion"]["control_hz"]
         for j, (name, delta) in enumerate(challenges(faults)):
             rng = np.random.default_rng([seed, index, j]) if noise else None
             rgb, depth, visible, arm = frame(cam, layer, target+delta, layout, name, rng)
             age = dict(stale=machine.cfg["external_max_age_s"]+.01, future=-.01).get(name, 0.)
-            estimates, full, gated = measure(view, q, now-age, rgb, depth, prior)
-            metrics = {key: score(machine, now, q, est, anchors[key], target+delta)
+            estimates, full, gated, used, source = measure(view, feedback, now-age, rgb, depth, prior)
+            metrics = {key: score(machine, now, feedback, est, anchors[key], target+delta)
                        for key, est in estimates.items()}
             restored = (full != 0) & (gated == 0)
-            rows.append(dict(index=index, fault=name, visible_px=int(visible.sum()),
+            rows.append(dict(index=index, fault=name, max_joint_offset_deg=float(np.max(abs(feedback-q))),
+                             visible_px=int(visible.sum()),
                              after_fk_px=int((visible & (full == 0)).sum()),
                              recovered_px=int((visible & restored).sum()),
-                             arm_recovered_px=int((arm & restored).sum()), **metrics))
+                             arm_recovered_px=int((arm & restored).sum()), bounded_source=source,
+                             bounded_arm_recovered_px=int((arm & (full != 0) & (used == 0)).sum()),
+                             **metrics))
     return dict(profile=profile, riser_mm=riser_mm, yaw_deg=yaw_deg, seed=seed, noise=noise,
-                every=every, fitted_open_deg=angle, anchors_mm={k: v.tolist() for k, v in anchors.items()},
+                every=every, lag_steps=lag_steps, fitted_open_deg=angle,
+                anchors_mm={k: v.tolist() for k, v in anchors.items()},
                 summary=summarize(rows), rows=rows)
 
 
@@ -163,6 +171,7 @@ if __name__ == "__main__":
     parser.add_argument("--faults", action="store_true")
     parser.add_argument("--noise", action="store_true")
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--lag-steps", type=int, default=0, help="Use older feedback by this many path points")
     args = parser.parse_args()
     args.fit = json.loads(args.fit.read_text()) if args.fit else None
     cv2.setNumThreads(1)
