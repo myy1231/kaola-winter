@@ -519,12 +519,13 @@ class TestM22(unittest.TestCase):
         cfg = {**self.cfg, "camera_warmup_frames": 3}
         devices = Mock()
         devices.arm.read_joint_bounds.return_value = self.kin.bounds
-        devices.arm.motor_snapshot.return_value = np.r_[self.q, 50.], {"gripper": 2150}
+        devices.arm.motor_snapshot.side_effect = [
+            (np.r_[q, 50.], {"gripper": 2150}) for q in (self.q, self.home, self.home)]
 
         def pick(*_args):
             devices.arm.set_pose_listener.assert_called_once_with(devices.gemini.update_robot_pose)
             devices.gemini.update_robot_pose.assert_called_once()
-            np.testing.assert_array_equal(devices.gemini.update_robot_pose.call_args.args[1], self.q)
+            np.testing.assert_array_equal(devices.gemini.update_robot_pose.call_args.args[1], self.home)
             devices.gemini.enable_robot_exclusion.assert_called_once_with(self.kin, open_gripper=True)
             devices.gemini.disable_robot_exclusion.assert_not_called()
             timeouts = [call.args[0] for call in devices.wrist.read_latest.call_args_list]
@@ -555,6 +556,47 @@ class TestM22(unittest.TestCase):
               redirect_stdout(io.StringIO())):
             self.assertEqual(runner._run_live(cfg, self.kin, runner._arguments([])), 0)
         run_stack.assert_called_once()
+        moves = devices.arm.move_smooth_to.call_args_list
+        self.assertEqual(len(moves), 2)
+        self.assertAlmostEqual(moves[0].args[0][0], self.q[0])
+        np.testing.assert_array_equal(moves[0].args[0][1:], self.home[1:])
+        np.testing.assert_array_equal(moves[1].args[0], self.home)
+        self.assertTrue(all(m.args[1] is None for m in moves))
+        calls = [c[0] for c in devices.mock_calls]
+        self.assertLess(max(i for i, name in enumerate(calls) if name == "arm.move_smooth_to"),
+                        calls.index("gemini.start"))
+        self.assertLess(calls.index("gemini.start"), calls.index("arm.set_pose_listener"))
+
+    def test_observation_rejects_held_cube_and_low_sweep(self):
+        with self.assertRaisesRegex(RuntimeError, "empty open gripper"):
+            runner._observation_path(self.cfg, self.kin, self.kin.bounds, self.home, 1818)
+        low = self.kin.topdown_ik(np.array([230., -15., 28.]), 25., None, seed=self.q)
+        with self.assertRaisesRegex(ValueError, "path too low"):
+            runner._observation_path(self.cfg, self.kin, self.kin.bounds, low, 2150)
+
+    def test_observation_drift_or_plane_failure_prevents_pick(self):
+        args = runner._arguments(["--pick-only", "--track-only", "--no-yolo-gate"])
+        for fail in ("arrival", "plane", "drift"):
+            with self.subTest(fail=fail):
+                arm, gemini = Mock(), Mock()
+                arm.read_joint_bounds.return_value = self.kin.bounds
+                poses = [self.q, self.q if fail == "arrival" else self.home,
+                         self.q if fail == "drift" else self.home]
+                arm.motor_snapshot.side_effect = [(np.r_[q, 45.], {"gripper": 2146}) for q in poses]
+                if fail == "plane":
+                    gemini.start.side_effect = RuntimeError("bad plane")
+                with (patch.object(runner, "Gemini305Stream", return_value=gemini),
+                      patch.object(runner, "WristCameraStream"),
+                      patch.object(runner, "SO101ServoBus", return_value=arm),
+                      patch.object(runner, "_run_pick") as pick, redirect_stdout(io.StringIO()),
+                      self.assertRaisesRegex(RuntimeError, "bad plane|Observation 1 feedback")):
+                    runner._run_live(self.cfg, self.kin, args)
+                self.assertEqual(gemini.start.call_count, int(fail != "arrival"))
+                pick.assert_not_called()
+                arm.soft_brake.assert_called_once()
+                arm.hold_current_pose.assert_called_once()
+                arm.disconnect.assert_called_once()
+                gemini.close.assert_called_once()
 
     def test_pick_only_validates_servo_mode_and_skips_stack(self):
         args = runner._arguments(["--pick-only"])
@@ -566,7 +608,7 @@ class TestM22(unittest.TestCase):
 
         devices = Mock()
         devices.arm.read_joint_bounds.return_value = self.kin.bounds
-        devices.arm.motor_snapshot.return_value = (np.r_[self.q, 50.], {"gripper": 2150})
+        devices.arm.motor_snapshot.return_value = (np.r_[self.home, 50.], {"gripper": 2150})
         devices.yolo.device = "cuda:0"
         devices.yolo.imgsz = 640
         devices.yolo.conf = 0.45
@@ -581,6 +623,7 @@ class TestM22(unittest.TestCase):
         self.assertIn("Grasp 0° and lift", stdout.getvalue())
         devices.arm.configure_servo_mode.assert_called_once_with(self.cfg["motion"]["acceleration"],
                                                                  preserve_gripper_goal=False)
+        devices.arm.move_smooth_to.assert_not_called()
         devices.pick.assert_called_once()
         devices.arm.set_pose_listener.assert_called_with(None)
         devices.gemini.disable_robot_exclusion.assert_called_once_with()
@@ -1509,7 +1552,7 @@ class TestM22(unittest.TestCase):
     def test_partial_torque_enable_retains_power_and_disconnects(self):
         for drop_hold in (False, True):
             with self.subTest(drop_hold=drop_hold):
-                bus = EncoderBus(self.q)
+                bus = EncoderBus(self.q, 2150)
                 bus.powered = False
                 arm = bus.arm(self.cfg, self.kin)
                 initial_ticks = bus.position.copy()

@@ -9,6 +9,9 @@ if [[ ${1:-} == -h || ${1:-} == --help ]]; then
   cat <<'EOF'
 task2-so101-save [子命令] [选项] — 运行 Task 2 并自动保存本轮日志、叠加图与验收 JSON
 
+空爪 pick、pick --track-only 和完整流程会先回第一观察位，再启动 Gemini 自检。
+check 与 observe 保持只读，持物 stack 跳过归位。
+
 每次运行自动创建独立目录：outputs/task2-so101-runs/run-YYYYMMDD-HHMMSS-XXXXXX/
   - run.log         完整终端输出
   - startup_plane.npz  自检稀疏点云、校正深度与纹理统计（完成采样时保存，含拟合失败）

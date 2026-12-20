@@ -180,7 +180,7 @@ class BareTableTest(unittest.TestCase):
             factory.return_value.close.assert_called_once()
             self.assertTrue(json.loads(out.getvalue())["bare_table_check"]["passed"])
 
-    def test_failed_startup_blocks_arm_and_preserves_evidence(self):
+    def test_failed_startup_before_observe_or_stack_blocks_arm_and_preserves_evidence(self):
         runner = run_task2_pick_stack
         stream = stream_model()
         frames, bgr = table_window(stream, 1.2)
@@ -193,11 +193,42 @@ class BareTableTest(unittest.TestCase):
               patch.object(stream, "start", side_effect=reject),
               patch.object(runner, "SO101ServoBus") as bus, patch.object(runner, "WristCameraStream") as wrist):
             path = Path(tmp) / "startup_plane.npz"
-            args = runner._arguments(["--pick-only", "--save-plane", str(path)])
+            for mode in (["--pick-only", "--observe-samples", "1", "--motion-log", str(Path(tmp) / "log")],
+                         ["--m22-only"]):
+                with self.subTest(mode=mode):
+                    args = runner._arguments([*mode, "--save-plane", str(path)])
+                    with self.assertRaisesRegex(RuntimeError, "self-check failed"):
+                        runner._run_live(load_config(), None, args)
+                    wrist.assert_not_called()
+                    bus.assert_not_called()
+                    self.assertFalse(replay_bare_table._archive(path)["bare_table_check"]["passed"])
+                    path.unlink()
+
+    def test_failed_plane_at_observation_pose_saves_evidence_and_blocks_pick(self):
+        runner = run_task2_pick_stack
+        cfg = load_config()
+        kin = runner.SO101Kinematics(cfg)
+        stream = stream_model()
+        frames, bgr = table_window(stream, 1.2)
+
+        def reject(**kwargs):
+            stream._check_startup_plane(frames, bgr, save_plane=kwargs["save_plane"])
+
+        with (tempfile.TemporaryDirectory() as tmp, redirect_stdout(StringIO()),
+              patch.object(runner, "Gemini305Stream", return_value=stream),
+              patch.object(stream, "start", side_effect=reject),
+              patch.object(runner, "SO101ServoBus") as bus, patch.object(runner, "WristCameraStream"),
+              patch.object(runner, "_run_pick") as pick):
+            path = Path(tmp) / "startup_plane.npz"
+            args = runner._arguments(["--pick-only", "--no-yolo-gate", "--save-plane", str(path)])
+            arm = bus.return_value
+            arm.read_joint_bounds.return_value = kin.bounds
+            arm.motor_snapshot.return_value = np.r_[cfg["home_deg"], 45.], {"gripper": 2150}
             with self.assertRaisesRegex(RuntimeError, "self-check failed"):
-                runner._run_live(load_config(), None, args)
-            wrist.assert_not_called()
-            bus.assert_not_called()
+                runner._run_live(cfg, kin, args)
+            arm.move_smooth_to.assert_not_called()
+            arm.hold_current_pose.assert_called_once()
+            pick.assert_not_called()
             self.assertFalse(replay_bare_table._archive(path)["bare_table_check"]["passed"])
 
 

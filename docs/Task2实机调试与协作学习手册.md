@@ -4,7 +4,7 @@
 > **编写原则**：与即将开展的真机调试、参数微调、异常排障强相关的内容**结合当前代码逐层讲透**；纯数学推导和外围理论**只讲工程直觉并附优质外部链接**。  
 > **适用代码基线**：独立目录 [task2_visual_servoing/](../task2_visual_servoing/)（不改动 Task 1 的 `src/` 与 `config/local.json`）及 2026-12-11 重固机位封板标定 [gemini305_calibration.json](../task2_visual_servoing/config/gemini305_calibration.json)。
 >
-> **静止抓取排查**　已增加[蓝块轮廓检查和单抓可见性选档](#pick-view)，静臂复测通过，尚待抓取验证。
+> **空爪启动**　[先到第一观察位再验裸桌](#observation-1)，观察位自检 7/7 通过。[蓝块轮廓与可见性选档](#pick-view)已实测至预抓位。
 >
 > **阅读方式**：本文为 79 KB 完整实机手册。新会话或排障时仅先读下方目录，按章或锚点（如独立裸桌复核 [`#table-only`](#table-only)）局部查阅，勿整文件通读。
 
@@ -13,6 +13,7 @@
 ## 目录
 
 - [第 0 章：全局地图与四步渐进式真机开跑](#第-0-章全局地图与四步渐进式真机开跑)
+  - [空爪启动与第一观察位](#observation-1)
 - [第 1 章（详讲）：M2.1 腕部 IBVS 闭环伺服与调参实战](#第-1-章详讲m21-腕部-ibvs-闭环伺服与调参实战)
 - [第 2 章（详讲）：状态机门限、遮挡判定与盲区下探抓取](#第-2-章详讲状态机门限遮挡判定与盲区下探抓取)
   - [静止块缺测与下探视野](#pick-view)
@@ -59,6 +60,12 @@ flowchart TD
 ### 0.2 四步渐进式真机开跑（强烈建议按顺序过关）
 
 永远不要一上来就跑全自动带垫块抓取叠放。**所有实机联调统一使用已加固的主入口 [run_task2_pick_stack.py](../task2_visual_servoing/scripts/run_task2_pick_stack.py)**（内含启动模式校验门控、写前观测时效保护、目标驱动平滑轨迹断流取消与量化限速）；原独立脚本 [run_m21_ibvs_pick.py](../task2_visual_servoing/scripts/run_m21_ibvs_pick.py) 冻结保留作历史 M2.1 归档基线，不再用于实机联调（其 `--no-gemini --fixed-top-z-mm` 仅作离线/归档对照）。
+
+<a id="observation-1"></a>
+
+**空爪启动与第一观察位**　从 2026-12-20 起，`scripts/task2-so101-save pick`、`pick --track-only` 与完整流程**会在 Gemini 自检前移动**。启动前确认空爪张开、抬升和转向空间无障碍、人员在工作区外监护。腕相机与 YOLO 预热后，首个运动是先按当前底座方向抬升再转向 Task 1 的第一观察位（`home_deg`）。已到位则保持。终端依次出现 `Observation 1`、`Bare-table check`，通过后才进入 `ACQUIRE_HOVER`。
+
+若提示夹爪可能持物、路径过低或反馈偏差过大，停止检查起姿和夹持状态。自检失败会保力矩冻结，保留已采满的 `startup_plane.npz`。独立 `check`、`observe` 保持原姿态只读。`dry-run` 离线。`stack` 要求已有持物，跳过空爪归位，继续先做自检。
 
 先用 `--pick-only` 按以下 4 步隔离验证 M2.1 上半场，再按第 5 章推进到 M2.2 叠放与全流程：
 

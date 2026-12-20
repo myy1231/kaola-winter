@@ -56,6 +56,7 @@ scripts/task2-so101-save observe 180
 scripts/task2-so101-save observe 360 --compare-frames
 
 # 实机运动（执行前确认桌面净空与串口独占，人员现场监护）
+# pick 和全流程须空爪，先回第一观察位再启动 Gemini 自检。stack 持物启动，跳过归位。
 scripts/task2-so101-save pick --track-only   # 仅腕部跟踪不抓
 scripts/task2-so101-save pick                # 仅 M2.1 追抓（--pick-only）
 scripts/task2-so101-save stack               # 仅 M2.2 叠放

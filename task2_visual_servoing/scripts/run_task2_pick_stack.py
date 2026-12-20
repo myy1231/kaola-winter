@@ -1291,6 +1291,45 @@ def _run_stack(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini30
     return 0 if result["passed"] else 1
 
 
+def _check_observation_clearance(cfg: dict, kin: SO101Kinematics, start: np.ndarray, goal: np.ndarray) -> None:
+    """裸桌自检前，空爪与腕相机的整个扫掠包络须高于桌面方块。"""
+    cube_top = cfg["geometry"]["table_z_mm"] + cfg["gemini305"]["cube_edge_mm"]
+    steps = int(np.ceil(np.max(abs(goal - start)) / .5))
+    for q in np.linspace(start, goal, steps + 1):
+        if kin.minimum_envelope_z_mm(q) <= cube_top:
+            raise ValueError("Observation 1 path too low for a cube. Start with the empty arm raised.")
+
+
+def _observation_path(cfg: dict, kin: SO101Kinematics, bounds: Bounds,
+                      current: np.ndarray, gripper_tick: int) -> list[tuple[str, np.ndarray]]:
+    """第一观察位沿用 Task 1 的 home。先保持底座方向抬升，再在高位转向。"""
+    if gripper_tick <= cfg["gripper_ticks"]["holding_tick_range"][1]:
+        raise RuntimeError("Observation 1 requires an empty open gripper. Check for a held cube.")
+    home = np.asarray(cfg["home_deg"], dtype=float)
+    lift = home.copy()
+    lift[0] = current[0]
+    tolerance = cfg["motion"]["fine_settle_deg"]
+    if np.max(abs(current - home)) <= tolerance:
+        return []
+    path = []
+    start = current
+    if np.max(abs(lift - current)) > tolerance and abs(lift[0] - home[0]) > tolerance:
+        path.append(("Startup lift", lift))
+    path.append(("Observation 1", home))
+    for _, goal in path:
+        span = float(np.max(abs(goal - start)))
+        kin.check_step_safety(start, goal, bounds=bounds, max_step_deg=max(1., span))
+        _check_observation_clearance(cfg, kin, start, goal)
+        start = goal
+    return path
+
+
+def _check_observation_pose(cfg: dict, actual: np.ndarray) -> None:
+    error = np.max(abs(actual[:5] - np.asarray(cfg["home_deg"])))
+    if not error <= cfg["motion"]["fine_settle_deg"]:
+        raise RuntimeError(f"Observation 1 feedback error {error:.2f} deg")
+
+
 def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
     _validate_live_hand_guard(cfg, args)
     if args.save_overlay is not None:
@@ -1322,11 +1361,18 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
             cleanup.callback(cv2.destroyAllWindows)
         gemini = Gemini305Stream(cfg, args.sdk_path)
         cleanup.callback(gemini.close)
-        if args.save_plane is None:
-            gemini.start()
-        else:
-            gemini.start(save_plane=args.save_plane)
-        print(f"Gemini 裸桌自检 / Bare-table check  {gemini.plane_report}")
+
+        def start_gemini() -> None:
+            if args.save_plane is None:
+                gemini.start()
+            else:
+                gemini.start(save_plane=args.save_plane)
+            print(f"Gemini 裸桌自检 / Bare-table check  {gemini.plane_report}")
+
+        # 只读采集不得配置舵机。已持物的 M2.2 也不得改变姿态或释放预载。
+        enter_observation = args.observe_samples is None and not args.m22_only
+        if not enter_observation:
+            start_gemini()
         wrist = None
         yolo_gate = None
         if not args.m22_only:
@@ -1358,6 +1404,32 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
         live.gemini_frames = external_frames
         cleanup.callback(live.close)
         actual, ticks = arm.motor_snapshot()
+        kin.check_step_safety(actual[:5], actual[:5], bounds=bounds)
+        live.poll()
+        if args.m22_only and not live.holding_ok(ticks["gripper"]):
+            raise RuntimeError("M2.2 only requires a verified, already-held blue cube")
+        if enter_observation:
+            path = _observation_path(cfg, kin, bounds, actual[:5], ticks["gripper"])
+        if args.observe_samples is None:
+            arm.configure_servo_mode(cfg["motion"]["acceleration"], preserve_gripper_goal=args.m22_only)
+            cleanup.callback(live.cleanup)
+        if enter_observation:
+            print("M2.1 第一观察位 / Observation 1  home_deg", flush=True)
+            for label, goal in path:
+                arm.move_smooth_to(goal, None, bounds, fine=True, z_dir="auto", check_cancel=live.poll,
+                                   step_guard=partial(_check_observation_clearance, cfg, kin),
+                                   label=f"M2.1 {label}")
+            actual, _ = arm.motor_snapshot()
+            _check_observation_pose(cfg, actual)
+            if motion_log is not None:
+                motion_log({"event": "observation_1", "actual_deg": actual[:5].tolist(),
+                            "moved": bool(path)})
+            start_gemini()
+            # 预热与桌面采样期间手臂必须保持到位。只用采样后的新反馈初始化 FK 遮罩。
+            actual, _ = arm.motor_snapshot()
+            kin.check_step_safety(actual[:5], actual[:5], bounds=bounds)
+            _check_observation_pose(cfg, actual)
+            live.poll()
         if wrist is not None:
             # 独立清理订阅，正常转入 M2.2 和抓取异常退出时都先解除关联。
             pose_cleanup = cleanup.enter_context(ExitStack())
@@ -1366,16 +1438,10 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
             arm.set_pose_listener(gemini.update_robot_pose)
             gemini.update_robot_pose(time.monotonic(), actual[:5])
             gemini.enable_robot_exclusion(kin, open_gripper=True)
-        kin.check_step_safety(actual[:5], actual[:5], bounds=bounds)
-        live.poll()
-        if args.m22_only and not live.holding_ok(ticks["gripper"]):
-            raise RuntimeError("M2.2 only requires a verified, already-held blue cube")
         if args.observe_samples is not None:
             print(f"只读采样 {args.observe_samples} 周期，保持原舵机状态")
             _run_pick(cfg, kin, live, gemini, wrist, yolo_gate)
             return 0
-        arm.configure_servo_mode(cfg["motion"]["acceleration"], preserve_gripper_goal=args.m22_only)
-        cleanup.callback(live.cleanup)
         pick = None
         if wrist is not None:
             pick = _run_pick(cfg, kin, live, gemini, wrist, yolo_gate)
