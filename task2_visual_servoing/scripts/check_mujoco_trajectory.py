@@ -76,6 +76,13 @@ def grip_sweep(cfg, model, data):
     return gaps
 
 
+def forward_sample(model, data, kin, sample):
+    set_arm(model, data, kin, sample.q, sample.opening)
+    quat = np.roll(Rotation.from_matrix(sample.blue[:3, :3]).as_quat(), 1)
+    data.joint("blue_cube_free").qpos[:] = np.r_[sample.blue[:3, 3]/1000, quat]
+    mj.mj_forward(model, data)
+
+
 def replay(cfg, layout, profile, *, stride=4):
     kin = SO101Kinematics(cfg)
     model, data = load_scene(cfg, kin, profile, layout)
@@ -91,10 +98,7 @@ def replay(cfg, layout, profile, *, stride=4):
     for index, sample in enumerate(samples):
         phase = sample.phase
         sizes[phase] += 1
-        set_arm(model, data, kin, sample.q, sample.opening)
-        quat = np.roll(Rotation.from_matrix(sample.blue[:3, :3]).as_quat(), 1)
-        data.joint("blue_cube_free").qpos[:] = np.r_[sample.blue[:3, 3]/1000, quat]
-        mj.mj_forward(model, data)
+        forward_sample(model, data, kin, sample)
         contacts = set()
         for c in data.contact:
             kind = contact_kind(model, c.geom, phase)
