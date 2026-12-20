@@ -1,5 +1,7 @@
 # 第二阶段 · 主臂示教与 ACT
 
+> **归档提示**：本目录为早期单视角模仿学习原型，已归档仅供代码复用与历史参考（例如 `guardedfollower.py` 工位保护）。当前正式双视角主从臂模仿学习请在 `task3` 分支查看 `task3/README.md`（跨分支只读：`git show task3:task3/README.md`）。
+
 这个目录有自己的入口、配置和数据。第一阶段的抓放程序、VS Code 运行任务和测试集均无须加载它。进入第二阶段时，从项目根目录激活 Python 3.12 环境，再单独运行下列命令。它调用 LeRobot 0.4.4 的本地工具，官方流程见[实机模仿学习](https://huggingface.co/docs/lerobot/v0.4.4/en/il_robots)。
 
 ```bash
