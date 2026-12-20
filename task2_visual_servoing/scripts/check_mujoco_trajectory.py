@@ -11,19 +11,11 @@ from scipy.spatial.transform import Rotation
 
 from ..config.loader import load_config
 from ..core.kinematics import SO101Kinematics
+from ..sim.contacts import contact_kind, finger_kind
 from ..sim.geometry import lenses, set_arm
 from ..sim.scene import Layout, load_scene
 from ..sim.trajectory import planned_samples
 from ..sim.visibility import View
-
-
-def finger_kind(model, geom):
-    body = model.body(geom.bodyid[0]).name
-    if body == "moving_jaw_so101_v1_link":
-        return "moving_finger"
-    if geom.name.startswith("fixed_jaw") or (geom.group[0] == 4 and body == "gripper_link"):
-        return "fixed_finger"
-    return None
 
 
 def _cube_distance_mm(model, data, cube, finger):
@@ -82,26 +74,6 @@ def grip_sweep(cfg, model, data):
         distances = finger_distances_mm(model, probe)
         gaps.append(dict(opening_pct=opening, gap_mm=distances))
     return gaps
-
-
-def contact_kind(model, pair, phase):
-    """保留所有接触深度。预期接触对仍可能暴露夹指模型误差。"""
-    geoms = [model.geom(i) for i in pair]
-    names = {g.name for g in geoms}
-    if names == {"green_cube_geom", "table"}:
-        return "support"
-    if "blue_cube_geom" not in names:
-        return "forbidden"
-    if names & {"table", "riser"} and phase in {"home", "pick_hover", "descent", "plunge", "close", "lift"}:
-        return "support"
-    if "green_cube_geom" in names and phase in {"open", "retreat", "return_home"}:
-        return "stack"
-    if phase in {"close", "lift", "transit", "stack_hover", "stack_descent", "touchdown", "open"}:
-        for geom in geoms:
-            kind = finger_kind(model, geom)
-            if kind:
-                return kind
-    return "forbidden"
 
 
 def replay(cfg, layout, profile, *, stride=4):
