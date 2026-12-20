@@ -6,7 +6,7 @@
 >
 > **当前入口**　空爪先到[观察位 1](#observation-1)，每轮[实测桌面](#pick-table)。[低位单肩起身](#low-start)和[末段反馈](#plunge-feedback)只通过离线回归，须独立受监护验收。
 >
-> **静止蓝块**　[末段移位检查](#plunge-feedback)默认关闭，缓降仍检查。仅用于预抓后蓝块保持静止的场景。相机需在线，尚待实机复测。
+> **静止蓝块**　[末段起步等帧](#plunge-feedback)已接入，待受监护复测。默认只在末段关闭移位检查，须确保预抓后蓝块静止。缓降测速恢复且成功写入时显示 `Wrist speed resumed`。
 >
 > **单次对照**　[单抓悬停对中 2.5 mm](#hover-xy-trial)须显式指定，预抓仍为 2 mm。22:42 实机已通过预抓，[肩肘反向下探](#plunge-feedback)第 12 步偏高冻结。途中高度暂停线改为 3.5 mm，自遮挡上限改为 4.0 s，仅离线通过。
 >
@@ -30,7 +30,7 @@
   - [双 RGB 取流、移位与联动切换验收](#pick-rgb-status) · [WSLg 窗口自检](#wslg-show) · [从臂串口](#wsl-serial)
 - [第 1 章（详讲）：M2.1 腕部 IBVS 闭环伺服与调参实战](#第-1-章详讲m21-腕部-ibvs-闭环伺服与调参实战)
 - [第 2 章（详讲）：状态机门限、遮挡判定与盲区下探抓取](#第-2-章详讲状态机门限遮挡判定与盲区下探抓取)
-  - [静止块缺测与下探视野](#pick-view) · [肩肘反向下探、移位开关与闭爪门限](#plunge-feedback)
+  - [静止块缺测与下探视野](#pick-view) · [下探等帧、肩肘反向、移位开关与闭爪门限](#plunge-feedback)
 - [第 3 章（详讲）：Gemini 305 被动双目与腕部 RGB 实机避坑](#第-3-章详讲gemini-305-被动双目与腕部-rgb-实机避坑)（含独立裸桌自检与启动窗口重放 [`#table-only`](#table-only)）
 - [第 4 章（详讲）：SO-ARM101 机械特性、舵机总线与 6 道安全护栏](#第-4-章详讲so-arm101-机械特性舵机总线与-6-道安全护栏)
 - [第 5 章（详讲）：M2.2 绿块 40×40 四边对齐叠放（PBVS）与全流程联调](#第-5-章详讲m22-绿块-4040-四边对齐叠放pbvs与全流程联调)
@@ -311,7 +311,7 @@ scripts/task2-so101-save observe 360 --compare-frames
 
 **区分超速、暂停复核、冻结与测速缺失**　腕部相机与编码器时间标定已完成并更新至 `0.056 s`；瞬时+三帧联合测速与缓降暂停复核（`state_machine.descent_speed_review`）及双层画面冻结防护现已默认启用（详见[腕部时序与缓降对照](Task2腕部时序与缓降对照.md)）：
 - 仅速度初次超 `25.0 mm/s` 且其他硬保护（`7.5 mm` 推移、`5.0 mm` 对准、`6.0°` 偏航、遮挡、时效与边界）均通过时，状态机立刻输出 `HOLD  Confirming wrist speed` 原位停止下行并保留下降起始锚点；
-- 在后续独立新帧中，瞬时与三帧趋势都回落到 `10 mm/s` 以内时，从当前实测高度恢复缓降。
+- 在后续独立新帧中，瞬时与三帧趋势都回落到 `10 mm/s` 以内时，从当前实测高度恢复缓降。当次流式指令成功发送才打印一次 `M2.1 IBVS_DESCENT  Wrist speed resumed`。若写前被拦截，按新的 HOLD 原因排查。
 - 复核时有两种情况会确认运动。一种是趋势 `> 25 mm/s` 且瞬时 `> 10 mm/s`。另一种是相邻两次新观测的瞬时速度均 `> 25 mm/s` 且位移方向相近（夹角余弦大于 0.3）。任一未超速步都会打断方向判定的连续性。确认运动或达到 `0.25 s` 仍未稳定时，中断缓降并按高度保持或回抬。
 - 画面冻结防护分两层：① `WristCameraStream` 默认过滤逐像素完全重复的驱动/ffmpeg 补帧（不刷新时间戳，计数记入 `motion.jsonl` 的 `wrist_duplicates`）；② `WristBlueTracker` 在相机 3D 位移 `>= 1.5 mm` 或旋转 `>= 0.5°` 且全帧内容零变化时拦截并记 `wrist_velocity_status="frozen_frame"`。
 - 排错时在 `motion.jsonl` 中按 `sample_id` 对照 `descent` 的 `speed_mm_s`、`wrist_dt_s`、`wrist_duplicates`、`wrist_velocity_status` 与 `pick_decision` 的 `speed_trend_mm_s`、`speed_review`。换态当帧保留复核状态和趋势。`speed_review_verdict` 为复核结论，`speed_review_reason` 说明原因。`confirmed_motion` 表示趋势与瞬时速度联合确认，`confirmed_sustained_speed` 表示相邻两步同向超速，`review_timeout` 表示超时。实际动作按 `action` 判断。旧日志缺少这两项时结合 `state.reason` 排查。`wrist velocity unavailable` 仍表示无法测速，按下文处理。
@@ -335,6 +335,8 @@ scripts/task2-so101-save observe 360 --compare-frames
 <a id="plunge-feedback"></a>
 
 ### 2.4 从预抓位到闭爪的末段下探（`FINAL_GRASP`）
+
+**起步等帧**　默认静止块模式下，规划后先读实测关节，最多等 180 ms。检测帧在起步时至少要有 80 ms 剩余有效期，默认帧龄 ≤170 ms。没有检出蓝块也可起步。若显示 `Gemini detection frame timeout before plunge`，本次未发下探指令。查看 `pick_plunge_frame_wait`，核对相机队列、位姿反馈与检测耗时。受监护复测时需确认 `ok=true` 后首个 `pick_plunge_guard` 也通过并实际开始下探。反复取消回抬时停止复测，保留日志。
 
 **静止块模式**　默认 `task2_visual_servoing/config/task2.json` 中 `state_machine.check_plunge_shift` 为 `false`。只在已确保蓝块静止的情况下使用。单抓与联动从预抓到位进入 `FINAL_GRASP` 起，整段含首次闭爪前均不根据蓝块移位或缺测中止，没有 60 mm 分界。若蓝块可能被推走，将该项恢复为 `true` 后重启。缓降双路移位检查保持开启。相机断流、夹爪偏离锁定位置仍会中断。核对终端“末段已锁定 XY”和 [日志字段](Task2腕部时序与缓降对照.md#plunge-feedback)。
 

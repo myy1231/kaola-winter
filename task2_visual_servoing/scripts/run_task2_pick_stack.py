@@ -411,6 +411,23 @@ def _report_hold(live: _LiveArm, phase: str, state: str, reason: str) -> None:
         live.motion_log({"event": "hold", "phase": phase, "state": state, "reason": reason})
 
 
+def _wait_for_plunge_frame(gemini: Gemini305Stream, max_age_s: float, poll: Callable[[], None]) -> bool:
+    """静止块下探前等有效的 FK 遮罩检测帧，无需检出蓝块。为起步和首次写入预留 80 ms。"""
+    deadline = time.monotonic() + min(.18, max_age_s)
+    while True:
+        poll()
+        _, image = gemini.get_latest_detection()
+        now = time.monotonic()
+        if now > deadline:
+            return False
+        if (image is not None and image.timestamp_s is not None
+                and 0. <= now - image.timestamp_s <= max_age_s - .08):
+            return True
+        if now >= deadline:
+            return False
+        time.sleep(min(.01, deadline - now))
+
+
 def _sample_q(history: deque, stamp: float) -> tuple[np.ndarray, np.ndarray]:
     a, qa = history[0]
     for b, qb in list(history)[1:]:
@@ -615,9 +632,9 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             time.sleep(max(0., period-(time.monotonic()-cycle)))
             continue
         action = machine.step(now, pose[:5], qdot, wrist_obs, ext)
+        raw_review = getattr(machine, "last_speed_review", None)
+        review = raw_review if isinstance(raw_review, SpeedReviewResult) else None
         if log is not None:
-            raw_review = getattr(machine, "last_speed_review", None)
-            review = raw_review if isinstance(raw_review, SpeedReviewResult) else None
             log({"event": "pick_decision", "phase": "M2.1", "sample_id": sample_id,
                  "decision_s": time.monotonic(), "state": machine.state.name,
                  "action": action.kind.name, "reason": action.reason,
@@ -690,6 +707,8 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 history.clear()
                 obs = None
                 machine.controller.reset()
+            elif review is not None and review.reason == "resumed":
+                print("M2.1 IBVS_DESCENT  Wrist speed resumed", flush=True)
         elif action.kind == PickAction.SMOOTH_MOVE:
             target_derived = action.target_source is not None
             hover_deadline: float | None = None
@@ -922,8 +941,17 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
 
             try:
                 live.poll()
-                if machine.require_external and not frame_only and isinstance(gemini, Gemini305Stream):
-                    # 规划期间后台可能刚排空 FIFO 旧帧，静止起步前刷新位姿并等待一帧新鲜观测。
+                if frame_only:
+                    # 规划后先刷新 FK 遮罩所需的实测位姿。等帧成功也不能替代每步和写前检查。
+                    live.arm.motor_snapshot()
+                    started = time.monotonic()
+                    ready = _wait_for_plunge_frame(gemini, settings["external_max_age_s"], live.poll)
+                    if log is not None:
+                        log({"event": "pick_plunge_frame_wait", "sample_id": sample_id,
+                             "wait_s": time.monotonic() - started, "ok": ready})
+                    if not ready:
+                        raise MotionCanceled("Gemini detection frame timeout before plunge")
+                elif machine.require_external and isinstance(gemini, Gemini305Stream):
                     live.arm.motor_snapshot()
                     gemini.wait_for_fresh_cube(min(0.18, settings["external_max_age_s"]),
                                                min_remaining_s=0.08, poll=live.poll)

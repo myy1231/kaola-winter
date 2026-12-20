@@ -2,7 +2,7 @@
 
 ## 当前摘要与记录导航
 
-- **末段移位开关**　[下探日志](#plunge-feedback)新增 `check_plunge_shift`。默认关闭，移位或无目标时仍可继续，要求外置检测帧新鲜。缓降不变，仅离线通过。
+- **末段静止块**　[起步等帧与测速恢复](#plunge-feedback)新增 `pick_plunge_frame_wait`。默认关闭末段移位检查，仍要求检测帧新鲜。测速门限未变，待受监护复测。
 - **单抓临时对照**　[悬停对中选项与日志](#hover-xy-trial)仅放宽进入缓降的 XY 容差，单次生效。22:42 已进入下探，[第 12 步偏高冻结](#plunge-feedback)。途中高度暂停线改为 3.5 mm，开启移位检查时自遮挡窗口改为 4 s，闭爪前仍 <3 mm。新控制仅离线通过。
 - **12 月 20 日 22:22**　[首个跟踪样本写前超时](#hover-expiry)仅 1 次，下一拍恢复。后续掉高回抬与持续失配见[悬停记录](Task2视觉伺服与深度感知规划.md#hover-pitch-limit)。F4 约束重解仅离线验证，未改时效和日志接口。
 - **12 月 20 日 22:15**　排查实机 `213912-VW8njt`（`IBVS_DESCENT 129/129` 零缺测、`pick_plunge_guard 94/94 ok=True`，第 `43/99` 步报 `Plunge feedback failed to recover within 1 s`），修复 [肩轴零上抬余量、饱和代偿死锁、分方向原始 tick 包络与任务空间到位微调](#plunge-feedback)，补齐 14 项下探回归测试并离线全通，待受监护实机复测。
@@ -17,7 +17,7 @@
 | --- | --- |
 | [临时对中选项](#hover-xy-trial) | 单抓对照的两档门限与日志兼容 |
 | [悬停首拍与写前复核](#hover-expiry) | 区分采样帧龄、决策帧龄与写前否决 |
-| [末段反馈日志](#plunge-feedback) | 锁定线、22:42 肩肘反向、暂停与闭爪门限、移位开关和自遮挡时限 |
+| [末段反馈日志](#plunge-feedback) | 等帧、测速恢复、锁定线、22:42 肩肘反向、暂停与闭爪门限、移位开关和自遮挡时限 |
 | [双 RGB 与移位保护](#rgb-guard) | 单彩色时间戳、切流、日志兼容和四摆位已知平移 |
 | [外置彩色图与 RGB-D 对照](#pick-rgb-replay) | 217 帧复算、单帧计算时间、合成平移与验证边界 |
 | [本轮桌高和容差](#pick-table) | `pick_table`、腕部偏航与独立测深 |
@@ -49,6 +49,8 @@
 <a id="plunge-feedback"></a>
 
 ## 2026-12-20 末段与低位起身日志
+
+**23:13 后的排查**　按 `sample_id` 关联 `pick_plunge` 和静止块模式新增的 `pick_plunge_frame_wait`。后者的 `wait_s` 为规划后刷新位姿结束至等帧结束的单调时钟耗时（秒，含轮询），`ok` 表示在 180 ms 窗口内读到剩余有效期 ≥80 ms 的检测帧。超时取消，本次不会有下探 `smooth_start`。等帧通过仍须检查每步和写前时效。旧日志及开启移位检查的模式无该事件。缓降中 `pick_decision.speed_review_reason=resumed` 与同周期 `pick_stream.sent=true` 同时满足时打印 `Wrist speed resumed`，无需开启日志也能看到。
 
 **2026-12-20 末段静止对照**　主入口 `pick_plunge` 和同步保存时的 `pick_plunge_guard` 新增布尔字段 `check_plunge_shift`。旧日志缺项按当时版本解释。当前默认 `false` 时，`ok=true` 仅说明通道和帧时效等检查通过，不代表目标仍在原位。允许 `gemini_s=null`，用 `gemini_frame_s` 核对实际检测帧，时间为单调秒，仍需 ≤250 ms。此时 `self_occluded=false` 也可能是未执行遮挡判别。仅 `true` 模式使用下述 4 s 窗口。[对照范围](Task2视觉伺服与深度感知规划.md#plunge-shift)。
 

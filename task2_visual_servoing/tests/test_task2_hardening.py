@@ -173,6 +173,40 @@ class Task2HardeningTest(unittest.TestCase):
         self.assertEqual(z_dirs, [None, None])
         hold.assert_called_once_with(self.kin.bounds, preserve_gripper_goal=True)
 
+    def test_wrist_speed_resume_message_requires_successful_stream_write_without_logging(self):
+        for veto in (False, True):
+            with self.subTest(veto=veto):
+                clock = self._clock()
+                arm, gemini, wrist, tracker = Mock(), Mock(), Mock(), Mock()
+                arm.motor_snapshot.return_value = np.r_[self.q, 45.], {}
+                if veto:
+                    arm.send_stream_goal.side_effect = MotionCanceled("write veto")
+                live = SimpleNamespace(arm=arm, bounds=self.kin.bounds, args=runner._arguments([]),
+                                       poll=lambda: False)
+                gemini.get_latest_cube.return_value = SimpleNamespace(timestamp_s=clock.now)
+                wrist.read_latest.return_value = SimpleNamespace(timestamp_s=clock.now, bgr=None)
+                tracker.observe.return_value = SimpleNamespace(timestamp_s=clock.now)
+                machine = Mock(state=PickState.IBVS_DESCENT, z_top_mm=self.green.top_z_mm)
+                reasons = iter(("speed_spike_hold", "resumed", "ok", None))
+
+                def step(*args):
+                    reason = next(reasons)
+                    machine.last_speed_review = runner.SpeedReviewResult(reason=reason)
+                    if reason == "speed_spike_hold":
+                        return PickStateAction(PickAction.HOLD, reason="Confirming wrist speed")
+                    if reason is None:
+                        return PickStateAction(PickAction.DONE)
+                    return PickStateAction(PickAction.STREAM_JOINTS, self.q)
+
+                machine.step.side_effect = step
+                with (patch.object(runner, "time", clock), patch.object(runner, "_pick_machine", return_value=machine),
+                      patch.object(runner, "WristBlueTracker", return_value=tracker),
+                      redirect_stdout(io.StringIO()) as output):
+                    runner._run_pick(self.cfg, self.kin, live, gemini, wrist)
+                self.assertEqual(output.getvalue().count("Confirming wrist speed"), 1)
+                self.assertEqual(output.getvalue().count("Wrist speed resumed"), 0 if veto else 1)
+                self.assertEqual(arm.send_stream_goal.call_count, 2)
+
     def test_m21_lift_slip_cancellation_completes_action_for_retry_instead_of_crashing(self):
         """P1-2: MotionCanceled during M2.1 lift feeds machine.complete_action(..., interrupted=False)."""
         clock = self._clock()

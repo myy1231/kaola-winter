@@ -71,6 +71,81 @@ class PlungeBlindGuardTest(unittest.TestCase):
                                pick_table_z_mm=self.table_z, motion_log=None)
         return clock, bus, arm, machine, action, gemini, wrist, live
 
+    def test_static_plunge_waits_for_delayed_frame_without_cube_or_cancels_before_motion(self):
+        for delay in (.034, None):
+            with self.subTest(delay=delay):
+                clock = self._clock()
+                _, bus, arm, machine, _, gemini, wrist, live = self._setup_stack_plunge(clock, use_default=True)
+                rows = []
+                live.motion_log = rows.append
+                live.poll = Mock(return_value=False)
+                gemini.get_latest_cube = lambda: None
+                start = clock.now
+
+                def detection():
+                    if delay is None or clock.now - start < delay:
+                        return None, None
+                    return None, SimpleNamespace(timestamp_s=clock.now)
+
+                gemini.get_latest_detection = detection
+                with (patch.object(runner, "time", clock), patch.object(servo_bus, "time", clock),
+                      patch.object(runner, "_pick_machine", return_value=machine),
+                      patch.object(arm, "move_smooth_to", wraps=arm.move_smooth_to) as move,
+                      patch.object(arm, "close_gripper_and_verify", return_value=(False, 1792, 0)) as close,
+                      redirect_stdout(io.StringIO())):
+                    runner._run_pick(self.cfg, self.kin, live, gemini, wrist)
+                wait, = [row for row in rows if row["event"] == "pick_plunge_frame_wait"]
+                self.assertEqual(wait["ok"], delay is not None)
+                self.assertAlmostEqual(wait["wait_s"], .18 if delay is None else .04)
+                self.assertGreater(live.poll.call_count, 4)
+                if delay is None:
+                    move.assert_not_called()
+                    close.assert_not_called()
+                    self.assertFalse(bus.writes)
+                    self.assertIn("frame timeout", machine.complete_action.call_args.args[3])
+                    self.assertTrue(machine.complete_action.call_args.kwargs["interrupted"])
+                else:
+                    move.assert_called_once()
+                    close.assert_called_once()
+
+    def test_plunge_wait_rejects_future_or_nearly_expired_frames_and_polls_for_stop(self):
+        clock = self._clock()
+        gemini = Mock()
+        gemini.get_latest_detection.side_effect = [
+            (None, SimpleNamespace(timestamp_s=clock.now + .1)),
+            (None, SimpleNamespace(timestamp_s=clock.now - .165)),
+            (None, SimpleNamespace(timestamp_s=clock.now)),
+        ]
+        with patch.object(runner, "time", clock):
+            self.assertTrue(runner._wait_for_plunge_frame(gemini, .25, lambda: None))
+            self.assertEqual(gemini.get_latest_detection.call_count, 3)
+            with self.assertRaises(KeyboardInterrupt):
+                runner._wait_for_plunge_frame(gemini, .25, Mock(side_effect=KeyboardInterrupt))
+
+    def test_frame_wait_does_not_extend_first_write_deadline(self):
+        clock = self._clock()
+        _, bus, arm, machine, _, gemini, wrist, live = self._setup_stack_plunge(clock, use_default=True)
+        gemini.get_latest_cube = lambda: None
+        gemini.get_latest_detection = lambda: (None, SimpleNamespace(timestamp_s=clock.now - .16))
+
+        def delayed_write(*args, check_cancel, before_write_cancel, **kwargs):
+            self.assertFalse(check_cancel())
+            clock.sleep(.1)
+            # 即使缓存又有新帧，也不能延长本次已核对观测的写入期限。
+            self.assertTrue(before_write_cancel())
+            raise servo_bus.MotionCanceled("write veto")
+
+        with (patch.object(runner, "time", clock), patch.object(servo_bus, "time", clock),
+              patch.object(runner, "_pick_machine", return_value=machine),
+              patch.object(arm, "move_smooth_to", side_effect=delayed_write) as move,
+              patch.object(arm, "close_gripper_and_verify") as close,
+              redirect_stdout(io.StringIO())):
+            runner._run_pick(self.cfg, self.kin, live, gemini, wrist)
+        move.assert_called_once()
+        close.assert_not_called()
+        self.assertFalse(bus.writes)
+        self.assertIn("deadline expired", machine.complete_action.call_args.args[3])
+
     def test_static_plunge_ignores_cube_but_keeps_frame_corridor_and_closure_checks(self):
         for fault in ("missing", "shifted", "stale", "disconnect", "xy", "z"):
             with self.subTest(fault=fault):
