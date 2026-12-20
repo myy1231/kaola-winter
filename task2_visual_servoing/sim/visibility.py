@@ -9,6 +9,22 @@ from ..perception.gemini305_rgbd import build_workspace_roi_mask
 from .geometry import Lens, camera_pose
 
 
+def first_hits(model, data, origin_m, directions, groups, *, exclude=-1):
+    """逐射线求最近的外观交点。输入单位方向，返回几何 ID 和距离（m），未命中为 -1。
+
+    MuJoCo 3.3.7 的 mj_multiRay 在当前 MJCF 上会漏掉腕部 PCB 与部分肩部。
+    保留模型的原始碰撞、惯量和相机安装，直接用 mj_ray 避免批量查询误剔除。
+    """
+    origin = np.ascontiguousarray(origin_m, dtype=float)
+    rays = np.ascontiguousarray(directions, dtype=float)
+    enabled = np.asarray(groups, dtype=np.uint8)
+    ids = np.empty(len(rays), np.int32)
+    distances = np.empty(len(rays))
+    for i, ray in enumerate(rays):
+        distances[i] = mj.mj_ray(model, data, origin, ray, enabled, 1, exclude, ids[i:i+1])
+    return ids, distances
+
+
 def box_hits(origin, rays, geom, half_size):
     """不考虑其他遮挡物时，在画幅内穿过指定物块的光线。单位 m。"""
     rotation = geom.xmat.reshape(3, 3)
@@ -45,18 +61,21 @@ class View:
         pose = camera_pose(data, self.name)
         origin = pose[:3, 3].copy()/1000
         rays = self.rays @ pose[:3, :3].T
-        ids = np.empty(len(rays), dtype=np.int32)
-        distances = np.empty(len(rays))
-        # 0 桌面与框，1 物块，2 机械臂外观。排除同光心的腕部镜头和所有碰撞代理。
-        exclude = model.body("wrist_camera_module").id if self.name == "wrist_cam" else -1
-        mj.mj_multiRay(model, data, origin, rays.ravel(), np.array([1, 1, 1, 0, 0, 0], np.uint8),
-                       1, exclude, ids, distances, len(ids), 2.)
-        result = {}
+        cubes = {}
+        # 只在统计区域求最近交点。腕部只需检查穿过物块的射线。
+        selected = self.roi.copy() if self.name == "gemini305" else np.zeros(len(rays), bool)
         for color in ("blue", "green"):
             cube = data.geom(color + "_cube_geom")
             hits = box_hits(origin, rays, cube, model.geom(cube.id).size)
-            count = int(hits.sum())
-            visible = int((ids == cube.id).sum())
+            selected |= hits
+            cubes[color] = (cube.id, int(hits.sum()))
+        # 0 桌面与框，1 物块，2 机械臂外观。排除同光心的腕部镜头和所有碰撞代理。
+        exclude = model.body("wrist_camera_module").id if self.name == "wrist_cam" else -1
+        ids = np.full(len(rays), -1, np.int32)
+        ids[selected], _ = first_hits(model, data, origin, rays[selected], [1, 1, 1, 0, 0, 0], exclude=exclude)
+        result = {}
+        for color, (geom_id, count) in cubes.items():
+            visible = int((ids == geom_id).sum())
             result[color] = dict(in_frame=count, visible=visible, fraction=visible/count if count else None)
         if self.name == "gemini305":
             mask = project_fk_exclusion_mask(self.shape, self.lens.K, self.lens.dist, self.T, kin, q,

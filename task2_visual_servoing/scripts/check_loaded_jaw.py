@@ -15,7 +15,7 @@ from ..core.kinematics import SO101Kinematics
 from ..perception.cube_model_rgbd import detect_held_blue_cube_rgbd
 from ..sim.geometry import Lens, set_arm
 from ..sim.scene import Layout, load_scene
-from ..sim.visibility import box_hits
+from ..sim.visibility import box_hits, first_hits
 from .check_mujoco_trajectory import finger_distances_mm
 
 
@@ -52,11 +52,8 @@ def outer_edge(model, data, rgb, camera):
     rays = np.c_[xy[:, 0], np.ones(len(xy))] @ pose[:3, :3].T
     rays /= np.linalg.norm(rays, axis=1)[:, None]
     origin = pose[:3, 3].copy()/1000
-    ids = np.empty(len(rays), np.int32)
-    lengths = np.empty(len(rays))
     # 只渲染机械臂外观。用拟合方块的完整投影（含被遮挡面）另行排除同色边。
-    mj.mj_multiRay(model, data, origin, rays.ravel(), np.array([0, 0, 1, 0, 0, 0], np.uint8),
-                   1, -1, ids, lengths, len(ids), 2.)
+    ids, lengths = first_hits(model, data, origin, rays, [0, 0, 1, 0, 0, 0])
     cube = data.geom("blue_cube_geom")
     overlap = box_hits(origin, rays, cube, model.geom(cube.id).size).reshape(v.shape)
     near_cube = cv2.dilate(overlap.astype(np.uint8), np.ones((13, 13), np.uint8))

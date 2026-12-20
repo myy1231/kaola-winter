@@ -97,6 +97,32 @@ class SceneTest(unittest.TestCase):
 
 @unittest.skipUnless(HAS_MUJOCO, "optional MuJoCo")
 class ReplayTest(unittest.TestCase):
+    def test_wrist_board_blocks_gemini_but_not_its_own_camera(self):
+        from task2_visual_servoing.sim.scene import Layout, load_scene
+        from task2_visual_servoing.sim.visibility import first_hits
+
+        cfg = load_config()
+        kin = SO101Kinematics(cfg)
+        model, data = load_scene(cfg, kin, "848x530", Layout())
+        # 默认下探末点。直接与 PCB 盒体求交，独立核对整机射线的首交点。
+        q = np.array([-35.231, 4.098, 25.013, 67.935, -108.942])
+        set_arm(model, data, kin, q, cfg["grip_open"])
+        mj.mj_forward(model, data)
+        pcb = data.geom("wrist_camera_pcb")
+        origin = data.cam("gemini305").xpos
+        ray = pcb.xpos - origin
+        ray /= np.linalg.norm(ray)
+        expected = mj.mju_rayGeom(pcb.xpos, pcb.xmat, model.geom(pcb.id).size,
+                                  origin, ray, mj.mjtGeom.mjGEOM_BOX)
+        groups = [0, 0, 1, 0, 0, 0]
+        ids, distances = first_hits(model, data, origin, [ray, -ray], groups)
+        self.assertGreater(expected, .25)
+        self.assertEqual(ids.tolist(), [pcb.id, -1])
+        self.assertAlmostEqual(distances[0], expected, places=10)
+        self.assertEqual(distances[1], -1.)
+        excluded, _ = first_hits(model, data, origin, [ray], groups, exclude=model.body("wrist_camera_module").id)
+        self.assertNotEqual(excluded[0], pcb.id)
+
     def test_planned_replay_detects_occlusion_and_missing_finger(self):
         from task2_visual_servoing.scripts.check_mujoco_trajectory import replay
         from task2_visual_servoing.sim.scene import Layout

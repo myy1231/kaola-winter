@@ -44,16 +44,13 @@ class Cameras:
 
     def _occlude(self, q, rgb, depth, v, u):
         """仅向蓝块像素发射射线。前方网格形成空洞，不额外合成夹指色。"""
-        import mujoco as mj
+        from .visibility import first_hits
 
         self._forward(q)
         rays = self.gem.rays[v, u].astype(float)
         scale = np.linalg.norm(rays, axis=1)
         rays /= scale[:, None]
-        ids = np.empty(len(rays), np.int32)
-        distances = np.empty(len(rays))
-        mj.mj_multiRay(self.model, self.data, self.gem.origin.copy()/1000, rays.ravel(),
-                       np.array([0, 0, 1, 0, 0, 0], np.uint8), 1, -1, ids, distances, len(ids), 2.)
+        ids, distances = first_hits(self.model, self.data, self.gem.origin/1000, rays, [0, 0, 1, 0, 0, 0])
         hidden = (ids >= 0) & (distances * 1000 < depth[v, u]*scale)
         rgb[v[hidden], u[hidden]] = 45
         depth[v[hidden], u[hidden]] = 0

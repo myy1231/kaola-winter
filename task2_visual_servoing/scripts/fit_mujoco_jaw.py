@@ -14,6 +14,7 @@ from ..core.kinematics import SO101Kinematics
 from ..sim.geometry import set_arm
 from ..sim.scene import Layout, load_scene
 from ..sim.trajectory import planned_samples
+from ..sim.visibility import first_hits
 from .check_mujoco_trajectory import finger_distances_mm
 
 
@@ -48,16 +49,13 @@ class JawView:
         pose = camera["T_base_ext"]
         self.origin = pose[:3, 3].copy()/1000
         rays = np.c_[xy[:, 0], np.ones(len(xy))] @ pose[:3, :3].T
-        self.rays = (rays / np.linalg.norm(rays, axis=1)[:, None]).ravel()
-        self.ids = np.empty(len(xy), np.int32)
-        self.distances = np.empty(len(xy))
+        self.rays = rays / np.linalg.norm(rays, axis=1)[:, None]
 
     def mask(self, angle):
         self.data.joint("gripper").qpos[0] = np.deg2rad(angle)
         mj.mj_forward(self.model, self.data)
-        mj.mj_multiRay(self.model, self.data, self.origin, self.rays, self.groups,
-                       1, -1, self.ids, self.distances, len(self.ids), 2.)
-        return self.ids.reshape(self.v.shape) == self.geom
+        ids, _ = first_hits(self.model, self.data, self.origin, self.rays, self.groups)
+        return ids.reshape(self.v.shape) == self.geom
 
     def score(self, observed, angle):
         predicted = self.mask(angle)
