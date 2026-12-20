@@ -8,6 +8,8 @@
 >
 > **2026-12-20 交接**　[启动测深、运动双 RGB](#pick-rgb-status)已接入，离线验证通过。实机暂停，现场仍需验证彩色独立取流、已知位移拦截与持物切回同步 RGB-D。
 >
+> **窗口自检**　[WSLg 预览](#wslg-show)已通过。可用 `scripts/task2-so101 dry-run --show` 单独验证，不连接设备。
+>
 > **阅读方式**：本文为 79 KB 完整实机手册。新会话或排障时仅先读下方目录，按章或锚点（如独立裸桌复核 [`#table-only`](#table-only)）局部查阅，勿整文件通读。
 
 ---
@@ -16,7 +18,7 @@
 
 - [第 0 章：全局地图与四步渐进式真机开跑](#第-0-章全局地图与四步渐进式真机开跑)
   - [空爪启动与第一观察位](#observation-1) · [低位条件](#low-start) · [每轮桌高与容差](#pick-table)
-  - [双 RGB 取流、移位与联动切换验收](#pick-rgb-status)
+  - [双 RGB 取流、移位与联动切换验收](#pick-rgb-status) · [WSLg 窗口自检](#wslg-show)
 - [第 1 章（详讲）：M2.1 腕部 IBVS 闭环伺服与调参实战](#第-1-章详讲m21-腕部-ibvs-闭环伺服与调参实战)
 - [第 2 章（详讲）：状态机门限、遮挡判定与盲区下探抓取](#第-2-章详讲状态机门限遮挡判定与盲区下探抓取)
   - [静止块缺测与下探视野](#pick-view) · [末段纠偏和闭爪](#plunge-feedback)
@@ -102,7 +104,16 @@ flowchart TD
 | **Step 2：M2.1 接入 Gemini 悬停跟踪** | `.venv-arm/bin/python -m task2_visual_servoing.scripts.run_task2_pick_stack --pick-only --track-only --save-overlay outputs/m21_overlay.png` | 启动自检 + 腕部 IBVS 实时追静态/缓慢挪动蓝块 + 平移和面内偏航跟踪（注：M2.1 依赖腕部遮挡/速度异常门限，不含 M2.2 深度人手守卫） | 用**长柄惰性工具**缓慢平移或转动平放的蓝块（通电期间严禁将手伸入工作区），手臂柔顺跟随无震荡；绿十字与黄点重合；`F5` 随块转动 |
 | **Step 3：M2.1 完整动态追抓** | `.venv-arm/bin/python -m task2_visual_servoing.scripts.run_task2_pick_stack --pick-only --save-overlay outputs/m21_overlay.png` | 全套抓取：悬停跟踪 → 手离场静止收敛 → 受控缓降 → 竖直盲区下探闭爪 → 抬升验证 | 稳稳抓起、居中不侧推打翻、抬升不脱手（注意 `--pick-only` 结束时持物保力矩，需人工接稳再处理） |
 
-> **小提示**：在 WSL2 下如果没有开 X11/WSLg 弹窗，用 `--save-overlay outputs/m21_overlay.png`（约每秒刷新 2 次，原子覆写不花屏）直接在 VS Code 里打开该图片即可实时盯着看。如果开了显示环境，再加 `--show`（按 `Esc` 或 `q` 安全退出并保力矩冻结）。
+<a id="wslg-show"></a>
+
+**WSLg 窗口自检（2026-12-20）**　`scripts/task2-so101` 和 `scripts/task2-so101-save` 带 `--show` 时优先加载 `.venv-arm/task2-gui` 的 OpenCV 4.11.0 Qt 版。若 `DISPLAY` 为空且本地 X0 确认来自 WSLg，快捷入口自动使用 `:0`。未请求预览时保留 LeRobot 和 YOLO 使用的无窗口版。重建环境时在仓库根目录执行以下命令，日常只需第二行。自检时不加 `--sync-frames`，该选项需要实际采集。
+
+```bash
+.venv-arm/bin/python -m pip install --no-deps --target .venv-arm/task2-gui opencv-python==4.11.0.86
+scripts/task2-so101 dry-run --show
+```
+
+实机预览时按 Esc 或 q 停止。若显示不可用，程序在连接设备前退出。无窗口采集可去掉 `--show`，用保存入口查看当轮 `overlay.png`。
 
 ---
 

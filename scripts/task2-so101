@@ -7,6 +7,20 @@ python_bin="$project_dir/.venv-arm/bin/python"
 export PYTHONPATH="$project_dir/src:$project_dir${PYTHONPATH:+:$PYTHONPATH}"
 cd "$project_dir"
 
+# LeRobot 和 YOLO 依赖无窗口版。仅在请求预览时优先加载独立安装的同版 OpenCV。
+for arg in "$@"; do
+  if [[ "$arg" == --show ]]; then
+    if [[ -d .venv-arm/task2-gui/cv2 ]]; then
+      export PYTHONPATH="$project_dir/.venv-arm/task2-gui:$PYTHONPATH"
+    fi
+    # 某些 WSL 启动方式没有继承 DISPLAY。仅使用已挂载的 WSLg X11 套接字。
+    if [[ -z ${DISPLAY:-} && -S /mnt/wslg/.X11-unix/X0 && /tmp/.X11-unix/X0 -ef /mnt/wslg/.X11-unix/X0 ]]; then
+      export DISPLAY=:0
+    fi
+    break
+  fi
+done
+
 usage() {
   cat <<'EOF'
 task2-so101 [子命令] [选项] — 启动 Task 2 视觉伺服与 RGB-D 叠放程序
@@ -21,7 +35,7 @@ check 与 observe 保持只读，持物 stack 跳过归位。
   stack [选项]    仅运行 M2.2 叠放已夹持蓝块（等价 --m22-only）
   check [选项]    只读桌面绿/蓝块 RGB-D 体检（不动机械臂）
   check --plane-only  只验 Gemini 启动裸桌平面，无需摆放物块
-  dry-run [选项]  离线运动学与净空预检（不动机械臂）
+  dry-run [选项]  离线运动学与净空预检，加 --show 可测试窗口（不动机械臂）
 
 示例：
   task2-so101 dry-run

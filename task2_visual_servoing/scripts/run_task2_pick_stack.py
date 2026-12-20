@@ -1510,11 +1510,13 @@ def main(argv: list[str] | None = None) -> int:
         if not args.dry_run:
             _validate_live_hand_guard(cfg, args)
         kin = SO101Kinematics(cfg)
-        if args.dry_run:
-            _dry_run(cfg, kin, pick_only=args.pick_only)
-            return 0
         if args.show:
             _preflight_highgui()
+        if args.dry_run:
+            if args.show:
+                print("OpenCV HighGUI 窗口预检通过。")
+            _dry_run(cfg, kin, pick_only=args.pick_only)
+            return 0
 
         def terminate(_signal, _frame) -> None:
             raise KeyboardInterrupt

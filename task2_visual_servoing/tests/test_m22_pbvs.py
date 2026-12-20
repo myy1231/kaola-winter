@@ -450,6 +450,15 @@ class TestM22(unittest.TestCase):
         self.assertIn("Grasp 0°", output.getvalue())
         self.assertIn("return home", output.getvalue())
 
+    def test_display_preflight_can_run_without_hardware(self):
+        with (patch.object(runner, "_preflight_highgui") as probe,
+              patch.object(runner, "_run_live", side_effect=AssertionError("live hardware")),
+              patch.object(runner, "_dry_run"), redirect_stdout(io.StringIO())):
+            self.assertEqual(runner.main(["--dry-run"]), 0)
+            probe.assert_not_called()
+            self.assertEqual(runner.main(["--dry-run", "--show"]), 0)
+            probe.assert_called_once_with()
+
     def test_slow_overlay_close_keeps_writer_until_latest_frame_is_saved(self):
         started, release = Event(), Event()
         save = runner._save_overlay
