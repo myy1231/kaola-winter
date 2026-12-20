@@ -2,7 +2,8 @@
 
 ## 当前摘要与记录导航
 
-- **12 月 20 日 21:35**　排查 `205521-rCYrLX` 末段前外置观测消失与反复回抬，接入 [Orbbec FIFO 积压排空、流式 3.96° 重力预紧承接、遮罩边缘漏色几何过滤与正向 FK 自遮挡盲区守卫](#plunge-feedback)。`205521` 外置彩色 `236/236` 帧离线重放通过（抖动 P95 `0.491 mm`，加余量位移最大 `2.260 mm`），待实机复测。
+- **12 月 20 日 22:15**　排查实机 `213912-VW8njt`（`IBVS_DESCENT 129/129` 零缺测、`pick_plunge_guard 94/94 ok=True`，第 `43/99` 步报 `Plunge feedback failed to recover within 1 s`），修复 [肩轴零上抬余量、饱和代偿死锁、分方向原始 tick 包络与任务空间到位微调](#plunge-feedback)，补齐 14 项下探回归测试并离线全通，待受监护实机复测。
+- **12 月 20 日 21:35**　排查 `205521-rCYrLX` 末段前外置观测消失与反复回抬，接入 [Orbbec FIFO 积压排空、流式 3.96° 重力预紧承接、遮罩边缘漏色几何过滤与正向 FK 自遮挡盲区守卫](#plunge-feedback)。`213912-VW8njt` 实机已验证 `pick_plunge_guard 94/94 ok=True`（零误取消）。
 - **12 月 20 日 20:51**　[从臂 USB/IP 断线与恢复](#serial-exclusion)已完成只读核验。启动最多恢复一次，运动中不重连。
 - **生效基线（2026-12-20）**：默认启用 `56 ms` 腕部延迟补偿、三帧联合测速 + 暂停复核（`descent_speed_review`）、逐像素去重与全帧 64-bit CRC32 双层冻结防护、Linux 串口设备互斥锁及 YOLO CUDA Graph 加速（静臂实测 `19.46 → 28.93 Hz`，组合同步巡检与后台叠加待实机复测）。
 - **12 月 20 日晚**　[静止蓝块缓降](#gemini-pick)两轮到预抓位。19:33 横偏 5.055 mm 未闭爪。[末段反馈](#plunge-feedback)与低位起身已离线回归，未实机复测。
@@ -32,7 +33,7 @@
 
 主入口的 `EXECUTE_GRASP.target_xy_mm` 为锁定的基座 XY，`move_smooth_to` 新增可选 `plunge_xy_mm`（mm）、`max_step_deg`（仅收紧）和 `shoulder_lift_start`（首写前核验）。旧调用不传时不启用这些行为。仿真树未改。
 
-查看 `label="M2.1 plunge"` 的 `smooth_start` 和 `smooth_moving`。前者的 `origin` 取实测，后者新增 `plunge_xy_error_mm`（距锁定线）、`plunge_z_error_mm`（实测减上一个物理参考点，负值表示偏低）与 `plunge_paused`。暂停时 `step` 可为 0 或重复，仍会发送受限纠偏，勿按步号去重。流式切入下探时按起始 `|sent - start|` 动态承接预紧上限（最高 `5.0°`，无起始预紧仍限 `3.5°`），到位微调、闭爪保持和紧随抬升沿用该容差后恢复 `3.5°`。`pick_plunge_guard` 新增 `ok`、`self_occluded` 与 `reason` 字段；连续 `3` 次下探守卫取消将终止本轮抓取并输出具体原因。低位 `M2.1 Shoulder lift` 只应改变 F2 目标。旧日志缺少新字段，复现实录所需样本和独立回归见[规划](Task2视觉伺服与深度感知规划.md#plunge-bobbing-fix)。
+查看 `label="M2.1 plunge"` 的 `smooth_start` 和 `smooth_moving`。前者的 `origin` 取实测，后者新增 `plunge_xy_error_mm`（距锁定线）、`plunge_z_error_mm`（实测减上一个物理参考点，负值表示偏低）与 `plunge_paused`。暂停时 `step` 可为 0 或重复，仍会发送受限纠偏，勿按步号去重。流式切入下探时仅对肩/肘轴（F2/F3）向上方向按起始预紧加 `+0.85°` 静摩擦余量（硬上限 `5.0°`），其余轴及全部下压方向严守 `3.5°`；每拍下探与到位微调均由量化器按分方向包络过滤解码 tick，分轴分方向交接边界延续至闭爪保持与紧随抬升后恢复 `3.5°`。肩轴饱和（带 `0.25°` 退出迟滞）时暂停与到位判定改用任务空间 `(XY, Z, tilt)` 与 `J1/J5`，不再因代偿肘/腕角度偏移触发 `2°` 死锁。`pick_plunge_guard` 新增 `ok`、`self_occluded` 与 `reason` 字段；连续 `3` 次下探守卫取消将终止本轮抓取并输出具体原因。低位 `M2.1 Shoulder lift` 只应改变 F2 目标。旧日志缺少新字段，复现实录所需样本和独立回归见[规划](Task2视觉伺服与深度感知规划.md#plunge-sat-deadlock)与[`#plunge-bobbing-fix`](Task2视觉伺服与深度感知规划.md#plunge-bobbing-fix)。
 
 <a id="rgb-guard"></a>
 

@@ -223,6 +223,345 @@ class PlungeFeedbackTest(unittest.TestCase):
         self.arm.move_smooth_to(lift_target, None, self.kin.bounds, fine=True)
         self.assertEqual(self.arm._last_settled_tol_deg, servo_bus.PRELOAD_GOAL_TOL_DEG)
 
+    def _setup_213912_plunge(self):
+        # 2026-12-20 21:39:12 实录（run-20261220-213912-VW8njt）：远伸起始俯角 21.95° → 25°，
+        # 路径中段肩轴需上抬 -1.89°、终点 -1.15°，流式末拍肩/肘预紧 -3.95° / -2.38°。
+        start = np.array([-34.76923077, 24.04395604, -19.69230769, 70.28571429, -111.86813187])
+        prev_sent = np.array([-34.95, 20.09, -22.07, 70.46, -111.96])
+        tcp = self.kin.forward_tcp(start)[:3, 3]
+        machine = _pick_machine(self.cfg, self.kin, self.kin.bounds, False)
+        machine.grasp_tilt_deg = 25.
+        path = machine._plan_plunge(tcp, 20.934, start, 4.054)
+        bus = _PickEncoder(start)
+        arm = bus.arm(self.cfg, self.kin)
+        events = []
+        arm._motion_logger = events.append
+        arm._last_sent_q = prev_sent.copy()
+        return start, prev_sent, tcp, path, bus, arm, events
+
+    def _install_stiction_plant(self, bus, arm, start, prev_sent, *, frozen_axes=()):
+        # 按 213912 Startup lift 与流式末拍实测拟合：重力静差 + 静摩擦死区 + 两拍通信/执行延迟。
+        droop = np.array([0.18, 3.95, 2.38, -0.17, 0.09])
+        stiction = np.array([0.20, 0.25, 0.25, 0.20, 0.20])
+        actual_q = start.copy()
+        cmd_history = [prev_sent.copy(), prev_sent.copy()]
+
+        def write(register, values, **kwargs):
+            EncoderBus.sync_write(bus, register, values, **kwargs)
+            if register != "Goal_Position" or not any(m in values for m in JOINTS):
+                return
+            sent_q = arm._decode({m: bus.goal[m] for m in JOINTS})[:5]
+            cmd_history.append(sent_q.copy())
+            eff = cmd_history[-3]
+            eq = eff + droop
+            for idx, name in enumerate(JOINTS):
+                if idx not in frozen_axes:
+                    delta = eq[idx] - actual_q[idx]
+                    if abs(delta) > stiction[idx]:
+                        target_deg = eq[idx] - np.sign(delta) * stiction[idx]
+                        actual_q[idx] += 0.6 * (target_deg - actual_q[idx])
+                tick_val = round(actual_q[idx] / bus.degrees_per_tick + bus._zero(idx))
+                bus.position[name] = tick_val
+                actual_q[idx] = float(arm._decode({name: tick_val})[0])
+
+        for idx, name in enumerate(JOINTS):
+            bus.goal[name] = round(prev_sent[idx] / bus.degrees_per_tick + bus._zero(idx))
+        bus.sync_write = write
+
+    def test_213912_stiction_shoulder_lifts_cleanly_with_preload_headroom(self):
+        start, prev_sent, tcp, path, bus, arm, events = self._setup_213912_plunge()
+        raw_pairs = []
+        self._install_stiction_plant(bus, arm, start, prev_sent)
+        orig_write = bus.sync_write
+
+        def recording_write(register, values, **kwargs):
+            if register == "Goal_Position" and all(m in values for m in JOINTS):
+                pre_act = arm._decode({m: bus.position[m] for m in JOINTS})[:5]
+                raw_cmd = arm._decode({m: values[m] for m in JOINTS})[:5]
+                raw_pairs.append((pre_act, raw_cmd))
+            return orig_write(register, values, **kwargs)
+
+        bus.sync_write = recording_write
+        arm.move_smooth_to(path[-1], None, self.kin.bounds, fine=True,
+                           via_deg=path[:-1], plunge_xy_mm=tcp[:2])
+        moves = [e for e in events if e["event"] == "smooth_moving"]
+        self.assertEqual(events[-1]["event"], "smooth_done")
+        self.assertEqual(sum(1 for e in moves if e["plunge_paused"]), 0)
+        self.assertLess(max(e["plunge_xy_error_mm"] for e in moves), 1.5)
+        self.assertLess(max(abs(e["plunge_z_error_mm"]) for e in moves), 2.0)
+        actual = arm.motor_snapshot()[0][:5]
+        # 肩轴突破 -4.13° 静摩擦并跟随路径上抬，不再卡死在 24.04°。
+        self.assertLess(actual[1], 23.2)
+        self.assertGreater(len(raw_pairs), len(moves))  # 覆盖运动与到位微调全部原始 tick 写入。
+        for act, snt in raw_pairs:
+            self.assertLessEqual(np.max(snt - act), servo_bus.PRELOAD_GOAL_TOL_DEG + 1e-8)
+            self.assertLessEqual(np.max(act - snt), servo_bus.PLUNGE_PRELOAD_TOL_DEG + 1e-8)
+            self.assertLessEqual(np.max(abs(act[[0, 3, 4]] - snt[[0, 3, 4]])),
+                                 servo_bus.PRELOAD_GOAL_TOL_DEG + 1e-8)
+        self.assertTrue(arm._hold_settled_preload(actual, actual, self.kin.bounds, None))
+
+    def test_213912_completely_frozen_shoulder_compensates_and_settles_without_deadlock(self):
+        start, prev_sent, tcp, path, bus, arm, events = self._setup_213912_plunge()
+        self._install_stiction_plant(bus, arm, start, prev_sent, frozen_axes=(1,))
+        arm.move_smooth_to(path[-1], None, self.kin.bounds, fine=True,
+                           via_deg=path[:-1], plunge_xy_mm=tcp[:2])
+        moves = [e for e in events if e["event"] == "smooth_moving"]
+        self.assertEqual(events[-1]["event"], "smooth_done")
+        self.assertLess(max(e["plunge_xy_error_mm"] for e in moves), 2.0)
+        self.assertLess(max(abs(e["plunge_z_error_mm"]) for e in moves), servo_bus.PLUNGE_Z_TOL_MM)
+        actual = arm.motor_snapshot()[0][:5]
+        self.assertAlmostEqual(actual[1], start[1], delta=0.1)
+        tcp_end = self.kin.forward_tcp(actual)[:3, 3]
+        tcp_tgt = self.kin.forward_tcp(path[-1])[:3, 3]
+        self.assertLess(float(np.linalg.norm(tcp_end[:2] - tcp[:2])), 1.5)
+        self.assertLess(abs(tcp_end[2] - tcp_tgt[2]), 1.5)
+        tilt_end = float(np.rad2deg(self.kin.tilt_and_jacobian(actual)[0]))
+        tilt_tgt = float(np.rad2deg(self.kin.tilt_and_jacobian(path[-1])[0]))
+        self.assertLessEqual(abs(tilt_end - tilt_tgt), self.kin.tilt_tol_deg)
+        self.assertTrue(arm._hold_settled_preload(actual, actual, self.kin.bounds, None))
+        # 紧随闭爪后的抬升无缝续接本次 >3.5° 预紧起点，并在结束后恢复默认 3.5° 门限。
+        settled_sent = arm._last_settled_goal[0].copy()
+        bus.sync_write = lambda reg, vals, **kw: EncoderBus.sync_write(bus, reg, vals, **kw)
+        lift_target = actual + np.array([0., -4., -4., 0., 0.])
+        arm.move_smooth_to(lift_target, None, self.kin.bounds, fine=True, z_dir="up")
+        lift_starts = [e for e in events if e["event"] == "smooth_start"]
+        np.testing.assert_allclose(lift_starts[-1]["origin"][:5], settled_sent, atol=0.05)
+        self.assertEqual(arm._last_settled_tol_deg, servo_bus.PRELOAD_GOAL_TOL_DEG)
+        self.assertIsNone(arm._last_settled_preload_bounds)
+
+    def test_213912_double_stall_and_all_stalled_freeze_with_bounded_preload(self):
+        for frozen_axes in ((1, 2), (0, 1, 2, 3, 4)):
+            with self.subTest(frozen_axes=frozen_axes):
+                start, prev_sent, tcp, path, bus, arm, events = self._setup_213912_plunge()
+                raw_pairs = []
+                self._install_stiction_plant(bus, arm, start, prev_sent, frozen_axes=frozen_axes)
+                orig_write = bus.sync_write
+
+                def recording_write(register, values, **kwargs):
+                    if register == "Goal_Position" and all(m in values for m in JOINTS):
+                        pre_act = arm._decode({m: bus.position[m] for m in JOINTS})[:5]
+                        raw_cmd = arm._decode({m: values[m] for m in JOINTS})[:5]
+                        raw_pairs.append((pre_act, raw_cmd))
+                    return orig_write(register, values, **kwargs)
+
+                bus.sync_write = recording_write
+                with self.assertRaisesRegex(RuntimeError, "failed to recover"):
+                    arm.move_smooth_to(path[-1], None, self.kin.bounds, fine=True,
+                                       via_deg=path[:-1], plunge_xy_mm=tcp[:2])
+                moves = [e for e in events if e["event"] == "smooth_moving"]
+                self.assertTrue(moves[-1]["plunge_paused"])
+                self.assertEqual(events[-1]["event"], "freeze")
+                # 排除最后一条 freeze 保持指令，检查所有下探写入的原始解码 tick。
+                for act, snt in raw_pairs[:-1]:
+                    self.assertLessEqual(np.max(snt - act), servo_bus.PRELOAD_GOAL_TOL_DEG + 1e-8)
+                    self.assertLessEqual(np.max(act - snt), servo_bus.PLUNGE_PRELOAD_TOL_DEG + 1e-8)
+                    self.assertLessEqual(np.max(abs(act[[0, 3, 4]] - snt[[0, 3, 4]])),
+                                         servo_bus.PRELOAD_GOAL_TOL_DEG + 1e-8)
+
+    def test_saturated_shoulder_still_pauses_on_roll_or_excessive_tilt_divergence(self):
+        ref = self.path[3]
+        neg_lim = np.array([3.45, 4.8, 3.45, 3.45, 3.45])
+        pos_lim = np.full(5, 3.45)
+        sent = ref - np.array([0., 4.8, 0., 0., 0.])
+        # F5 偏航滞后 >= 2° 时即便肩轴饱和且 XYZ 正确也必须暂停并超时。
+        fb = servo_bus._PlungeFeedback(self.kin, self.tcp[:2], 5., ref, sent, neg_lim, pos_limit=pos_lim)
+        actual_roll = ref + np.array([0., 0.5, -0.8, 0.6, -2.2])
+        # 微调至 XYZ 接近 ref，仅保留 F5 偏航偏差。
+        for _ in range(8):
+            _, tcp_a, _, jac, _, _ = self.kin.task_geometry(actual_roll)
+            jm = jac * (1000. * np.pi / 180.)
+            jm[:, [1, 4]] = 0.
+            actual_roll += np.linalg.lstsq(jm, self.kin.forward_tcp(ref)[:3, 3] - tcp_a, rcond=None)[0]
+        paused, _, _, _ = fb.update(ref, actual_roll, 0.0)
+        self.assertTrue(paused)
+        self.assertTrue(fb.saturated)
+        with self.assertRaisesRegex(RuntimeError, "failed to recover"):
+            fb.update(ref, actual_roll, 1.05)
+
+        # 肩轴大幅落后导致代偿俯角超出 tilt_tol_deg（3.5°）时必须暂停。
+        fb2 = servo_bus._PlungeFeedback(self.kin, self.tcp[:2], 5., ref, sent, neg_lim, pos_limit=pos_lim)
+        actual_tilt = ref.copy()
+        actual_tilt[1] += 6.0
+        for _ in range(15):
+            _, tcp_a, _, jac, _, _ = self.kin.task_geometry(actual_tilt)
+            jm = jac * (1000. * np.pi / 180.)
+            jm[:, [1, 4]] = 0.
+            actual_tilt += np.linalg.lstsq(jm, self.kin.forward_tcp(ref)[:3, 3] - tcp_a, rcond=None)[0]
+        tilt_diff = abs(float(np.rad2deg(
+            self.kin.tilt_and_jacobian(actual_tilt)[0] - self.kin.tilt_and_jacobian(ref)[0]
+        )))
+        self.assertGreater(tilt_diff, self.kin.tilt_tol_deg)
+        paused2, _, err2, dz2 = fb2.update(ref, actual_tilt, 0.0)
+        self.assertLess(err2, 1.0)
+        self.assertLess(abs(dz2), 1.0)
+        self.assertTrue(paused2)
+
+    def test_raw_tick_directional_envelope_hysteresis_and_handoff_bounds(self):
+        # 1) 反馈突跳测试：a) +15 tick 突跳后次拍必须在 0.55° 步长内拉回 <=4.85°（绝不写出 5.27°）；
+        #                  b) +20 tick 突跳导致连续步长与预紧包络无交集时必须拒绝写入并立即冻结。
+        start, prev_sent, tcp, path, bus, arm, events = self._setup_213912_plunge()
+        raw_cmds = []
+        orig_write = bus.sync_write
+        base_j2 = round(start[1] / bus.degrees_per_tick + bus._zero(1))
+
+        def jump_write(register, values, **kwargs):
+            if register == "Goal_Position" and all(m in values for m in JOINTS):
+                act_before = arm._decode({m: bus.position[m] for m in JOINTS})[:5]
+                cmd_deg = arm._decode({m: values[m] for m in JOINTS})[:5]
+                raw_cmds.append((act_before, cmd_deg))
+                orig_write(register, values, **kwargs)
+                if len(raw_cmds) == 1:
+                    # 3.95° + 1.32° = 5.27°：可在一拍 0.55° 内拉回 4.85° 包络，严禁写出 >5°。
+                    bus.position[JOINTS[1]] = base_j2 + 15
+                elif len(raw_cmds) == 2:
+                    # 再叠加 +15 tick（总计 +2.64°），连续步长与包络无交集 -> 必须冻结。
+                    bus.position[JOINTS[1]] = base_j2 + 30
+                return
+            orig_write(register, values, **kwargs)
+
+        bus.sync_write = jump_write
+        with self.assertRaisesRegex(RuntimeError, "directional plunge preload envelope"):
+            arm.move_smooth_to(path[-1], None, self.kin.bounds, fine=True,
+                               via_deg=path[:-1], plunge_xy_mm=tcp[:2])
+        self.assertEqual(events[-1]["event"], "freeze")
+        self.assertGreaterEqual(len(raw_cmds), 3)  # 第 1、2 拍正常写入 + 最后一拍 freeze
+        for act, cmd in raw_cmds[:-1]:
+            self.assertLessEqual(np.max(act - cmd), servo_bus.PLUNGE_PRELOAD_TOL_DEG + 1e-8)
+
+        # 2) 非重力轴正向（下压）初始预紧不得放宽 3.5° 下压硬上限。
+        start2, _, tcp2, path2, bus2, arm2, _ = self._setup_213912_plunge()
+        bad_pos_sent = start2.copy()
+        bad_pos_sent[3] += 45 * bus2.degrees_per_tick  # +3.956° 正向 J4 预紧
+        arm2._last_sent_q = bad_pos_sent
+        first_written = []
+        orig_write2 = bus2.sync_write
+
+        def check_first_write(register, values, **kwargs):
+            if register == "Goal_Position" and all(m in values for m in JOINTS) and not first_written:
+                act_before = arm2._decode({m: bus2.position[m] for m in JOINTS})[:5]
+                cmd_deg = arm2._decode({m: values[m] for m in JOINTS})[:5]
+                first_written.append((act_before, cmd_deg))
+            orig_write2(register, values, **kwargs)
+
+        bus2.sync_write = check_first_write
+        with self.assertRaises(servo_bus.MotionCanceled):
+            arm2.move_smooth_to(path2[-1], None, self.kin.bounds, fine=True,
+                                via_deg=path2[:-1], plunge_xy_mm=tcp2[:2],
+                                check_cancel=lambda: bool(first_written))
+        self.assertEqual(len(first_written), 1)
+        self.assertLessEqual(first_written[0][1][3] - first_written[0][0][3],
+                             servo_bus.PRELOAD_GOAL_TOL_DEG + 1e-8)
+
+        # 3) 饱和态迟滞：J2 在边界附近 ±1 tick 抖动不得反复翻转 pause 或剧烈跳变 J4 补偿。
+        ref = path[3]
+        neg_lim = np.array([3.456, 4.80, 3.456, 3.456, 3.456])
+        pos_lim = np.full(5, 3.456)
+        q_sat = ref.copy()
+        q_sat[1] += 1.6
+        for _ in range(12):
+            _, tcp_s, _, jac_s, _, _ = self.kin.task_geometry(q_sat)
+            jm = jac_s * (1000. * np.pi / 180.)
+            jm[:, 1] = 0.
+            q_sat += np.linalg.lstsq(jm, self.kin.forward_tcp(ref)[:3, 3] - tcp_s, rcond=None)[0]
+        sent_edge = q_sat.copy()
+        sent_edge[1] -= 4.80  # 刚好贴在饱和边界
+        fb = servo_bus._PlungeFeedback(self.kin, tcp[:2], 5., ref, sent_edge, neg_lim, pos_limit=pos_lim)
+        # 首次进入饱和
+        p0, c0, _, _ = fb.update(ref, q_sat, 0.0)
+        self.assertTrue(fb.saturated)
+        self.assertFalse(p0)
+        prev_c4 = c0[3]
+        for k in range(1, 7):
+            dithered = q_sat.copy()
+            dithered[1] -= (k % 2) * bus.degrees_per_tick  # 1 tick 抖动
+            pk, ck, _, _ = fb.update(ref, dithered, 0.025 * k)
+            self.assertTrue(fb.saturated)
+            self.assertFalse(pk)
+            self.assertLess(abs(ck[3] - prev_c4), 0.25)
+            prev_c4 = ck[3]
+
+        # 4) 分轴分方向交接边界：J2 向上 -4.4° 保留放行，但 J4 漂移至 3.69°（>3.5°）必须拒绝！
+        start3, prev3, tcp3, path3, bus3, arm3, _ = self._setup_213912_plunge()
+        self._install_stiction_plant(bus3, arm3, start3, prev3)
+        arm3.move_smooth_to(path3[-1], None, self.kin.bounds, fine=True,
+                            via_deg=path3[:-1], plunge_xy_mm=tcp3[:2])
+        settled_sent, settled_act = arm3._last_settled_goal
+        # 构造一次合法的 J2 向上预紧与超限的 J4 偏移（3.69° > 3.5°）
+        drifted_sent = settled_act.copy()
+        drifted_sent[1] -= 4.40
+        drifted_sent[3] += 3.69
+        arm3._last_settled_goal = (drifted_sent, settled_act.copy())
+        for idx, name in enumerate(JOINTS):
+            bus3.goal[name] = round(drifted_sent[idx] / bus3.degrees_per_tick + bus3._zero(idx))
+        self.assertIsNone(arm3._preload_origin(
+            arm3._last_settled_goal, settled_act, self.kin.bounds,
+            goal_tol_deg=arm3._last_settled_tol_deg,
+            preload_bounds=arm3._last_settled_preload_bounds,
+        ))
+        self.assertFalse(arm3._hold_settled_preload(settled_act, settled_act, self.kin.bounds, None))
+        # J4 回到 3.40° 以内、仅 J2 向上 -4.40° 时恢复放行。
+        legal_sent = settled_act.copy()
+        legal_sent[1] -= 4.40
+        legal_sent[3] += 3.40
+        arm3._last_settled_goal = (legal_sent, settled_act.copy())
+        for idx, name in enumerate(JOINTS):
+            bus3.goal[name] = round(legal_sent[idx] / bus3.degrees_per_tick + bus3._zero(idx))
+        self.assertTrue(arm3._hold_settled_preload(settled_act, settled_act, self.kin.bounds, None))
+
+        # 5) 到位微调量化器过滤：请求贴近 3.5° 边界时，备选 tick 若解码超出 3.5° 也必须被拒。
+        start4, _, tcp4, path4, bus4, arm4, _ = self._setup_213912_plunge()
+        arm4._last_sent_q = None
+        raw_settle = []
+        target_end = path4[-1]
+        end_ticks = {m: round(target_end[i] / bus4.degrees_per_tick + bus4._zero(i))
+                     for i, m in enumerate(JOINTS)}
+        orig_write4 = bus4.sync_write
+        in_settle = [False]
+
+        def settle_probe_write(register, values, **kwargs):
+            if register == "Goal_Position" and all(m in values for m in JOINTS):
+                act_before = arm4._decode({m: bus4.position[m] for m in JOINTS})[:5]
+                cmd_deg = arm4._decode({m: values[m] for m in JOINTS})[:5]
+                if in_settle[0]:
+                    raw_settle.append((act_before, cmd_deg))
+                orig_write4(register, values, **kwargs)
+                if in_settle[0]:
+                    bus4.position[JOINTS[3]] = end_ticks[JOINTS[3]] - 16
+                return
+            orig_write4(register, values, **kwargs)
+
+        def mark_settle():
+            if any(e.get("event") == "smooth_moving" and e.get("step") == events4[0]["steps"] for e in events4):
+                in_settle[0] = True
+                # 冻结 J4 比目标偏低 1.41°（>1.2° 到位容差，但在 5 mm XY 走廊内），逼迫微调顶满 3.5° 上限。
+                bus4.position[JOINTS[3]] = end_ticks[JOINTS[3]] - 16
+            return False
+
+        events4 = []
+        arm4._motion_logger = events4.append
+        bus4.sync_write = settle_probe_write
+        with self.assertRaisesRegex(RuntimeError, "failed to settle"):
+            arm4.move_smooth_to(target_end, None, self.kin.bounds, fine=True,
+                                via_deg=path4[:-1], plunge_xy_mm=tcp4[:2], check_cancel=mark_settle)
+        self.assertGreater(len(raw_settle), 0)
+        for act, cmd in raw_settle[:-1]:
+            self.assertLessEqual(np.max(cmd - act), servo_bus.PRELOAD_GOAL_TOL_DEG + 1e-8)
+            self.assertLessEqual(np.max(act - cmd), servo_bus.PRELOAD_GOAL_TOL_DEG + 1e-8)
+        # 显式验证备选 tick 若解码为 3.516°（>3.5°）时被量化器 goal_bounds 拦截。
+        act4 = arm4.motor_snapshot()[0][:5]
+        pre_low = np.maximum(self.kin.bounds[0], act4 - servo_bus.PRELOAD_GOAL_TOL_DEG)
+        pre_high = np.minimum(self.kin.bounds[1], act4 + servo_bus.PRELOAD_GOAL_TOL_DEG)
+        req4 = act4.copy()
+        req4[3] += 3.456044
+        ref4 = req4.copy()
+        ref4[3] -= 0.2
+        with self.assertRaisesRegex(ValueError, "No adjacent tick"):
+            arm4._quantized_goal(
+                req4, None, act4, self.kin.bounds, ref4, 0.55, 9.0,
+                step_guard=lambda a, d: (_ for _ in ()).throw(ValueError("force alt")) if d[3] < act4[3] + 3.47 else None,
+                goal_bounds=(pre_low, pre_high),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

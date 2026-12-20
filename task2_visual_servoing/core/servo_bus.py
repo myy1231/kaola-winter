@@ -25,6 +25,9 @@ PRELOAD_GOAL_TOL_DEG = 3.5
 PLUNGE_Z_TOL_MM = 3.0
 STREAM_FEEDBACK_LIMIT_DEG = 4.5
 PLUNGE_PRELOAD_TOL_DEG = STREAM_FEEDBACK_LIMIT_DEG + 0.5
+PLUNGE_PRELOAD_HEADROOM_DEG = 0.85
+PLUNGE_SAT_HYSTERESIS_DEG = 0.25
+PLUNGE_SAT_RELEASE_LAG_DEG = 0.15
 ARM_STEP_CEILING_DEG = 0.85
 _GRAVITY_FF_REF_NM = (0.445, 0.352)
 # 致命错误或取消后的软急停：先降低五轴舵机加速度再冻结，避免载重臂被硬刹车而抖动。
@@ -89,16 +92,24 @@ class _PlungeFeedback:
     """M2.1 张爪下探。物理路径从实测起步，上次指令只用于预紧和连续限步。"""
 
     def __init__(self, kin: SO101Kinematics, xy_mm: np.ndarray, limit_mm: float,
-                 start: np.ndarray, sent: np.ndarray, correction_limit: float):
+                 start: np.ndarray, sent: np.ndarray, correction_limit: float | np.ndarray,
+                 *, pos_limit: float | np.ndarray | None = None):
         self.kin = kin
         self.xy = np.asarray(xy_mm, dtype=float)
         if (self.xy.shape != (2,) or not np.isfinite(self.xy).all()
                 or not np.isfinite(limit_mm) or limit_mm <= 0):
             raise ValueError("Expected finite plunge XY and positive alignment limit")
         self.limit_mm = limit_mm
-        self.limit_deg = correction_limit
-        self.bias = np.clip(sent - start, -self.limit_deg, self.limit_deg)
+        neg = np.broadcast_to(np.asarray(correction_limit, dtype=float), (5,)).copy()
+        pos = neg.copy() if pos_limit is None else np.broadcast_to(np.asarray(pos_limit, dtype=float), (5,)).copy()
+        if not (np.isfinite(neg).all() and np.isfinite(pos).all() and np.all(neg >= 0.) and np.all(pos >= 0.)):
+            raise ValueError("Plunge preload limits must be finite and non-negative")
+        self.neg_limit = neg
+        self.pos_limit = pos
+        self.limit_deg = float(np.max(np.maximum(neg, pos)))
+        self.bias = np.clip(sent - start, -self.neg_limit, self.pos_limit)
         self.pause_since = None
+        self.saturated = False
 
     def check_xy(self, tcp: np.ndarray) -> float:
         error = float(np.linalg.norm(self.xy - tcp[:2]))
@@ -108,12 +119,49 @@ class _PlungeFeedback:
 
     def update(self, previous: np.ndarray, actual: np.ndarray, now: float) -> tuple[bool, np.ndarray, float, float]:
         """返回暂停标记、五轴补偿（deg）、横偏和相对上一参考点的有符号高度差（mm）。"""
-        _, tcp, _, jacobian, _, _ = self.kin.task_geometry(actual)
+        _, tcp, _, jacobian, tilt_rad, _ = self.kin.task_geometry(actual)
         error = self.check_xy(tcp)
         lag = previous - actual
         lag_z = tcp[2] - self.kin.forward_tcp(previous)[2, 3]
+        jac = jacobian * (1000. * np.pi / 180.)
+
+        # 肩轴上抬预紧已触顶（或本拍即将触顶）且仍落后时，去掉肩轴列，
+        # 由剩余四轴在任务空间同时纠正 XY 与高度，避免与原始关节角滞后判据死锁；
+        # 退出饱和加迟滞带宽，避免 1–2 tick 编码器抖动反复切换模式和跳变补偿。
+        enter_sat = bool(
+            lag[1] < 0. and (self.bias[1] <= -self.neg_limit[1] + 1e-9
+                             or lag[1] + self.bias[1] <= -self.neg_limit[1] + 1e-9)
+        )
+        stay_sat = bool(
+            self.saturated
+            and lag[1] < -PLUNGE_SAT_RELEASE_LAG_DEG
+            and (self.bias[1] <= -self.neg_limit[1] + PLUNGE_SAT_HYSTERESIS_DEG
+                 or lag[1] + self.bias[1] <= -self.neg_limit[1] + PLUNGE_SAT_HYSTERESIS_DEG)
+        )
+        saturated = enter_sat or stay_sat
+        shoulder_corr = 0.
+        if not saturated:
+            delta = np.r_[self.xy - tcp[:2], -lag_z if lag_z < 0. else 0.]
+            correction = jac.T @ np.linalg.solve(jac @ jac.T + .5**2 * np.eye(3), delta)
+            if lag[1] < 0. and lag[1] + self.bias[1] + .5 * correction[1] <= -self.neg_limit[1] + 1e-9:
+                saturated = True
+                shoulder_corr = float(correction[1])
+        self.saturated = saturated
+        if saturated:
+            jac_sat = jac.copy()
+            jac_sat[:, 1] = 0.
+            delta = np.r_[self.xy - tcp[:2], -lag_z]
+            correction = jac_sat.T @ np.linalg.solve(jac_sat @ jac_sat.T + .5**2 * np.eye(3), delta)
+            prev_tilt_rad = self.kin.tilt_and_jacobian(previous)[0]
+            tilt_err_deg = abs(float(np.rad2deg(tilt_rad - prev_tilt_rad)))
+            # 肩轴饱和由肘腕代偿高度时，用俯角容差替代 J2-J4 原始关节滞后，J1/J5 仍严守 2°。
+            joint_pause = (abs(lag[0]) >= 2. or abs(lag[4]) >= 2.
+                           or tilt_err_deg >= self.kin.tilt_tol_deg)
+        else:
+            joint_pause = float(np.max(abs(lag))) >= 2.
+
         # 实测偏高和偏低都要停在上个路径点纠偏，不能让手臂在提前下沉时继续下探。
-        pause = error >= .6 * self.limit_mm or abs(lag_z) >= PLUNGE_Z_TOL_MM or np.max(abs(lag)) >= 2.
+        pause = error >= .6 * self.limit_mm or abs(lag_z) >= PLUNGE_Z_TOL_MM or joint_pause
         if not pause:
             self.pause_since = None
         elif self.pause_since is None:
@@ -121,18 +169,30 @@ class _PlungeFeedback:
         elif now - self.pause_since >= 1.:
             raise RuntimeError("Plunge feedback failed to recover within 1 s")
 
-        # 肩轴的上抬预紧已达上限时，不能继续假设肩轴会消掉高度偏差。
-        # 用剩余四轴的 mm/deg 雅可比同时纠正 XY 和相对上一参考点的高度。
-        saturated = self.bias[1] <= -self.limit_deg and lag[1] < 0.
-        jac = jacobian * (1000. * np.pi / 180.)
         if saturated:
-            jac[:, 1] = 0.
-        delta = np.r_[self.xy - tcp[:2], -lag_z if saturated else 0.]
-        correction = jac.T @ np.linalg.solve(jac @ jac.T + .5**2 * np.eye(3), delta)
-        # 受限时只积分可实现的修正，避免用关节误差抵消肘腕为保高度做的调整。
-        increment = np.clip(.08 * (correction if saturated else lag), -.1, .1)
-        self.bias = np.clip(self.bias + increment, -self.limit_deg, self.limit_deg)
-        return bool(pause), np.clip(self.bias + .5 * correction, -self.limit_deg, self.limit_deg), error, float(lag_z)
+            # 代偿轴按相对实测位置的物理预紧限幅，防止肘轴既要代偿高度又要扛重力时提前削顶；
+            # 肩轴保持在向上饱和侧避免来回抖动，若肘轴也同向饱和则停止其余轴单边积分。
+            low = -lag - self.neg_limit
+            high = -lag + self.pos_limit
+            low[1], high[1] = -self.neg_limit[1], self.pos_limit[1]
+            elbow_sat = ((self.bias[2] <= low[2] + 1e-9 and correction[2] < 0.)
+                         or (self.bias[2] >= high[2] - 1e-9 and correction[2] > 0.))
+            if elbow_sat:
+                increment = np.zeros(5, dtype=float)
+                correction = np.zeros(5, dtype=float)
+            else:
+                increment = np.clip(.08 * correction, -.1, .1)
+            increment[1] = np.clip(.08 * lag[1] + .15 * shoulder_corr, -.1, 0.)
+            self.bias = np.clip(self.bias + increment, low, high)
+            compensation = np.clip(self.bias + .5 * correction, low, high)
+            compensation[1] = np.clip(min(compensation[1], -lag[1] - self.neg_limit[1]),
+                                      -self.neg_limit[1], self.pos_limit[1])
+        else:
+            # 提前下沉（lag_z < 0）时并入雅可比上抬修正，更快突破肩轴静摩擦并防高度掉深。
+            increment = np.clip(.08 * lag + (.15 * correction if lag_z < 0. else 0.), -.1, .1)
+            self.bias = np.clip(self.bias + increment, -self.neg_limit, self.pos_limit)
+            compensation = np.clip(self.bias + .5 * correction, -self.neg_limit, self.pos_limit)
+        return bool(pause), compensation, error, float(lag_z)
 
 
 class SO101ServoBus:
@@ -152,6 +212,7 @@ class SO101ServoBus:
         # (最后发送的五轴指令, 稳定时五轴实测)，仅供相邻运动续接重力预紧；任何冻结或流式写入都会清空。
         self._last_settled_goal: tuple[np.ndarray, np.ndarray] | None = None
         self._last_settled_tol_deg: float = PRELOAD_GOAL_TOL_DEG
+        self._last_settled_preload_bounds: tuple[np.ndarray, np.ndarray] | None = None
         self._configured_acceleration: int | None = None
         self._brake_applied = False
 
@@ -195,6 +256,7 @@ class SO101ServoBus:
         self._last_sent_gripper = None
         self._last_settled_goal = None
         self._last_settled_tol_deg = PRELOAD_GOAL_TOL_DEG
+        self._last_settled_preload_bounds = None
         self._brake_applied = False
         from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
@@ -376,6 +438,7 @@ class SO101ServoBus:
         """低位空爪仅续接已上力矩且静稳的位置指令。返回原五轴目标（deg）与首写前复核回调。"""
         self._last_settled_goal = None
         self._last_settled_tol_deg = PRELOAD_GOAL_TOL_DEG
+        self._last_settled_preload_bounds = None
         self.check_servo_health()
         if any(self.bus.read("Torque_Enable", m, normalize=False) != 1
                or self.bus.read("Operating_Mode", m, normalize=False) != 0 for m in MOTORS):
@@ -729,6 +792,7 @@ class SO101ServoBus:
         self.bus.sync_write("Goal_Position", ticks, normalize=False)
         self._last_settled_goal = None
         self._last_settled_tol_deg = PRELOAD_GOAL_TOL_DEG
+        self._last_settled_preload_bounds = None
         self._last_sent_q = result.copy()
         self._log_motion("stream", actual=measured, target=target, sent=result)
         if "gripper" in ticks:
@@ -752,13 +816,15 @@ class SO101ServoBus:
         低位单肩起身只在 shoulder_lift_start 首写核验通过后接管目标，此前拒绝时不改写原预紧。
         """
         context = f"Smooth move [{label}]" if label else "Smooth move"
-        stream_prev, settled, settled_tol = self._last_sent_q, self._last_settled_goal, self._last_settled_tol_deg
+        stream_prev, settled = self._last_sent_q, self._last_settled_goal
+        settled_tol, settled_bounds = self._last_settled_tol_deg, self._last_settled_preload_bounds
         shoulder_only = shoulder_lift_start is not None
         if shoulder_only and (stream_prev is not None or gripper_opening is not None or via_deg
                               or z_dir is not None or plunge_xy_mm is not None):
             raise ValueError("Shoulder lift requires a stationary arm and a single shoulder-only target")
         self._last_sent_q = self._last_sent_gripper = self._last_settled_goal = None
         self._last_settled_tol_deg = PRELOAD_GOAL_TOL_DEG
+        self._last_settled_preload_bounds = None
         try:
             if not shoulder_only:
                 self._restore_acceleration()
@@ -794,7 +860,8 @@ class SO101ServoBus:
                     step_guard(a[:5], b[:5])
 
         origin = start
-        preload = self._preload_origin(settled, start[:5], bounds, goal_tol_deg=settled_tol)
+        preload = self._preload_origin(settled, start[:5], bounds, goal_tol_deg=settled_tol,
+                                       preload_bounds=settled_bounds)
         in_place_gripper = (
             gripper_opening is not None
             and not via_deg
@@ -901,19 +968,34 @@ class SO101ServoBus:
         try:
             plunge = None
             plunge_tol_deg = PRELOAD_GOAL_TOL_DEG
+            plunge_neg_tol = np.full(5, PRELOAD_GOAL_TOL_DEG, dtype=float)
+            plunge_pos_tol = np.full(5, PRELOAD_GOAL_TOL_DEG, dtype=float)
             if plunge_xy_mm is not None:
                 if in_place_gripper or z_dir is not None:
                     raise ValueError("Plunge feedback requires a bare arm path without gravity feedforward")
                 if origin is not start:
                     check_path(start)
                     origin = start
-                # 流式缓降在远伸位可能携带高达 4.0° 的合法重力静差预紧（<=4.5°）。
-                # 精确承接起始预紧上限：既防止首拍削顶引发动态重力塌肩，又在肩轴受阻滞后时首拍立即触发肘腕保高。
-                initial_preload = float(np.max(abs(sent - start[:5])))
-                plunge_tol_deg = min(PLUNGE_PRELOAD_TOL_DEG,
-                                     max(correction_limit, initial_preload + quantization / 2))
-                plunge = _PlungeFeedback(self.kin, plunge_xy_mm, self.cfg["state_machine"]["max_descent_error_mm"],
-                                         start[:5], sent, max(0., plunge_tol_deg - quantization / 2))
+                # 流式缓降在远伸位可能携带约 4.0° 的静态重力预紧，向上突破静摩擦还需额外余量。
+                # 仅对承担臂重的肩/肘轴（J2/J3）的向上预紧方向（sent < start）放宽至 PLUNGE_PRELOAD_TOL_DEG，
+                # 其余轴及全部下压方向（sent > start）严守 correction_limit。
+                init_preload = sent - start[:5]
+                plunge_neg_tol = np.full(5, correction_limit, dtype=float)
+                plunge_pos_tol = np.full(5, correction_limit, dtype=float)
+                for axis in (1, 2):
+                    if init_preload[axis] < 0.:
+                        plunge_neg_tol[axis] = min(
+                            PLUNGE_PRELOAD_TOL_DEG,
+                            max(correction_limit,
+                                -init_preload[axis] + PLUNGE_PRELOAD_HEADROOM_DEG + quantization / 2),
+                        )
+                plunge_tol_deg = float(np.max(np.maximum(plunge_neg_tol, plunge_pos_tol)))
+                plunge = _PlungeFeedback(
+                    self.kin, plunge_xy_mm, self.cfg["state_machine"]["max_descent_error_mm"],
+                    start[:5], sent,
+                    np.maximum(0., plunge_neg_tol - quantization / 2),
+                    pos_limit=np.maximum(0., plunge_pos_tol - quantization / 2),
+                )
             ff_arg = nominal_ff if np.any(nominal_ff) else None
             samples = list(minimum_jerk_samples(origin, target, limits, via=via, extra_arm_delta=ff_arg))
             total_steps = len(samples)
@@ -951,18 +1033,35 @@ class SO101ServoBus:
                     ff_scale = u ** 3 * (10.0 + u * (-15.0 + 6.0 * u))
                     compensation = ff_scale * nominal_ff
                 goal = intended + compensation
+                step_goal_bounds = hold_arm_bounds
                 if plunge is not None:
-                    # 按本次下探允许的预紧上限逐拍限幅，既兼容远伸流式约 4° 的起始预紧，又不在闭爪前突跳回实测。
-                    preload_margin = plunge.limit_deg
-                    goal = np.clip(goal, actual[:5] - preload_margin, actual[:5] + preload_margin)
-                corrected = np.clip(goal,
-                                    np.maximum(bounds[0], sent - margin), np.minimum(bounds[1], sent + margin))
+                    # 连续步长与分方向物理预紧包络取交集，并传入量化器过滤每一个解码 tick。
+                    pre_low = np.maximum(bounds[0], actual[:5] - plunge_neg_tol)
+                    pre_high = np.minimum(bounds[1], actual[:5] + plunge_pos_tol)
+                    inter_low = np.maximum(pre_low, sent - max_step)
+                    inter_high = np.minimum(pre_high, sent + max_step)
+                    if np.any(inter_low > inter_high + 1e-8):
+                        bad = int(np.argmax(inter_low - inter_high))
+                        raise RuntimeError(
+                            f"{context} feedback diverged outside directional plunge preload envelope on "
+                            f"{JOINTS[bad]} (actual={actual[bad]:.2f}°, sent={sent[bad]:.2f}°, "
+                            f"neg_tol={plunge_neg_tol[bad]:.2f}°, pos_tol={plunge_pos_tol[bad]:.2f}°)")
+                    tight_low = np.maximum(np.maximum(pre_low, actual[:5] - plunge.neg_limit), sent - margin)
+                    tight_high = np.minimum(np.minimum(pre_high, actual[:5] + plunge.pos_limit), sent + margin)
+                    use_tight = tight_low <= tight_high
+                    eff_low = np.where(use_tight, tight_low, inter_low)
+                    eff_high = np.where(use_tight, tight_high, inter_high)
+                    corrected = np.clip(goal, eff_low, eff_high)
+                    step_goal_bounds = (pre_low, pre_high)
+                else:
+                    corrected = np.clip(goal,
+                                        np.maximum(bounds[0], sent - margin), np.minimum(bounds[1], sent + margin))
                 candidates = (corrected, intended) if plunge is None else (corrected,)
                 for candidate in candidates:
                     try:
                         sent, ticks = self._quantized_goal(
                             candidate, grip, actual[:5], bounds, sent, max_step,
-                            SMOOTH_RELATIVE_LIMIT_DEG, step_guard=step_guard, goal_bounds=hold_arm_bounds)
+                            SMOOTH_RELATIVE_LIMIT_DEG, step_guard=step_guard, goal_bounds=step_goal_bounds)
                         break
                     except ValueError as err:
                         if plunge is None and candidate is corrected and not np.array_equal(corrected, intended):
@@ -1009,9 +1108,12 @@ class SO101ServoBus:
             stable_frames = 0
             trim_done = in_place_gripper
             unstable_in_tol_frames = 0
-            effective_trim_limit = plunge_tol_deg if plunge is not None else correction_limit
-            trim_bounds = (np.maximum(bounds[0], target_q - effective_trim_limit),
-                           np.minimum(bounds[1], target_q + effective_trim_limit))
+            if plunge is not None:
+                trim_bounds = (np.maximum(bounds[0], target_q - plunge_neg_tol),
+                               np.minimum(bounds[1], target_q + plunge_pos_tol))
+            else:
+                trim_bounds = (np.maximum(bounds[0], target_q - correction_limit),
+                               np.minimum(bounds[1], target_q + correction_limit))
             if shoulder_only:
                 trim_bounds = (np.maximum(trim_bounds[0], hold_arm_bounds[0]),
                                np.minimum(trim_bounds[1], hold_arm_bounds[1]))
@@ -1020,13 +1122,14 @@ class SO101ServoBus:
             deadline = settle_start + 2.5
             if plunge is not None:
                 target_z = self.kin.forward_tcp(target_q)[2, 3]
+                target_tilt_deg = float(np.rad2deg(self.kin.tilt_and_jacobian(target_q)[0]))
             while time.monotonic() < deadline:
                 if check_cancel is not None and check_cancel():
                     raise MotionCanceled("Guard canceled smooth-motion settling")
                 actual, _ = self.motor_snapshot()
                 if plunge is not None:
-                    tcp = self.kin.forward_tcp(actual[:5])[:3, 3]
-                    plunge.check_xy(tcp)
+                    _, tcp, _, jacobian, tilt_rad, _ = self.kin.task_geometry(actual[:5])
+                    xy_err = plunge.check_xy(tcp)
                 self.kin.check_step_safety(actual[:5], actual[:5], bounds=bounds)
                 if step_guard is not None:
                     step_guard(actual[:5], actual[:5])
@@ -1041,9 +1144,22 @@ class SO101ServoBus:
                 self._log_motion("smooth_settling", label=label, actual=actual, sent=sent, trim_steps=trim_steps)
                 err = target_q - actual[:5]
                 error = np.max(abs(err))
+                plunge_saturated = False
+                if plunge is not None:
+                    plunge_saturated = bool(
+                        err[1] < 0. and (plunge.saturated
+                                         or sent[1] <= actual[1] - plunge.neg_limit[1] + quantization)
+                    )
                 if shoulder_only:
                     # 保留全部反馈的到位检查，只允许肩轴参与纠偏。
                     err[fixed] = 0.
+                elif plunge_saturated:
+                    # 肩轴上抬预紧已饱和时，到位微调在任务空间保 XY/Z 和 F5 偏航，不反向压低肘腕。
+                    jac = jacobian * (1000. * np.pi / 180.)
+                    jac[:, 1] = 0.
+                    delta = np.r_[plunge.xy - tcp[:2], target_z - tcp[2]]
+                    cart_err = jac.T @ np.linalg.solve(jac @ jac.T + .5**2 * np.eye(3), delta)
+                    err = np.array([cart_err[0], 0., cart_err[2], cart_err[3], err[4]], dtype=float)
                 trim_error = np.max(abs(err))
                 opened = gripper_opening is None or abs(actual[-1] - gripper_opening) <= 2.0
                 stable = prev_actual is not None and np.max(abs(actual[:5]-prev_actual)) <= .20
@@ -1058,15 +1174,24 @@ class SO101ServoBus:
                     step_delta = np.where(abs(err) > trim_deadband,
                                           np.clip(trim_gain * err, -trim_step_cap, trim_step_cap), 0.0)
                     active_mask = step_delta != 0.0
-                    arm_low = np.where(active_mask, trim_bounds[0], np.minimum(trim_bounds[0], sent))
-                    arm_high = np.where(active_mask, trim_bounds[1], np.maximum(trim_bounds[1], sent))
+                    base_low, base_high = bounds if plunge_saturated else trim_bounds
+                    arm_low = np.where(active_mask, base_low, np.minimum(base_low, sent))
+                    arm_high = np.where(active_mask, base_high, np.maximum(base_high, sent))
                     low = np.maximum(arm_low, sent - margin)
                     high = np.minimum(arm_high, sent + margin)
                     if plunge is not None:
-                        low = np.maximum(low, np.where(active_mask, actual[:5] - plunge.limit_deg, np.minimum(actual[:5] - plunge.limit_deg, sent)))
-                        high = np.minimum(high, np.where(active_mask, actual[:5] + plunge.limit_deg, np.maximum(actual[:5] + plunge.limit_deg, sent)))
+                        pre_low = np.maximum(bounds[0], actual[:5] - plunge_neg_tol)
+                        pre_high = np.minimum(bounds[1], actual[:5] + plunge_pos_tol)
+                        arm_low = np.maximum(arm_low, pre_low)
+                        arm_high = np.minimum(arm_high, pre_high)
+                        low = np.maximum(arm_low, sent - margin)
+                        high = np.minimum(arm_high, sent + margin)
+                        low = np.maximum(low, np.where(active_mask, actual[:5] - plunge.neg_limit,
+                                                       np.minimum(actual[:5] - plunge.neg_limit, sent)))
+                        high = np.minimum(high, np.where(active_mask, actual[:5] + plunge.pos_limit,
+                                                         np.maximum(actual[:5] + plunge.pos_limit, sent)))
                     corrected = np.where(active_mask, np.clip(sent + step_delta, low, high), sent)
-                    if np.all(low <= high) and np.max(abs(corrected - sent)) >= quantization / 2:
+                    if np.all(arm_low <= arm_high) and np.all(low <= high) and np.max(abs(corrected - sent)) >= quantization / 2:
                         try:
                             next_sent, ticks = self._quantized_goal(
                                 corrected, None, actual[:5], bounds, sent, max_step,
@@ -1093,11 +1218,24 @@ class SO101ServoBus:
                     in_place_tol = max(tolerance, PRELOAD_GOAL_TOL_DEG)
                     arrived = (error <= in_place_tol
                                and np.max(abs(actual[:5] - sent)) <= in_place_tol)
+                elif plunge is not None:
+                    preload_ok = (np.all(actual[:5] - sent <= plunge_neg_tol + 1e-8)
+                                  and np.all(sent - actual[:5] <= plunge_pos_tol + 1e-8))
+                    z_ok = abs(tcp[2] - target_z) < PLUNGE_Z_TOL_MM
+                    if plunge_saturated:
+                        tilt_err = abs(float(np.rad2deg(tilt_rad)) - target_tilt_deg)
+                        arrived = (
+                            xy_err < .6 * plunge.limit_mm
+                            and z_ok
+                            and tilt_err <= self.kin.tilt_tol_deg
+                            and abs(target_q[0] - actual[0]) <= tolerance
+                            and abs(target_q[4] - actual[4]) <= tolerance
+                            and preload_ok
+                        )
+                    else:
+                        arrived = error <= tolerance and preload_ok and z_ok
                 else:
                     arrived = error <= tolerance
-                    if plunge is not None:
-                        arrived = (arrived and np.max(abs(diff)) <= plunge_tol_deg
-                                   and abs(tcp[2] - target_z) < PLUNGE_Z_TOL_MM)
                 trim_pending = not trim_done and trim_steps < max_trim_steps and trim_error > trim_deadband
                 if arrived and opened and trim_pending and not stable and not in_cooldown:
                     unstable_in_tol_frames += 1
@@ -1107,7 +1245,12 @@ class SO101ServoBus:
                 seen = seen + 1 if arrived and opened and not trim_pending else 0
                 if seen >= needed:
                     self._last_settled_goal = (sent.copy(), actual[:5].copy())
-                    self._last_settled_tol_deg = plunge_tol_deg if plunge is not None else PRELOAD_GOAL_TOL_DEG
+                    if plunge is not None:
+                        self._last_settled_tol_deg = plunge_tol_deg
+                        self._last_settled_preload_bounds = (plunge_neg_tol.copy(), plunge_pos_tol.copy())
+                    else:
+                        self._last_settled_tol_deg = PRELOAD_GOAL_TOL_DEG
+                        self._last_settled_preload_bounds = None
                     self._log_motion("smooth_done", label=label, actual=actual, sent=sent, trim_steps=trim_steps)
                     return
                 pace()
@@ -1120,19 +1263,29 @@ class SO101ServoBus:
         except BaseException as error:
             self._last_settled_goal = None
             self._last_settled_tol_deg = PRELOAD_GOAL_TOL_DEG
+            self._last_settled_preload_bounds = None
             if not shoulder_only or write_attempted:
                 self._freeze_after_error(bounds, error, preserve_gripper_goal=preserve_gripper_goal)
             raise
 
+    @staticmethod
+    def _within_preload_bounds(actual: np.ndarray, goal: np.ndarray, goal_tol_deg: float,
+                               preload_bounds: tuple[np.ndarray, np.ndarray] | None) -> bool:
+        if preload_bounds is None:
+            return bool(np.max(abs(actual - goal)) <= goal_tol_deg + 1e-8)
+        neg_tol, pos_tol = preload_bounds
+        return bool(np.all(actual - goal <= neg_tol + 1e-8) and np.all(goal - actual <= pos_tol + 1e-8))
+
     def _preload_origin(self, settled: tuple[np.ndarray, np.ndarray] | None, start: np.ndarray,
-                        bounds: Bounds, *, goal_tol_deg: float = PRELOAD_GOAL_TOL_DEG) -> np.ndarray | None:
+                        bounds: Bounds, *, goal_tol_deg: float = PRELOAD_GOAL_TOL_DEG,
+                        preload_bounds: tuple[np.ndarray, np.ndarray] | None = None) -> np.ndarray | None:
         """上一次稳定指令仍与当前实测一致时返回该五轴指令，否则返回 None。"""
         if settled is None:
             return None
         last_sent, last_actual = settled
         if (np.all(last_sent >= bounds[0]) and np.all(last_sent <= bounds[1])
                 and np.max(abs(start - last_actual)) <= PRELOAD_ACTUAL_TOL_DEG
-                and np.max(abs(start - last_sent)) <= goal_tol_deg):
+                and self._within_preload_bounds(start, last_sent, goal_tol_deg, preload_bounds)):
             return last_sent.copy()
         return None
 
@@ -1145,13 +1298,15 @@ class SO101ServoBus:
         """
         settled = self._last_settled_goal
         tol_deg = self._last_settled_tol_deg
+        preload_bounds = self._last_settled_preload_bounds
         hold = np.asarray(q_hold_deg, dtype=float)
         if settled is None:
             return False
         last_sent, last_actual = settled
         if (np.max(abs(hold - last_actual)) > PRELOAD_ACTUAL_TOL_DEG
-                or np.max(abs(last_sent - hold)) > tol_deg
-                or self._preload_origin(settled, measured, bounds, goal_tol_deg=tol_deg) is None):
+                or not self._within_preload_bounds(hold, last_sent, tol_deg, preload_bounds)
+                or self._preload_origin(settled, measured, bounds, goal_tol_deg=tol_deg,
+                                        preload_bounds=preload_bounds) is None):
             return False
         try:
             self.kin.check_step_safety(measured, last_sent, bounds=bounds,
@@ -1193,6 +1348,7 @@ class SO101ServoBus:
                             preserve_gripper_goal: bool = False) -> None:
         self._last_settled_goal = None
         self._last_settled_tol_deg = PRELOAD_GOAL_TOL_DEG
+        self._last_settled_preload_bounds = None
         # 致命错误或取消冻结：尽力先降低加速度柔刹，通信失败不得阻止后续冻结写入。
         self.soft_brake()
         try:
@@ -1264,6 +1420,7 @@ class SO101ServoBus:
         self._last_sent_gripper = None
         self._last_settled_goal = None
         self._last_settled_tol_deg = PRELOAD_GOAL_TOL_DEG
+        self._last_settled_preload_bounds = None
         pose, ticks = self.motor_snapshot()
         if not np.isfinite(pose).all():
             raise ValueError("Cannot hold invalid motor feedback")
