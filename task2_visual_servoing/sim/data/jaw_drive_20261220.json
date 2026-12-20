@@ -1,0 +1,72 @@
+{
+  "drive": {
+    "tau_s": 0.053549880266741616,
+    "deadband_tick": 3.9828600904225775,
+    "sweep_delay_s": 0.03103335829448754,
+    "motion_delay_s": 0.02519848432028601,
+    "speed_tick_s": 673.7494323106692,
+    "acceleration_tick_s2": 3139.421091525221
+  },
+  "runs": [
+    {
+      "log": "sweep2",
+      "training": true,
+      "acceleration": 25,
+      "segments": 5,
+      "samples": 62,
+      "rmse_tick": 0.7105098003602257,
+      "p95_tick": 1.304718409813119,
+      "max_tick": 3.427839736507849
+    },
+    {
+      "log": "sweep3",
+      "training": false,
+      "acceleration": 25,
+      "segments": 1,
+      "samples": 156,
+      "rmse_tick": 1.0695648753627234,
+      "p95_tick": 2.0170192604824706,
+      "max_tick": 2.2761946928631005
+    },
+    {
+      "log": "run-20261219-010046-eHUjhC",
+      "training": true,
+      "acceleration": 45,
+      "segments": 3,
+      "samples": 83,
+      "rmse_tick": 1.4201543186173307,
+      "p95_tick": 2.8405130680559942,
+      "max_tick": 4.537529426283072
+    },
+    {
+      "log": "run-20261219-012334-uDuCSU",
+      "training": false,
+      "acceleration": 45,
+      "segments": 1,
+      "samples": 25,
+      "rmse_tick": 2.16843801681735,
+      "p95_tick": 3.209106886872905,
+      "max_tick": 3.9859924419461095
+    },
+    {
+      "log": "run-20261219-014443-X7TMnQ",
+      "training": false,
+      "acceleration": 25,
+      "segments": 2,
+      "samples": 57,
+      "rmse_tick": 18.474918623066703,
+      "p95_tick": 33.26595393686075,
+      "max_tick": 34.26823742348461
+    }
+  ],
+  "in_sample_25": {
+    "闭爪夹紧蓝块": {
+      "acceleration_tick_s2": 1969.9621294595886,
+      "rmse_tick": 2.0866407044177206
+    },
+    "松爪释放蓝块": {
+      "acceleration_tick_s2": 2466.297510712939,
+      "rmse_tick": 2.3248151698293813
+    }
+  }
+}
