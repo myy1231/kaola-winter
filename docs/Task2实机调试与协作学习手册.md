@@ -6,7 +6,7 @@
 >
 > **当前入口**　空爪先到[观察位 1](#observation-1)，每轮[实测桌面](#pick-table)。[低位单肩起身](#low-start)和[末段反馈](#plunge-feedback)只通过离线回归，须独立受监护验收。
 >
-> **静止蓝块（12 月 21 日）**　[夹指遮角定位](#pick-view)、[末段采集时效与单抓选角](#plunge-feedback)、[按起升方向分轴预紧与远伸抬升](#static-lift)仅离线验证，待受监护复测。默认从[悬停通过后](#static-descent)要求蓝块保持静止，缓降不做推块测速复核。物块可能移动时设置 `check_plunge_shift=true`。
+> **静止蓝块（12 月 21 日）**　[夹指遮角定位](#pick-view)、[末段采集时效与单抓选角](#plunge-feedback)、[闭爪后读位、分轴预紧与远伸抬升](#static-lift)仅离线验证，待受监护复测。默认从[悬停通过后](#static-descent)要求蓝块保持静止，缓降不做推块测速复核。物块可能移动时设置 `check_plunge_shift=true`。
 >
 > **单次对照**　[单抓悬停对中 2.5 mm](#hover-xy-trial)须显式指定，预抓仍为 2 mm。22:42 实机已通过预抓，[肩肘反向下探](#plunge-feedback)第 12 步偏高冻结。途中高度暂停线改为 3.5 mm，自遮挡上限改为 4.0 s，仅离线通过。
 >
@@ -30,7 +30,7 @@
   - [双 RGB 取流、移位与联动切换验收](#pick-rgb-status) · [WSLg 窗口自检](#wslg-show) · [从臂串口](#wsl-serial)
 - [第 1 章（详讲）：M2.1 腕部 IBVS 闭环伺服与调参实战](#第-1-章详讲m21-腕部-ibvs-闭环伺服与调参实战)
 - [第 2 章（详讲）：状态机门限、遮挡判定与盲区下探抓取](#第-2-章详讲状态机门限遮挡判定与盲区下探抓取)
-  - [悬停后静止与动态模式](#static-descent) · [闭爪、分轴预紧和回收核对](#static-lift) · [静止块缺测、夹指遮角与下探视野](#pick-view) · [采集时效、单抓选角、肩肘反向、移位开关与闭爪门限](#plunge-feedback)
+  - [悬停后静止与动态模式](#static-descent) · [闭爪后读位、分轴预紧和回收核对](#static-lift) · [静止块缺测、夹指遮角与下探视野](#pick-view) · [采集时效、单抓选角、肩肘反向、移位开关与闭爪门限](#plunge-feedback)
 - [第 3 章（详讲）：Gemini 305 被动双目与腕部 RGB 实机避坑](#第-3-章详讲gemini-305-被动双目与腕部-rgb-实机避坑)（含独立裸桌自检与启动窗口重放 [`#table-only`](#table-only)）
 - [第 4 章（详讲）：SO-ARM101 机械特性、舵机总线与 6 道安全护栏](#第-4-章详讲so-arm101-机械特性舵机总线与-6-道安全护栏)
 - [第 5 章（详讲）：M2.2 绿块 40×40 四边对齐叠放（PBVS）与全流程联调](#第-5-章详讲m22-绿块-4040-四边对齐叠放pbvs与全流程联调)
@@ -342,7 +342,9 @@ scripts/task2-so101-save observe 360 --compare-frames
 
 <a id="static-lift"></a>
 
-#### 闭爪、分轴预紧和回收核对（12 月 21 日）
+#### 闭爪后读位、分轴预紧和回收核对（12 月 21 日）
+
+如果看到 `M2.1 pose drift after closure`，夹持核验已通过，但闭爪后五轴读数对应的 open TCP 超出原 5 mm 横向通道或高度误差达到 3 mm。先确认持物状态，避免持物时重新启动空爪入口。对照 `pick_grip.pre_close_deg`、`post_close_deg` 和末次 `smooth_done` 核查肩肘沉降。见[起升首拍净空](Task2视觉伺服与深度感知规划.md#grip-pose)。
 
 先用近区静止块受监护单抓。确认 `pick_grip.holding=true`、夹爪持续夹住、无刮桌或掉块后，再试 22:22 对应的远区。通过 `pick_plunge.lift_inset_mm` 确认抬升路线。0 表示原位，20 表示沿原 XY 抬高约 55 mm 后朝底座回收 20 mm，须预留通道。`tilt_deg` 表示抓姿，15°、20° 都可能回收。抬升保持夹爪目标，首段按向上运动的轴预紧。查看 `smooth_start.lift_preload` 区分肩、肘或两轴。若闭爪压块、蓝块未离桌就横移、失持或净空检查中止，停止本轮并保留日志，核对 `pick_grip` 与 `M2.1 lift` 首段实测角。[模型对照](Task2视觉伺服与深度感知规划.md#static-lift)尚未验证真机带载响应。
 

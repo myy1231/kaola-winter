@@ -933,6 +933,9 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                         return expired
                 return False
 
+            def closure_z_error(q: np.ndarray) -> float:
+                return float(kin.forward_tcp(q)[2, 3] - kin.forward_tcp(action.q_deg)[2, 3])
+
             def closure_expired() -> bool:
                 # 保持五轴和首次闭爪前都重新读反馈。即使图像未换帧，TCP 也可能继续漂移。
                 nonlocal last_visible_stamp, plunge_fault
@@ -940,7 +943,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                     return observation_expired()
                 pose_now, _ = live.arm.motor_snapshot()
                 if action.target_xy_mm is not None:
-                    dz = kin.forward_tcp(pose_now[:5])[2, 3] - kin.forward_tcp(action.q_deg)[2, 3]
+                    dz = closure_z_error(pose_now[:5])
                     if not abs(dz) < PLUNGE_Z_TOL_MM:
                         plunge_fault = f"closure TCP Z error {dz:+.2f} mm exceeds tolerance"
                         return True
@@ -992,9 +995,9 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                     refresh(settings["external_max_age_s"] + .10)
                 if cancel_plunge():
                     raise MotionCanceled("Fresh blue target or alignment lost before grasp")
-                grasp_q = observation_q
+                pre_close_q = observation_q
                 grasped, tick, load = live.arm.close_gripper_and_verify(
-                    grasp_q, live.bounds, check_cancel=live.poll, before_write_cancel=closure_expired)
+                    pre_close_q, live.bounds, check_cancel=live.poll, before_write_cancel=closure_expired)
             except MotionCanceled as error:
                 detail = str(error)
                 if plunge_fault and plunge_fault not in detail and "Observation expired before" not in detail:
@@ -1002,12 +1005,23 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 machine.complete_action(time.monotonic(), action, False, detail, interrupted=True)
             else:
                 print(f"M2.1 grip tick={tick} load={load} holding={grasped}", flush=True)
+                # 闭爪期间肩肘可能继续沉降。用持物确认后的实测姿态建立块底几何，
+                # 避免把闭爪前的旧姿态当成抬升起点，误判第一步已经压低块底。
+                grasp_q = live.arm.motor_snapshot()[0][:5].copy() if grasped else None
                 if log is not None:
                     log({"event": "pick_grip", "sample_id": sample_id, "tick": tick,
-                         "load": load, "holding": grasped})
-                if grasped:
-                    # Retain the achieved grasp orientation for the tool-frame cube geometry.
-                    machine.last_grasp_q_deg = grasp_q.copy()
+                         "load": load, "holding": grasped, "pre_close_deg": pre_close_q.tolist(),
+                         "post_close_deg": None if grasp_q is None else grasp_q.tolist()})
+                if grasp_q is not None:
+                    if action.target_xy_mm is not None:
+                        # 使用与闭爪前相同的 open TCP 口径复核，越界时保力矩停机，
+                        # 不把偏离后的姿态用作新的净空基准，也不带物重入搜索。
+                        dz = closure_z_error(grasp_q)
+                        if not machine.plunge_corridor_ok(grasp_q) or not abs(dz) < PLUNGE_Z_TOL_MM:
+                            machine.last_grasp_q_deg = None
+                            xy = np.linalg.norm(kin.forward_tcp(grasp_q)[:2, 3] - action.target_xy_mm)
+                            raise RuntimeError(f"M2.1 pose drift after closure: XY {xy:.2f} mm, Z {dz:+.2f} mm")
+                    machine.last_grasp_q_deg = grasp_q
                     control = _stack_controller(cfg, kin, live.bounds, machine)
                     carried = control.blue_pose(grasp_q)
                     floor_z = cfg["geometry"]["table_z_mm"]

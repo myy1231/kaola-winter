@@ -193,6 +193,48 @@ class PlungeBlindGuardTest(unittest.TestCase):
                 self.assertEqual(machine.complete_action.call_args.kwargs.get("interrupted", False),
                                  fault not in ("missing", "shifted"))
 
+    def test_lift_uses_verified_post_close_pose_but_never_rebases_outside_the_corridor(self):
+        for axis, ticks in (("elbow_flex", 2), ("shoulder_pan", 24), ("shoulder_lift", 24)):
+            with self.subTest(axis=axis):
+                clock = self._clock()
+                _, bus, arm, machine, action, gemini, wrist, live = self._setup_stack_plunge(clock, use_default=True)
+                gemini.get_latest_cube = lambda: None
+                gemini.get_capture_timestamp_s = lambda: clock.now
+                log, moves = [], []
+                live.motion_log = log.append
+
+                def move(goal, opening, bounds, *, label, **kwargs):
+                    moves.append(label)
+                    if label == "M2.1 plunge":
+                        bus.position.update(EncoderBus(action.q_deg).position)
+                    else:
+                        self.assertTrue(kwargs["preserve_gripper_goal"])
+                        q = arm.motor_snapshot()[0][:5]
+                        np.testing.assert_array_equal(machine.last_grasp_q_deg, q)
+                        kwargs["step_guard"](q, q)
+
+                def close(*args, **kwargs):
+                    bus.position[axis] += ticks
+                    return True, 1818, 65
+
+                with (patch.object(runner, "time", clock), patch.object(servo_bus, "time", clock),
+                      patch.object(runner, "_pick_machine", return_value=machine),
+                      patch.object(arm, "move_smooth_to", side_effect=move),
+                      patch.object(arm, "close_gripper_and_verify", side_effect=close),
+                      redirect_stdout(io.StringIO())):
+                    if ticks == 2:
+                        runner._run_pick(self.cfg, self.kin, live, gemini, wrist)
+                        self.assertEqual(moves, ["M2.1 plunge", "M2.1 lift"])
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "drift after closure"):
+                            runner._run_pick(self.cfg, self.kin, live, gemini, wrist)
+                        self.assertEqual(moves, ["M2.1 plunge"])
+                        self.assertIsNone(machine.last_grasp_q_deg)
+                        machine.complete_action.assert_not_called()
+                grip, = [r for r in log if r["event"] == "pick_grip"]
+                drift = np.subtract(grip["post_close_deg"], grip["pre_close_deg"])
+                self.assertAlmostEqual(np.max(abs(drift)), ticks * bus.degrees_per_tick)
+
     def test_upright_stack_plunge_passes_fk_self_occlusion_when_stream_is_fresh(self):
         clock = self._clock()
         _, bus, arm, machine, action, gemini, wrist, live = self._setup_stack_plunge(clock)
