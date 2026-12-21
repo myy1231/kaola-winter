@@ -6,3 +6,12 @@ __pycache__/
 /outputs/task1-so101-runs/
 /outputs/yolo-pose/
 /outputs/yolo-seg/
+/Log/
+/outputs/task2-so101-runs/
+/outputs/gemini305-grasp-diag/
+/outputs/gemini305-bare-table-video/
+/outputs/gemini305-eval/
+/outputs/p1-kinematics-calib/
+/outputs/p1-tcp-calib/
+/outputs/task2-yolo-seg-eval/
+/outputs/wrist-latency-calib/
