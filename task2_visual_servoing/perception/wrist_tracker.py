@@ -16,6 +16,62 @@ import numpy as np
 from ..core.kinematics import SO101Kinematics, interaction_xy
 from .gemini305_rgbd import ExternalCubeEstimate, blue_mask
 
+_CUBE_CORNERS_8 = np.array([
+    [-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.5, 0.5, 0.0], [-0.5, 0.5, 0.0],
+    [-0.5, -0.5, -1.0], [0.5, -0.5, -1.0], [0.5, 0.5, -1.0], [-0.5, 0.5, -1.0],
+], dtype=float)
+_CUBE_EDGES_12 = (
+    (0, 1), (1, 2), (2, 3), (3, 0),
+    (4, 5), (5, 6), (6, 7), (7, 4),
+    (0, 4), (1, 5), (2, 6), (3, 7),
+)
+_CUBE_WIRE_20 = np.vstack((
+    _CUBE_CORNERS_8,
+    [0.5 * (_CUBE_CORNERS_8[a] + _CUBE_CORNERS_8[b]) for a, b in _CUBE_EDGES_12],
+))
+_CONTOUR_SAMPLE_FRACS = (np.arange(64, dtype=float) + 0.5) / 64.0
+
+
+def _convex_hull_8_idx(u_list: list[float], v_list: list[float]) -> list[int]:
+    """8 个投影顶点的 Andrew 单调链凸包顶点索引（标准坐标 CCW）。"""
+    order = sorted(range(8), key=lambda i: (u_list[i], v_list[i]))
+    lower: list[int] = []
+    for i in order:
+        xi, yi = u_list[i], v_list[i]
+        while len(lower) >= 2:
+            a, b = lower[-2], lower[-1]
+            if (u_list[b] - u_list[a]) * (yi - v_list[a]) - (v_list[b] - v_list[a]) * (xi - u_list[a]) <= 0.0:
+                lower.pop()
+            else:
+                break
+        lower.append(i)
+    upper: list[int] = []
+    for i in reversed(order):
+        xi, yi = u_list[i], v_list[i]
+        while len(upper) >= 2:
+            a, b = upper[-2], upper[-1]
+            if (u_list[b] - u_list[a]) * (yi - v_list[a]) - (v_list[b] - v_list[a]) * (xi - u_list[a]) <= 0.0:
+                upper.pop()
+            else:
+                break
+        upper.append(i)
+    return lower[:-1] + upper[:-1]
+
+
+def _project_distorted_fast(points_cam: np.ndarray, K: np.ndarray, dist: np.ndarray) -> np.ndarray:
+    """快速畸变投影：5 参数 Brown-Conrady 直接向量化，其余阶数回退 OpenCV。"""
+    if len(dist) == 5:
+        x = points_cam[:, 0] / points_cam[:, 2]
+        y = points_cam[:, 1] / points_cam[:, 2]
+        r2 = x * x + y * y
+        k1, k2, p1, p2, k3 = (float(v) for v in dist)
+        radial = 1.0 + r2 * (k1 + r2 * (k2 + r2 * k3))
+        xy2 = 2.0 * x * y
+        xd = x * radial + p1 * xy2 + p2 * (r2 + 2.0 * x * x)
+        yd = y * radial + p1 * (r2 + 2.0 * y * y) + p2 * xy2
+        return np.column_stack((K[0, 0] * xd + K[0, 2], K[1, 1] * yd + K[1, 2]))
+    return cv2.projectPoints(points_cam, np.zeros(3), np.zeros(3), K, dist)[0].reshape(-1, 2)
+
 
 def wrap_angle_90(angle_deg: float) -> float:
     """利用正方形的 90° 对称性，把角误差折回 [-45°, 45°)。"""
@@ -267,8 +323,10 @@ class WristBlueTracker:
 
         self._freeze_motion_mm = float(freeze_motion_mm)
         self._freeze_motion_deg = float(freeze_motion_deg)
+        self.fit_3d_cube = bool(self.cfg.get("fit_3d_cube", True))
         self.last_gate_source = "hsv"
         self.last_gate_ms = None
+        self.last_fit_3d_ms: float | None = None
         self._positions: deque[WristObservation] = deque(maxlen=8)
         self.reset()
 
@@ -284,6 +342,7 @@ class WristBlueTracker:
         self._last_frame_digest: tuple[int, int] | None = None
         self._last_change_camera: np.ndarray | None = None
         self._frame_frozen = False
+        self._same_frame_as_prev = False
         self.velocity = np.zeros(2)
         self._missed_yolo_frames = 0
         self.invalidate_velocity("initial")
@@ -445,6 +504,233 @@ class WristBlueTracker:
             return None
         return (camera[:2, 3] + rays[:, :2] * scale[:, None]).astype(np.float32)
 
+    def _sample_visible_contour(self, contour: np.ndarray) -> np.ndarray | None:
+        """沿外轮廓弧长均匀采样，仅保留远离夹指屏蔽边界和图像边缘的实拍边缘点。"""
+        pts = contour[:, 0, :].astype(float)
+        if len(pts) < 3:
+            return None
+        nxt = np.empty_like(pts)
+        nxt[:-1] = pts[1:]
+        nxt[-1] = pts[0]
+        diff = nxt - pts
+        seg_len = np.hypot(diff[:, 0], diff[:, 1])
+        cum = np.cumsum(seg_len)
+        total = float(cum[-1])
+        if total < 12.0:
+            return None
+        arc = _CONTOUR_SAMPLE_FRACS * total
+        idx = np.searchsorted(cum, arc)
+        np.minimum(idx, len(pts) - 1, out=idx)
+        t = (arc - (cum[idx] - seg_len[idx])) / np.maximum(seg_len[idx], 1e-9)
+        sampled = pts[idx] + diff[idx] * t[:, None]
+        ix = np.clip(np.rint(sampled[:, 0]).astype(int), 0, self.width - 1)
+        iy = np.clip(np.rint(sampled[:, 1]).astype(int), 0, self.height - 1)
+        vis = (
+            (self.exclusion_edge[iy, ix] == 0)
+            & (ix > 1) & (iy > 1)
+            & (ix < self.width - 2) & (iy < self.height - 2)
+        )
+        out = sampled[vis]
+        return out if len(out) >= 12 else None
+
+    def _cube_hull_distorted(self, cx: float, cy: float, yaw_rad: float, z_top_mm: float,
+                             edge_mm: float, camera: np.ndarray) -> np.ndarray | None:
+        """投影 8 顶点与 12 条棱中点到畸变图像，返回立体轮廓凸包像素坐标。"""
+        c, s = float(np.cos(yaw_rad)), float(np.sin(yaw_rad))
+        Rz = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+        w_pts = _CUBE_WIRE_20 @ (edge_mm * Rz.T) + np.array([cx, cy, z_top_mm])
+        pc = (w_pts - camera[:3, 3]) @ camera[:3, :3]
+        if not np.all(pc[:, 2] > 1.0):
+            return None
+        uv_dist = _project_distorted_fast(pc, self.kin.K, self.kin.dist)
+        if not np.isfinite(uv_dist).all() or np.max(np.abs(uv_dist)) > 4 * max(self.width, self.height):
+            return None
+        return cv2.convexHull(uv_dist.astype(np.float32)).reshape(-1, 2)
+
+    def _fit_3d_cube(
+        self,
+        contour: np.ndarray,
+        camera: np.ndarray,
+        z_top_mm: float,
+        init_xy: np.ndarray,
+        init_yaw_deg: float,
+        *,
+        max_shift_mm: float = 28.0,
+    ) -> dict | None:
+        """用 8 顶点 3D 立方体投影凸包对可见边缘做解析雅可比 IRLS 精修 (cx, cy, yaw)。
+
+        去畸变实拍边缘点仅计算一次，迭代全在针孔投影域解析求导以保证 <2 ms 实时预算；
+        收敛后做一次带畸变 20 点凸包光栅化，输出 allowed 区域内可见 IoU、可见比例与边缘残差。
+        """
+        start = perf_counter()
+        pairs = self._sample_visible_contour(contour)
+        if pairs is None:
+            return None
+        norm_xy = cv2.undistortPointsIter(
+            pairs.reshape(-1, 1, 2), self.kin.K, self.kin.dist, None, None,
+            (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 8, 1e-8),
+        ).reshape(-1, 2)
+        fx, fy = float(self.kin.K[0, 0]), float(self.kin.K[1, 1])
+        u0, v0 = float(self.kin.K[0, 2]), float(self.kin.K[1, 2])
+        ox = norm_xy[:, 0] * fx + u0
+        oy = norm_xy[:, 1] * fy + v0
+        ox_col = ox[:, None]
+        oy_col = oy[:, None]
+
+        edge = float(self.cfg["cube_edge_mm"])
+        cam_R = camera[:3, :3]
+        cam_t = camera[:3, 3]
+        r00, r01, r02 = float(cam_R[0, 0]), float(cam_R[0, 1]), float(cam_R[0, 2])
+        r10, r11, r12 = float(cam_R[1, 0]), float(cam_R[1, 1]), float(cam_R[1, 2])
+        r20, r21, r22 = float(cam_R[2, 0]), float(cam_R[2, 1]), float(cam_R[2, 2])
+        tx_c, ty_c, tz_c = float(cam_t[0]), float(cam_t[1]), float(cam_t[2])
+        ex = _CUBE_CORNERS_8[:, 0] * edge
+        ey = _CUBE_CORNERS_8[:, 1] * edge
+        wz = _CUBE_CORNERS_8[:, 2] * edge + (z_top_mm - tz_c)
+        wz_r20, wz_r21, wz_r22 = wz * r20, wz * r21, wz * r22
+
+        # 预剥离斜视立面平移初值：若用顶面质心起算，首步可跳过 ~30% 迭代。
+        cx, cy = float(init_xy[0]), float(init_xy[1])
+        yaw_rad = float(np.deg2rad(init_yaw_deg))
+        row_idx = np.arange(len(ox))
+        err: np.ndarray | None = None
+
+        for it in range(6):
+            c = float(np.cos(yaw_rad))
+            s = float(np.sin(yaw_rad))
+            rx = c * ex - s * ey
+            ry = s * ex + c * ey
+            wx = rx + (cx - tx_c)
+            wy = ry + (cy - ty_c)
+            pcx = wx * r00 + wy * r10 + wz_r20
+            pcy = wx * r01 + wy * r11 + wz_r21
+            pcz = wx * r02 + wy * r12 + wz_r22
+            if float(pcz.min()) <= 1.0:
+                return None
+            inv_z = 1.0 / pcz
+            xn = pcx * inv_z
+            yn = pcy * inv_z
+            u = xn * fx + u0
+            v = yn * fy + v0
+            hidx = _convex_hull_8_idx(u.tolist(), v.tolist())
+            if len(hidx) < 3:
+                return None
+            ha_arr = np.asarray(hidx, dtype=int)
+            hb_arr = np.roll(ha_arr, -1)
+            px = u[ha_arr]
+            py = v[ha_arr]
+            edx = u[hb_arr] - px
+            edy = v[hb_arr] - py
+            elen = np.hypot(edx, edy)
+            inv_l = 1.0 / np.maximum(elen, 1e-12)
+            tx_e = edx * inv_l
+            ty_e = edy * inv_l
+            dx = ox_col - px
+            dy = oy_col - py
+            t_param = np.clip((dx * tx_e + dy * ty_e) * inv_l, 0.0, 1.0)
+            rx_o = dx - t_param * edx
+            ry_o = dy - t_param * edy
+            d2 = rx_o * rx_o + ry_o * ry_o
+            best_k = np.argmin(d2, axis=1)
+            min_d = np.sqrt(d2[row_idx, best_k])
+            inside = (dx * ty_e - dy * tx_e).max(axis=1) <= 0.0
+            err = np.where(inside, -min_d, min_d)
+
+            fx_z = fx * inv_z
+            fy_z = fy * inv_z
+            du_dcx = fx_z * (r00 - xn * r02)
+            dv_dcx = fy_z * (r01 - yn * r02)
+            du_dcy = fx_z * (r10 - xn * r12)
+            dv_dcy = fy_z * (r11 - yn * r12)
+            du_dy = fx_z * ((-ry * r00 + rx * r10) - xn * (-ry * r02 + rx * r12))
+            dv_dy = fy_z * ((-ry * r01 + rx * r11) - yn * (-ry * r02 + rx * r12))
+
+            tb = t_param[row_idx, best_k]
+            ta = 1.0 - tb
+            ia = ha_arr[best_k]
+            ib = hb_arr[best_k]
+            on_edge = (tb > 1e-6) & (tb < 1.0 - 1e-6)
+            r_x = rx_o[row_idx, best_k]
+            r_y = ry_o[row_idx, best_k]
+            inv_d = np.where(min_d > 1e-9, np.where(inside, -1.0, 1.0) / np.maximum(min_d, 1e-9), 0.0)
+            nx = np.where(on_edge, ty_e[best_k], r_x * inv_d)
+            ny = np.where(on_edge, -tx_e[best_k], r_y * inv_d)
+
+            j0 = -(nx * (ta * du_dcx[ia] + tb * du_dcx[ib]) + ny * (ta * dv_dcx[ia] + tb * dv_dcx[ib]))
+            j1 = -(nx * (ta * du_dcy[ia] + tb * du_dcy[ib]) + ny * (ta * dv_dcy[ia] + tb * dv_dcy[ib]))
+            j2 = -(nx * (ta * du_dy[ia] + tb * du_dy[ib]) + ny * (ta * dv_dy[ia] + tb * dv_dy[ib]))
+            w_irls = 1.0 / np.maximum(1.0, np.abs(err) * 0.5)
+            wj0, wj1, wj2 = w_irls * j0, w_irls * j1, w_irls * j2
+            A00 = float(j0 @ wj0) + 0.01
+            A01 = float(j0 @ wj1)
+            A02 = float(j0 @ wj2)
+            A11 = float(j1 @ wj1) + 0.01
+            A12 = float(j1 @ wj2)
+            A22 = float(j2 @ wj2) + 0.1
+            b0 = float(wj0 @ err)
+            b1 = float(wj1 @ err)
+            b2 = float(wj2 @ err)
+            c00 = A11 * A22 - A12 * A12
+            c01 = A12 * A02 - A01 * A22
+            c02 = A01 * A12 - A11 * A02
+            det = A00 * c00 + A01 * c01 + A02 * c02
+            if abs(det) < 1e-12:
+                break
+            inv_det = 1.0 / det
+            c11 = A00 * A22 - A02 * A02
+            c12 = A01 * A02 - A00 * A12
+            c22 = A00 * A11 - A01 * A01
+            dx_step = max(-8.0, min(8.0, (c00 * b0 + c01 * b1 + c02 * b2) * inv_det))
+            dy_step = max(-8.0, min(8.0, (c01 * b0 + c11 * b1 + c12 * b2) * inv_det))
+            dyaw_step = max(-0.25, min(0.25, (c02 * b0 + c12 * b1 + c22 * b2) * inv_det))
+            cx -= dx_step
+            cy -= dy_step
+            yaw_rad -= dyaw_step
+            if abs(dx_step) < 0.03 and abs(dy_step) < 0.03 and abs(dyaw_step) < 0.002:
+                break
+
+        if err is None or np.hypot(cx - init_xy[0], cy - init_xy[1]) > max_shift_mm:
+            return None
+        hull_dist = self._cube_hull_distorted(cx, cy, yaw_rad, z_top_mm, edge, camera)
+        if hull_dist is None or len(hull_dist) < 3:
+            return None
+        bx, by, bw, bh = cv2.boundingRect(contour)
+        hx0 = max(0, min(bx - 1, int(np.floor(hull_dist[:, 0].min())) - 1))
+        hy0 = max(0, min(by - 1, int(np.floor(hull_dist[:, 1].min())) - 1))
+        hx1 = min(self.width, max(bx + bw + 1, int(np.ceil(hull_dist[:, 0].max())) + 2))
+        hy1 = min(self.height, max(by + bh + 1, int(np.ceil(hull_dist[:, 1].max())) + 2))
+        if hx1 <= hx0 or hy1 <= hy0:
+            return None
+        exp_full = np.zeros((hy1 - hy0, hx1 - hx0), np.uint8)
+        cv2.fillConvexPoly(exp_full, np.rint((hull_dist - [hx0, hy0]) * 16).astype(np.int32), 255, shift=4)
+        exp_full_area = cv2.countNonZero(exp_full)
+        if exp_full_area < 20:
+            return None
+        exp_vis = exp_full & self.allowed[hy0:hy1, hx0:hx1]
+        exp_vis_area = cv2.countNonZero(exp_vis)
+        act_mask = np.zeros_like(exp_full)
+        cv2.drawContours(act_mask, [contour], -1, 255, cv2.FILLED, offset=(-hx0, -hy0))
+        inter = cv2.countNonZero(exp_vis & act_mask)
+        union = cv2.countNonZero(exp_vis | act_mask)
+        iou = inter / max(1, union)
+        vis_frac = exp_vis_area / max(1, exp_full_area)
+        model_area_ratio = cv2.countNonZero(act_mask) / max(1, exp_full_area)
+        rmse = float(np.sqrt(np.mean(err * err)))
+        hull_clipped = bool(
+            np.any(hull_dist[:, 0] <= 1.0) or np.any(hull_dist[:, 1] <= 1.0)
+            or np.any(hull_dist[:, 0] >= self.width - 2.0) or np.any(hull_dist[:, 1] >= self.height - 2.0)
+        )
+        self.last_fit_3d_ms = (perf_counter() - start) * 1000.0
+        return {
+            "center_xy": np.array([cx, cy], dtype=float),
+            "yaw_deg": float(np.rad2deg(yaw_rad) % 90.0),
+            "iou": float(iou),
+            "vis_frac": float(vis_frac),
+            "model_area_ratio": float(model_area_ratio),
+            "rmse_px": rmse,
+            "hull_clipped": hull_clipped,
+        }
+
     def _primary_shape(self, bgr: np.ndarray, camera: np.ndarray, z_top_mm: float,
                        last_uv: np.ndarray | None, detections: list[tuple[float, np.ndarray]]
                        ) -> tuple[_WristShape | None, str | None]:
@@ -460,6 +746,9 @@ class WristBlueTracker:
         rejected_at_gripper = False
         image_area = mask.size
         low, high = self.cfg["area_ratio_bounds"]
+        # 启用 3D 立方体拟合时，大斜视角下可见立面可使投影面积达到顶面名义值的 ~2.0×，
+        # 放宽建锁预筛上限，真实形状由后续 3D 凸包 IoU + 边缘残差守卫。
+        high_filter = max(high * 1.25, 2.35) if self.fit_3d_cube else high * 1.25
         for contour in contours:
             area = cv2.contourArea(contour)
             if not (self.cfg["min_area_fraction"] * image_area <= area
@@ -494,7 +783,7 @@ class WristBlueTracker:
                 rejected_at_gripper |= touches_gripper
                 continue
             # 无历史跟踪锁时拒绝贴边残影或尺度严重异常的轮廓，避免误建锁。
-            if not continuous and (clipped or not (low * 0.7 <= area_ratio <= high * 1.25)):
+            if not continuous and (clipped or not (low * 0.7 <= area_ratio <= high_filter)):
                 continue
 
             candidates.append((distance, -area, center, area_ratio, clipped, touches_gripper, contour))
@@ -522,6 +811,33 @@ class WristBlueTracker:
             min_ratio = max(min_ratio, self.cfg["min_area_ratio_near_gripper"])
         rectified_area_ratio = moments["m00"] / self.cfg["cube_edge_mm"] ** 2
         partial |= rectified_area_ratio < min_ratio
+
+        if self.fit_3d_cube:
+            # 连续跟踪且与上一帧非完全相同静帧时，若位置与偏航变化较小则以上帧 3D 解热启动，
+            # 可减少迭代并稳定压低耗时；完全重复静帧保持冷启动以保证输出零浮点漂移。
+            init_xy = center[:2]
+            init_yaw = base_yaw
+            if (continuous and not self._same_frame_as_prev and self.previous is not None
+                    and np.linalg.norm(self.previous.center_base_mm[:2] - center[:2]) <= 12.0
+                    and abs(wrap_angle_90(self.previous.base_yaw_deg - base_yaw)) <= 12.0):
+                init_xy = self.previous.center_base_mm[:2]
+                init_yaw = self.previous.base_yaw_deg
+            fit = self._fit_3d_cube_with_check(
+                contour, camera, z_top_mm, init_xy, init_yaw, clipped, touches_gripper,
+                rectified_area_ratio, min_ratio, continuous, used_fallback,
+            )
+            if fit is not None:
+                fit_center = np.array([fit["center_xy"][0], fit["center_xy"][1], z_top_mm], dtype=float)
+                fit_partial = fit["partial"]
+                fit_yaw = fit["yaw_deg"]
+                # 图像域偏航仍用拟合后的顶面边投影，避免立面斜边或夹指缺角拉偏像素角。
+                fit_theta = self._project_top_theta(fit_center, fit_yaw, camera, theta)
+                shape = _WristShape(
+                    fit_center, fit_theta, fit_yaw, area, fit["model_area_ratio"],
+                    touches_gripper, rectified_area_ratio, fit_partial, fit["iou"],
+                )
+                return shape, "occluded" if fit_partial else None
+
         if not partial:
             # 固定夹指掩膜可能只切去顶面一角，剩余面积的质心会向外偏。
             # 两个跨度都与实物边长相符时沿用求偏航的外接矩形中心。每侧
@@ -534,6 +850,64 @@ class WristBlueTracker:
         shape = _WristShape(center, theta, base_yaw, area, area_ratio, touches_gripper,
                             rectified_area_ratio, partial)
         return shape, "occluded" if partial else None
+
+    def _project_top_theta(self, center: np.ndarray, yaw_deg: float, camera: np.ndarray,
+                           fallback_theta: float) -> float:
+        """将 3D 拟合后的方块顶面 +X 边方向投影到图像，返回与 minAreaRect 同口径的像素角。"""
+        a = np.deg2rad(yaw_deg)
+        pts = np.array([center, center + np.array([10.0 * np.cos(a), 10.0 * np.sin(a), 0.0])])
+        pc = (pts - camera[:3, 3]) @ camera[:3, :3]
+        if not np.all(pc[:, 2] > 1.0):
+            return fallback_theta
+        uv = _project_distorted_fast(pc, self.kin.K, self.kin.dist)
+        delta = uv[1] - uv[0]
+        if not np.isfinite(delta).all() or np.hypot(delta[0], delta[1]) < 1e-6:
+            return fallback_theta
+        return float(np.rad2deg(np.arctan2(delta[1], delta[0])))
+
+    def _fit_3d_cube_with_check(
+        self,
+        contour: np.ndarray,
+        camera: np.ndarray,
+        z_top_mm: float,
+        init_xy: np.ndarray,
+        init_yaw_deg: float,
+        clipped: bool,
+        touches_gripper: bool,
+        rectified_area_ratio: float,
+        min_rectified_ratio: float,
+        continuous: bool,
+        used_fallback: bool,
+    ) -> dict | None:
+        """执行 3D 轮廓精修并综合 IoU、可见比例与边缘残差给出遮挡判定。"""
+        # 用 2D 顶面切片做斜视验证时，实拍高度应按 3D 立方体投影面积检验；
+        # 若拟合中心漂出工作区则视为无效拟合，回退原路径由原门限处理。
+        fit = self._fit_3d_cube(contour, camera, z_top_mm, init_xy, init_yaw_deg)
+        if fit is None:
+            return None
+        margin_mm = float(self.kin.workspace_signed_margin_mm(fit["center_xy"]))
+        min_margin = 0.0 if (not continuous or used_fallback) else self._TRACKING_WORKSPACE_SLACK_MM
+        if margin_mm < min_margin:
+            return None
+        # 质量底线：allowed 内可见轮廓 IoU、未贴边、且在夹指外遮挡时有足够可见比例。
+        # 斜视角度大时可见立面会自动进入 3D 凸包，不再用 2D 顶面 area_ratio/长宽比误杀。
+        # 贴近夹指时允许可见立面一角被遮（vis_frac >= 0.85 且 rectified_area_ratio >= min_rectified_ratio），
+        # 顶面缺口较大时仍标记 partial_occlusion 以触发 Gemini 补检或跟踪保守增益。
+        min_iou = 0.84 if touches_gripper else 0.80
+        min_vis_frac = self.cfg["min_area_ratio_near_gripper"] if touches_gripper else self.cfg["min_rectified_area_ratio"]
+        max_rmse_px = 7.5
+        vis_ok = fit["vis_frac"] >= min_vis_frac or (
+            touches_gripper and rectified_area_ratio >= min_rectified_ratio and fit["vis_frac"] >= 0.85
+        )
+        fit_partial = bool(
+            clipped or fit["hull_clipped"]
+            or fit["iou"] < min_iou
+            or fit["rmse_px"] > max_rmse_px
+            or not vis_ok
+            or not (0.70 <= fit["model_area_ratio"] <= 1.25)
+        )
+        fit["partial"] = fit_partial
+        return fit
 
     def _recover_rgbd(self, bgr: np.ndarray, camera: np.ndarray, z_top_mm: float, timestamp_s: float,
                       external: ExternalCubeEstimate, last_uv: np.ndarray | None) -> _WristShape | None:
@@ -585,6 +959,42 @@ class WristBlueTracker:
             if plane is None:
                 continue
             ratio = cv2.contourArea(plane) / edge**2
+            if self.fit_3d_cube:
+                # 3D 立方体可见轮廓补检：以 Gemini 先验或平面质心为初值精修，
+                # 允许大斜视下立面使 plane 面积大于 1.12，仍要求 allowed 内可见 IoU 与可见比例达标。
+                init_yaw = float(cv2.minAreaRect(plane)[2])
+                seeds = [prior[:2]]
+                pm = cv2.moments(plane)
+                if pm["m00"] > 0:
+                    plane_ctr = np.array([pm["m10"] / pm["m00"], pm["m01"] / pm["m00"]], dtype=float)
+                    if np.linalg.norm(plane_ctr - prior[:2]) <= cfg["max_center_delta_mm"] + 15.0:
+                        seeds.insert(0, plane_ctr)
+                for seed_xy in seeds:
+                    fit = self._fit_3d_cube(contour, camera, z_top_mm, seed_xy, init_yaw, max_shift_mm=32.0)
+                    if fit is None or fit["hull_clipped"]:
+                        continue
+                    center = fit["center_xy"]
+                    if (not self.kin.point_in_workspace(center)
+                            or np.linalg.norm(center - prior[:2]) > cfg["max_center_delta_mm"]):
+                        continue
+                    min_vis = cfg["min_visible_fraction"] if touches else self.cfg["min_area_ratio_near_gripper"]
+                    if fit["vis_frac"] < min_vis or fit["iou"] < cfg["min_visible_iou"]:
+                        continue
+                    xyz = np.r_[center, z_top_mm]
+                    cam_pt = camera[:3, :3].T @ (xyz - camera[:3, 3])
+                    if cam_pt[2] <= 0:
+                        continue
+                    uv_c = _project_distorted_fast(cam_pt[None], self.kin.K, self.kin.dist)[0]
+                    if (np.any(uv_c <= 1) or np.any(uv_c >= [self.width - 2, self.height - 2])
+                            or (last_uv is not None and np.linalg.norm(uv_c - last_uv) > self.cfg["continuity_gate_px"])):
+                        continue
+                    if best is not None and best.visible_iou is not None and fit["iou"] <= best.visible_iou:
+                        continue
+                    theta = self._project_top_theta(xyz, fit["yaw_deg"], camera, float(cv2.minAreaRect(contour)[2]))
+                    best = _WristShape(xyz, theta, fit["yaw_deg"], area, fit["model_area_ratio"],
+                                       touches, ratio, False, fit["iou"])
+                    break
+                continue
             # 只有已知夹指能解释缺角时才放宽面积要求，拒绝任意遮挡或蓝色碎片。
             min_fraction = cfg["min_visible_fraction"] if touches else self.cfg["min_area_ratio_near_gripper"]
             if not min_fraction <= ratio <= 1.12:
@@ -633,6 +1043,7 @@ class WristBlueTracker:
         可选 theta_ref_deg 是图像内参考角。external 由入口检查时效后提供，只在主检测不足时使用。
         """
         self.last_gate_ms = None
+        self.last_fit_3d_ms = None
         if bgr.shape != (self.height, self.width, 3):
             raise ValueError("Wrist observations require the calibrated image size")
         if not np.isfinite(timestamp_s) or (self._last_frame_s is not None and timestamp_s <= self._last_frame_s):
@@ -644,6 +1055,7 @@ class WristBlueTracker:
         camera, _, Jc, _, _, _ = self.kin.task_geometry(q_deg)
         digest = self._frame_digest(bgr)
         if self._last_frame_digest is not None and digest == self._last_frame_digest:
+            self._same_frame_as_prev = True
             if self._frame_frozen or self._camera_moved_enough(camera):
                 # 相机在 3D 空间已显著位移/转动但整帧像素零变化，判定为冻结重打时间戳。
                 self._frame_frozen = True
@@ -652,6 +1064,7 @@ class WristBlueTracker:
                 self._decay(elapsed)
                 return None
         else:
+            self._same_frame_as_prev = False
             self._last_frame_digest = digest
             self._last_change_camera = camera.copy()
             self._frame_frozen = False

@@ -2,6 +2,7 @@
 
 ## 共享进度 · 实机与 P0（2026-12-21）
 
+- **12 月 21 日晚双相机 5 mm 定位差查清与 P0/P1/P2 修复落地（仅离线通过）**　[手眼重标工具、3D 拟合与双机门卫](#wrist-calib-3dfit)。离线原图叠加与跨 `F5` 回归定位双根因：① `wrist_camera.json:tool_from_camera` 源自 12-18 单姿态 Home 补偿过冲（工具系偏 `dtx ≈ +4.0 mm, dty ≈ +1.5~2.2 mm`），占 `191214 s338` 沿固定指外法向 `-4.04 mm` 误差的 100%（实测入爪前固定指实际余量已为 `-3.27 mm`）；② `WristBlueTracker` 将 40 mm 立方体可见立面混入 2D 质心造成高位 `10.86 mm` / 预抓切向 `4.17 mm` 偏移（FK 与 Gemini 均 `~1 mm` 级准确）。现已离线落地：① `calibrate_wrist_handeye.py` 多姿态重标（`capture --dry-run` 15 姿 `F5 ∈ {-50,-90,-130}°` / `F4 ≤ 86°`、`solve` 6DoF LM+LOO、`verify` 三重硬门限、`apply` 原子写回 Task 2，暂未改 `wrist_camera.json` 数值）；② `WristBlueTracker` 8 顶点 3D 立方体轮廓精修（`fit_3d_cube=true`，流式中位 `1.27 ms`，消 H1 `3.3–10.3 mm`）；③ `FINAL_GRASP` 前双相机 XY 一致性硬门卫（`max_dual_camera_xy_diff_mm=2.5`）及日志字段，清理过时 `T_ext_wrist`。全量单测 365/365、IBVS 4/4 及两种 `--dry-run` 通过；待受监护实机采 15 姿棋盘格跑 `solve/verify/apply` 后再评估上机抓取。
 - **12 月 21 日 19:12 实机暂停**　[现场与离线边界](#field-1221)。实机预抓下限 20° 已进入末段，固定指碰到蓝块，疑似顶棱。下探后横偏超限，回抬失败，未闭爪，现场已安全停机。按组长要求改为静止预抓 18°–28.5°，尚未上机。[越界不再自动回抬](#plunge-stop)，仅离线验证。[预抓实录起步](#plunge-replay)复现固定指提前接触。[肩轴下行细分](#plunge-lead)已降低仿真横偏。
 - **当前离线单抓**　[实测俯角优先与固定指让位](#static-entry)。`codex/task2-sim@0a271f7` 只读。预抓起步 90/90、悬停 54/54、近中区 48/48 均通过控制与独立接触检查。338 号让位 3.06 mm、改用 15°。两机 XY 差 4.88 mm，外置位置假设仍有提前碰块风险，须在高位核对后再评估上机。
 - **早期腕部夹指遮角**　[已知边长校正与近中区复现](#wrist-corner)仅离线。48 个合成摆位均抬起，独立严格接触 44 → 47，余 1 组固定指提前接触。交叉扰动的 4 个首拍净空失败由[闭爪后重新读位](#grip-pose)修复，[静止预抓允许略高接入](#static-height)后两组超时样例通过。真机带载响应待验。
@@ -48,6 +49,7 @@
 | [五、独立代码基线与 Task 1 迁移规范](#五独立代码基线与-task-1-迁移规范) | `task2_visual_servoing/` 隔离边界与只读复用资产 |
 | [六、前置依赖与已封板标定基线](#六前置依赖与已封板标定基线) | 2026-12-11 封板指标、2026-12-19 实机事故排查（掉高/误锁/自检/自臂遮挡） |
 | [`#table-replay`](#table-replay) | 2026-12-20 裸桌自检实录复查、质量加权精修与跨日期重放 |
+| [`#wrist-calib-3dfit`](#wrist-calib-3dfit) | 12 月 21 日双相机 5 mm 定位差双根因审查、P0 多姿手眼标定脚本、P1 腕部 3D 轮廓拟合与 P2 双机 2.5 mm 门卫 |
 | [`#field-1221`](#field-1221) | 12 月 21 日离线边界、现场悬停、预抓俯角、固定指碰块与停机 |
 | [`#static-entry`](#static-entry) | 固定指避让、保持预抓俯角与离桌跟随，9 组近端复测 |
 | [`#plunge-lead`](#plunge-lead) | 19:12 肘轴中途换向、肩轴预紧释放与下压限幅 |
@@ -280,6 +282,22 @@ Task 2 旨在将系统从 Task 1 的 **“静态开环规划 + 悬停精修（Lo
 - **同摆位离线对照**　取 `185600-capture-ia2uvm7i` 最后 250 个不同的 Gemini 文件，用 `bgr`、已校正 `depth_mm` 和 `robot_mask` 重测。原始悬停遮罩下两法均 250/250。固定使用 `184914-Ml7vf2` 第 277、339 号 `joint_deg` 对应的张爪 FK 遮罩（848 档，膨胀 4 px）分别重算。旧法各 242/250，新轮廓候选各 250/250。相对各自中位位置的 XYZ 离散距离 P95 分别从 3.69、3.54 降至 2.46、2.49 mm。替换遮罩只检验几何裁剪，不含真实低位光照、遮挡或深度变化，不是历史帧逐帧重放。
 - **启动与只读**　`190716-8Kfmhl` 通过。随后 `190727-3tgsY6` 启动法向差 1.008° 被拦截，未连接从臂，保存的启动窗口复现同值。`185600-capture-ia2uvm7i/gemini` 用 `replay_bare_table` 分 40 个非重叠窗口，30 个通过，法向差 0.680°–1.192°。组长确认机位未动。独立 `190900-kbMHYZ` 复核 0.962°。`190909-SCqi3q` 使用轮廓候选执行 `observe 90 --sync-frames`，法向差 0.814°，90 周期配对通过，首周期外置未就绪，后 89 周期有估计，帧龄最大 144 ms，68 份不同的 Gemini 文件。周期 23.94 Hz，未达 30 Hz。未改自检、封板或时效门限。
 - **回归**　运行 `.venv-arm/bin/python -m unittest task2_visual_servoing.tests.test_pick_contour`，两例通过。另从同一渲染器以 2°、[317.5,140.2,37.6] mm 为起点，277、339、预抓与 8 个下探路点各测静止、沿 8 个方位平移或竖直抬高 8/12 mm，分别关闭和开启渲染器深度噪声。22 次静止通过，396 次超限位移均被检测缺失、低置信或 7.5 mm 守卫拦截。仅为选定摆位的合成单帧检验。原 253 项单测、上述新增 2 项、轻量 IBVS 4/4 与两种 dry-run 通过。实机仍待验收。
+
+<a id="wrist-calib-3dfit"></a>
+
+### 2026-12-21 双相机 5 mm 定位差根因、多姿手眼重标工具、腕部 3D 拟合与双机门卫
+
+**离线根因审查（`task2@93aa6e9`）**　核对 `run-20261221-{185859,190042,190153,191214}-*` 与 `run-20261220-{193347,231131}-*` 双路原图叠加、CAD 固定指投影与 6 日 Gemini 端 FK 眼检，确认 FK（含 `base_mount_transform` 与柔度）与 Gemini `T_base_ext` 均在 `~1 mm` 级准确（Gemini 纯 RGB vs RGB-D 差 `0.26 mm`，`191214 s338` 原图 `IoU = 0.951`），5 mm 系统差由两个独立根因叠加：
+
+1. **`wrist_camera.json:tool_from_camera` 工具系过冲（`dtx ≈ +4.0 mm, dty ≈ +1.5~2.2 mm`）**：2026-12-18 `03635e8f` 上线 P1-1 后仅做单姿态 `home_deg` 代数补偿导致过冲。零 FK 铁证为 CAD 固定指按现配置投到腕图左偏 `25–30 px`、推算 PCB 中心 `X = -14.43 mm`（CAD 支架 `-10.40 mm`，偏 `-4.03 mm`）；跨 `F5`（`-114°/-124°` vs `-50°`）残差随 `F5` 同步旋转。在 `191214 s338` 沿固定指外法向分解 `-4.04 mm` 几乎 100% 来自该过冲（`-4.11 mm`），致使入爪前固定指相对真实蓝块的实际横向余量已为 `-3.27 mm`，过顶面时以 `-2.99 mm` 正中顶棱。
+2. **`WristBlueTracker` 立面透视质心偏心（H1）**：原 `_primary_shape` 将含 40 mm 竖直侧面的完整外轮廓全部反投影到 `z = z_top` 求质心，在高位 `185859`（视倾 `39.2°`）造成 `10.86 mm` 偏移，在 `191214 s338`（`F5=-49.5°`、视倾 `20.0°`）造成 `4.17 mm` 切向偏移并撑爆 `minAreaRect` 边长。
+
+**本次离线落地（不修改 Task 1 基线、暂不修改 `wrist_camera.json` 数值）**
+
+- **P0 多姿态手眼重标工具**：新增 `task2_visual_servoing/scripts/calibrate_wrist_handeye.py`（`capture` 含 `--dry-run` / `solve` / `verify` / `apply`）与 `tests/test_wrist_handeye_calib.py`（8/8 通过）。默认适配现场精测 `8×5` 内角点（`24.86 mm` 格宽、`2.65 mm` 板厚）棋盘格（兼支持 `7×5 / 18.7 mm` ChArUco）。`capture` 复用 `observation_start` 安全归位，默认 Gemini 锚定跳过裸桌自检（可选 `--check-bare-table`），规划 15 姿覆盖 `F5 ∈ {-50°, -90°, -130°}`、`z_cam ∈ [190.3, 275.3] mm`、`F4 ≤ 86°`、角点边距 `≥ 33 px`、零夹指遮挡且全部转移安全；`verify` 强制执行棋盘格 `RMSE < 2.0 / LOO < 2.5 px`、零 FK 固定指/PCB 核验、跨 `F5` 历史蓝块 `< 1.5 mm` 三重硬门限（负例自检准确拦截现配置 `4.03 mm / 5.49 mm` 偏差）。解除 `test_m21_ibvs.py` 与 Task 1 `config/wrist-camera.json` 的逐字节绑定。
+- **P1 腕部 3D 立方体轮廓拟合**：`wrist_tracker.py` 新增 `wrist_tracker.fit_3d_cube=true`（旧配置缺省兼容），对已知定高 `z_top`、边长 `40 mm` 的平放立方体用 8 顶点 3D 投影凸包做 `(cx, cy, yaw)` 解析雅可比 IRLS 精修（避开夹指边界点与图像边缘，输出 IoU / `vis_frac` / `rmse_px` / `last_fit_3d_ms`）。6 份历史实录流式连续跟踪中位耗时 **`1.27 ms`（P95 `2.11 ms`）**，消除 H1 后在 `185859` 高位减少 `10.27 mm`、`191214 s338` 减少 `3.33 mm`；离线叠加 `B2(+4.002, +2.231)` 对照下，6 份跨日跨 `F5` 实录悬停/缓降/预抓中位差收敛至 **`0.81–1.46 mm`**。
+- **P2 双相机 XY 一致性硬门卫与清理**：`task2.json` 新增 `state_machine.max_dual_camera_xy_diff_mm=2.5`；`m21_state_machine.py` 在 `IBVS_DESCENT → FINAL_GRASP` 锁点前硬校验 `‖wrist - ext‖ ≤ 2.5 mm`（静止模式若预抓瞬间外置缺测亦保留悬停锚点对照），超限直接 `ABORT` 拒绝下探；`run_task2_pick_stack.py` 在 `pick_decision` 和 `pick_plunge` 写入 `dual_camera_xy_diff_mm`、`dual_camera_delta_xy_mm`、`dual_camera_tool_delta_xy_mm`（详见[时序日志](Task2腕部时序与缓降对照.md#wrist-calib-3dfit)）。实录 `191214 s338` 端到端测试中未重标配置（`4.32 mm`）100% 拦截、修正配置（`1.20 mm`）正常放行。清理 `gemini305_calibration.json` 过时字段 `T_ext_wrist`。
+- **离线验证与下一步**：全量单测 **365/365**、IBVS 离线仿真 4/4、`run_task2_pick_stack --dry-run` 与 `--pick-only --dry-run` 及 `calibrate_wrist_handeye.py capture --dry-run` 全通。下一步由组长受监护摆放 `8×5` 棋盘格执行一次 `capture → solve → verify → apply`（操作命令见[实机手册](Task2实机调试与协作学习手册.md#wrist-calib-3dfit)）。
 
 <a id="field-1221"></a>
 

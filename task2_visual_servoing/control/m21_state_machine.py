@@ -117,6 +117,9 @@ class M21StateMachine:
         self._last_recovery_xyz = None
         self._abort_reason = ""
         self.last_transition_reason = "startup"
+        self.last_dual_camera_xy_diff_mm: float | None = None
+        self.last_dual_camera_delta_xy_mm: np.ndarray | None = None
+        self.last_dual_camera_tool_delta_xy_mm: np.ndarray | None = None
         self.grasp_tilt_deg = self.cfg.get("grasp_tilt_deg") if grasp_tilt_deg is None else grasp_tilt_deg
         self.grasp_tilt_fallbacks_deg = tuple(grasp_tilt_fallbacks_deg)
         self.last_grasp_tilt_deg: float | None = None
@@ -276,6 +279,23 @@ class M21StateMachine:
         位移与对准误差（mm）、速度（mm/s）和偏航（deg），通过时返回 True。
         """
         return self._descent_fault(q, self._wrist(now, obs), self._external(now, ext)) is None
+
+    def _dual_camera_xy_metrics(
+        self,
+        q: np.ndarray,
+        obs: WristObservation,
+        ext_xy_mm: np.ndarray | None,
+    ) -> tuple[float, np.ndarray, np.ndarray] | None:
+        """计算腕部与外置在 base XY 及 tool XY 的位置差（mm），无有效外置时返回 None。"""
+        if ext_xy_mm is None:
+            return None
+        delta_base = np.asarray(obs.center_base_mm[:2], dtype=float) - np.asarray(ext_xy_mm[:2], dtype=float)
+        if not np.isfinite(delta_base).all():
+            return None
+        diff_mm = float(np.linalg.norm(delta_base))
+        tool_rot = self.kin.forward_tool(q)[:2, :2]
+        delta_tool = tool_rot.T @ delta_base
+        return diff_mm, delta_base, delta_tool
 
     def _descent_fault(self, q: np.ndarray, obs: WristObservation | None,
                        ext: ExternalCubeEstimate | None, *, check_speed: bool = True) -> str | None:
@@ -576,6 +596,9 @@ class M21StateMachine:
         now = now_s
         self.hover_trend_mm_s = None
         self.settle_blocker = None
+        self.last_dual_camera_xy_diff_mm = None
+        self.last_dual_camera_delta_xy_mm = None
+        self.last_dual_camera_tool_delta_xy_mm = None
         self.last_speed_review = (SpeedReviewResult() if self.speed_review is not None
                                   and not self.static_descent else None)
         if self.state == State.DONE:
@@ -753,6 +776,28 @@ class M21StateMachine:
                 ("tilt", min_tilt <= tilt <= cfg["tilt_deg"] + self.kin.tilt_tol_deg),
             )
             if self._settled(final_ready, now, cfg["final_settle_s"]):
+                # 进入 FINAL_GRASP 锁点前硬校验双相机 XY 一致性，阻断未察觉手眼外参或机位偏置硬插碰块。
+                if self.require_external:
+                    ext_xy = (
+                        ext.center_xyz_base_mm[:2]
+                        if ext is not None
+                        else (self._descent_external[:2] if self.static_descent and self._descent_external is not None else None)
+                    )
+                    dual = self._dual_camera_xy_metrics(q, obs, ext_xy)
+                    if dual is not None:
+                        diff_mm, delta_base, delta_tool = dual
+                        self.last_dual_camera_xy_diff_mm = diff_mm
+                        self.last_dual_camera_delta_xy_mm = delta_base
+                        self.last_dual_camera_tool_delta_xy_mm = delta_tool
+                        max_dual_mm = float(cfg.get("max_dual_camera_xy_diff_mm", 2.5))
+                        if diff_mm > max_dual_mm:
+                            return self._abort(
+                                now,
+                                f"Dual-camera XY mismatch {diff_mm:.2f} mm exceeds limit {max_dual_mm:g} mm "
+                                f"(base dxy=[{delta_base[0]:+.2f}, {delta_base[1]:+.2f}] mm, "
+                                f"tool dxy=[{delta_tool[0]:+.2f}, {delta_tool[1]:+.2f}] mm); "
+                                f"check wrist hand-eye T_tool_cam or Gemini mount calibration",
+                            )
                 jaw_target, offset = None, 0.
                 if self.grasp_tilt_deg is None:
                     plunge = self._plan_plunge(tcp, final_z, q)

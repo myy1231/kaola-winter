@@ -196,7 +196,12 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     _validate_wrist_yolo_gate(cfg["wrist_tracker"], defaults["wrist_tracker"])
     for key in ("velocity_tau_s", "max_dt_s"):
         _number(cfg["wrist_tracker"][key], f"wrist_tracker.{key}", 1e-9)
+    if type(cfg["wrist_tracker"].setdefault("fit_3d_cube", True)) is not bool:
+        raise ValueError("wrist_tracker.fit_3d_cube must be a boolean")
     _number(cfg["state_machine"]["lost_s"], "state_machine.lost_s", 1e-9)
+    dual_diff = cfg["state_machine"].setdefault(
+        "max_dual_camera_xy_diff_mm", defaults["state_machine"].get("max_dual_camera_xy_diff_mm", 2.5))
+    _number(dual_diff, "state_machine.max_dual_camera_xy_diff_mm", 1e-9, 50.0)
     if type(cfg["state_machine"].setdefault("blue_on_table", False)) is not bool:
         raise ValueError("state_machine.blue_on_table must be a boolean")
     if type(cfg["state_machine"].setdefault("static_after_hover", False)) is not bool:

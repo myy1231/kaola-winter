@@ -63,11 +63,33 @@ class M21Test(unittest.TestCase):
         return tracker.observe(image, t, q, np.zeros(5) if q_dot is None else q_dot, point[2])
 
     def test_packaged_assets_and_fk_baseline(self):
-        wrist_source = CONFIG_DIR.parents[1] / "config/wrist-camera.json"
-        if wrist_source.is_file():
-            self.assertEqual((CONFIG_DIR / "wrist_camera.json").read_bytes(), wrist_source.read_bytes())
+        cam = self.cfg["geometry"]["camera"]
+        self.assertEqual(cam["image_size"], self.cfg["image_size"])
+        K = np.asarray(cam["K"], dtype=float)
+        self.assertEqual(K.shape, (3, 3))
+        self.assertTrue(np.isfinite(K).all())
+        self.assertGreater(K[0, 0], 200.0)
+        self.assertGreater(K[1, 1], 200.0)
+        self.assertTrue(0.0 < K[0, 2] < cam["image_size"][0])
+        self.assertTrue(0.0 < K[1, 2] < cam["image_size"][1])
+        np.testing.assert_allclose(K[2], [0.0, 0.0, 1.0], atol=1e-9)
+        dist = np.asarray(cam["dist"], dtype=float)
+        self.assertGreaterEqual(dist.size, 4)
+        self.assertTrue(np.isfinite(dist).all())
+        T = np.asarray(cam["tool_from_camera"], dtype=float)
+        self.assertEqual(T.shape, (4, 4))
+        self.assertTrue(np.isfinite(T).all())
+        np.testing.assert_allclose(T[:3, :3].T @ T[:3, :3], np.eye(3), atol=1e-6)
+        self.assertAlmostEqual(float(np.linalg.det(T[:3, :3])), 1.0, places=6)
+        np.testing.assert_allclose(T[3], [0.0, 0.0, 0.0, 1.0], atol=1e-9)
+        # 腕部相机固连在夹爪背面支架：校验平移与光轴朝向处于合理物理范围。
+        self.assertTrue(-35.0 <= T[0, 3] <= 15.0)
+        self.assertTrue(30.0 <= T[1, 3] <= 95.0)
+        self.assertTrue(-135.0 <= T[2, 3] <= -55.0)
+        self.assertGreater(T[2, 2], 0.5)
         cal = self.cfg["gemini305"]["calibration"]
         self.assertIn("p1_kinematics_alignment", cal)
+        self.assertNotIn("T_ext_wrist", cal)
         home = self.cfg["home_deg"]
         self.assertEqual(self.kin.forward_chain(home)[0].shape, (5, 4, 4))
         np.testing.assert_allclose(self.kin.forward_tcp(home)[:3, 3],
@@ -816,12 +838,14 @@ class M21Test(unittest.TestCase):
         self.assertTrue(self.observe(q, point, t=.14, tracker=tracker).velocity_valid)
 
     def test_masked_corner_uses_rectified_square_only_when_both_spans_match(self):
-        # 夹指掩膜恰好切去约 7% 顶面。未修正的剩余轮廓质心偏约 1.5 mm。
+        # 夹指掩膜恰好切去约 7% 顶面。此测试专门验证 2D 顶面切片路径（fit_3d_cube=False）的
+        # 外接矩形中心补偿，避免被 3D 完整立方体立面拟合取代。
         point = np.array([300., 135., 38.8])
         q = np.array([-34.96046, 2.53994, 16.29099, 53.10025, -29.30602])
         image = render_top(self.kin, q, point, self.cfg["image_size"])
         mask = (image[:, :, 0] > 180).astype(np.uint8) * 255
-        tracker = WristBlueTracker(self.cfg, self.kin, yolo_gate=lambda _: [(.99, mask)])
+        cfg_2d = {**self.cfg, "wrist_tracker": {**self.cfg["wrist_tracker"], "fit_3d_cube": False}}
+        tracker = WristBlueTracker(cfg_2d, self.kin, yolo_gate=lambda _: [(.99, mask)])
         image[tracker.allowed == 0] = (220, 63, 18)
         obs = tracker.observe(image, .1, q, np.zeros(5), point[2])
         self.assertTrue(obs.touches_gripper)
@@ -884,15 +908,114 @@ class M21Test(unittest.TestCase):
         self.assertEqual(machine.state, State.LOST_RECOVERY)
 
     def test_wrist_velocity_compensates_camera_motion(self):
-        tracker = WristBlueTracker(self.cfg, self.kin)
+        # 3D 完整立方体渲染下验证相机自运动扣除；同时保留 2D 顶面切片（fit_3d_cube=False）回归。
         q = self.pose()
         target = np.array([230.0, -20.0, 60.0])
         qdot = np.deg2rad([-10, 6, -7, 4, 5])
+        tracker_3d = WristBlueTracker(self.cfg, self.kin)
         for index in range(11):
             t = index / 30
-            obs = self.observe(q + np.rad2deg(qdot * t), target, tracker=tracker, t=t, q_dot=qdot)
+            qi = q + np.rad2deg(qdot * t)
+            img = self._render_cube_3d(qi, target)
+            obs = tracker_3d.observe(img, t, qi, qdot, target[2])
         self.assertTrue(obs.velocity_valid)
         self.assertLess(np.linalg.norm(obs.s_dot_ext_px_s), 3.0)
+
+        cfg_2d = {**self.cfg, "wrist_tracker": {**self.cfg["wrist_tracker"], "fit_3d_cube": False}}
+        tracker_2d = WristBlueTracker(cfg_2d, self.kin)
+        for index in range(11):
+            t = index / 30
+            obs_2d = self.observe(q + np.rad2deg(qdot * t), target, tracker=tracker_2d, t=t, q_dot=qdot)
+        self.assertTrue(obs_2d.velocity_valid)
+        self.assertLess(np.linalg.norm(obs_2d.s_dot_ext_px_s), 3.0)
+
+    def _render_cube_3d(self, q_deg, target, *, yaw_deg=0.0, edge_mm=40.0, ruler=False):
+        cam = self.kin.forward_camera(q_deg)
+        a = np.deg2rad(yaw_deg)
+        Rz = np.array([[np.cos(a), -np.sin(a), 0.], [np.sin(a), np.cos(a), 0.], [0., 0., 1.]])
+        corners = np.array([
+            [-.5, -.5, 0.], [.5, -.5, 0.], [.5, .5, 0.], [-.5, .5, 0.],
+            [-.5, -.5, -1.], [.5, -.5, -1.], [.5, .5, -1.], [-.5, .5, -1.],
+        ])
+        edges = ((0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7))
+        t = np.linspace(0, 1, 9, endpoint=False)[:, None, None]
+        e0 = corners[[i for i, _ in edges]]
+        e1 = corners[[j for _, j in edges]]
+        xyz = np.asarray(target) + ((e0[None] + t * (e1 - e0)[None]).reshape(-1, 3) * edge_mm) @ Rz.T
+        pc = (xyz - cam[:3, 3]) @ cam[:3, :3]
+        size = self.cfg["image_size"]
+        img = np.full((size[1], size[0], 3), 38, dtype=np.uint8)
+        if np.any(pc[:, 2] <= 0):
+            return img
+        uv = cv2.projectPoints(pc, np.zeros(3), np.zeros(3), self.kin.K, self.kin.dist)[0][:, 0]
+        hull = cv2.convexHull(uv.astype(np.float32)).reshape(-1, 2)
+        cv2.fillConvexPoly(img, np.rint(hull).astype(np.int32), (220, 63, 18))
+        if ruler:
+            y0, y1 = float(np.min(hull[:, 1])), float(np.max(hull[:, 1]))
+            cv2.rectangle(img, (0, round(y0)), (size[0], round(y0 + 0.36 * (y1 - y0))), (118, 118, 118), cv2.FILLED)
+        return img
+
+    def test_wrist_3d_cube_fit_eliminates_oblique_sidewall_bias_and_handles_occlusion(self):
+        # 1. 高位大斜视（home_deg 视倾 ~39°）与 191214 s338 预抓（F5=-49.5° 视倾 ~20°）均消除 H1 偏心。
+        cfg_2d = {**self.cfg, "wrist_tracker": {**self.cfg["wrist_tracker"], "fit_3d_cube": False}}
+        t_3d = WristBlueTracker(self.cfg, self.kin, yolo_gate=False)
+        t_2d = WristBlueTracker(cfg_2d, self.kin, yolo_gate=False)
+        for name, q, target, yaw, min_old_bias in (
+            ("home_oblique", np.array(self.cfg["home_deg"]), np.array([317.24, 147.64, 38.54]), 70.5, 8.0),
+            ("s338_pregrasp", np.array([-35.82418, 24.04396, -17.49451, 69.23077, -49.53846]),
+             np.array([317.63, 147.09, 38.89]), 70.5, 2.5),
+            ("masked_corner", np.array([-34.96046, 2.53994, 16.29099, 53.10025, -29.30602]),
+             np.array([300.0, 135.0, 38.8]), 0.0, 3.0),
+        ):
+            with self.subTest(case=name):
+                img = self._render_cube_3d(q, target, yaw_deg=yaw)
+                img[t_3d.allowed == 0] = (220, 63, 18)
+                t_3d.reset()
+                t_2d.reset()
+                o3 = t_3d.observe(img, 1.0, q, np.zeros(5), float(target[2]))
+                o2 = t_2d.observe(img, 1.0, q, np.zeros(5), float(target[2]))
+                self.assertIsNotNone(o3)
+                self.assertTrue(o3.orientation_valid)
+                self.assertFalse(o3.partial_occlusion)
+                self.assertLess(float(np.linalg.norm(o3.center_base_mm[:2] - target[:2])), 0.3)
+                self.assertLess(abs(wrap_angle_90(o3.base_yaw_deg - yaw)), 1.0)
+                self.assertGreater(float(np.linalg.norm(o2.center_base_mm[:2] - target[:2])), min_old_bias)
+                self.assertIsNotNone(t_3d.last_fit_3d_ms)
+                self.assertLess(t_3d.last_fit_3d_ms, 10.0)
+
+        # 2. 直尺严重遮挡仍必须被 3D IoU 质量底线识别为 partial_occlusion，防止误放行。
+        q = self.pose()
+        pt = np.array([230.0, -20.0, 60.0])
+        t_3d.reset()
+        t_3d.observe(self._render_cube_3d(q, pt), 1.0, q, np.zeros(5), float(pt[2]))
+        occl = t_3d.observe(self._render_cube_3d(q, pt, ruler=True), 1.05, q, np.zeros(5), float(pt[2]))
+        self.assertIsNotNone(occl)
+        self.assertTrue(occl.partial_occlusion)
+        self.assertFalse(occl.orientation_valid)
+
+        # 3. 配置缺省兼容与非法类型校验。
+        raw = json.loads((CONFIG_DIR / "task2.json").read_text(encoding="utf-8"))
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp) / "task2.json"
+            legacy = json.loads(json.dumps(raw))
+            legacy["wrist_tracker"].pop("fit_3d_cube", None)
+            legacy["state_machine"].pop("max_dual_camera_xy_diff_mm", None)
+            p.write_text(json.dumps(legacy), encoding="utf-8")
+            loaded = load_config(p)
+            self.assertTrue(loaded["wrist_tracker"]["fit_3d_cube"])
+            self.assertAlmostEqual(loaded["state_machine"]["max_dual_camera_xy_diff_mm"], 2.5)
+            for bad in ("yes", 1, None):
+                broken = json.loads(json.dumps(raw))
+                broken["wrist_tracker"]["fit_3d_cube"] = bad
+                p.write_text(json.dumps(broken), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "fit_3d_cube"):
+                    load_config(p)
+            for bad in (0.0, -1.0, 100.0, True, float("nan")):
+                broken = json.loads(json.dumps(raw))
+                broken["state_machine"]["max_dual_camera_xy_diff_mm"] = bad
+                p.write_text(json.dumps(broken), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "max_dual_camera_xy_diff_mm"):
+                    load_config(p)
 
     def test_interaction_matrix_sign(self):
         q = self.pose()

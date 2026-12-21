@@ -4,6 +4,8 @@
 > **编写原则**：与即将开展的真机调试、参数微调、异常排障强相关的内容**结合当前代码逐层讲透**；纯数学推导和外围理论**只讲工程直觉并附优质外部链接**。  
 > **适用代码基线**：独立目录 [task2_visual_servoing/](../task2_visual_servoing/)（不改动 Task 1 的 `src/` 与 `config/local.json`）及 2026-12-11 重固机位封板标定 [gemini305_calibration.json](../task2_visual_servoing/config/gemini305_calibration.json)。
 >
+> **12 月 21 日晚更新**　双相机 5 mm 定位差已查清（`wrist_camera.json` 过冲 `4.0 mm` + 腕部立面偏心）。已离线落地[多姿手眼重标工具、3D 拟合与 2.5 mm 双机门卫](#wrist-calib-3dfit)，`wrist_camera.json` 数值待现场采 15 姿棋盘格过三重验收后写回。
+>
 > **12 月 21 日现场已停机**　[固定指碰块](#field-1221)，本次未闭爪。[静止入爪与离桌跟随](#static-entry)已离线复核，含 18° 预抓下限与越界终止。两机位置差待高位核对，未实机验收。
 >
 > **当前入口**　空爪先到[观察位 1](#observation-1)，每轮[实测桌面](#pick-table)。[低位单肩起身](#low-start)已在 19:01 单次通过。[末段反馈](#plunge-feedback)已分方向限制肩轴下压，待受监护验收。
@@ -27,6 +29,7 @@
 ## 目录
 
 - [第 0 章：全局地图与四步渐进式真机开跑](#第-0-章全局地图与四步渐进式真机开跑)
+  - [多姿态腕部手眼重标与双机 2.5 mm 门卫](#wrist-calib-3dfit)
   - [12 月 21 日现场停机、肩轴下压限幅、越界终止与复测边界](#field-1221) · [静止入爪与离桌核对](#static-entry)
   - [空爪启动与第一观察位](#observation-1) · [低位条件](#low-start) · [每轮桌高与容差](#pick-table)
   - [首拍超时、回抬与远伸悬停](#hover-pitch-limit) · [临时放宽对中](#hover-xy-trial)
@@ -77,6 +80,30 @@ flowchart TD
 ### 0.2 四步渐进式真机开跑（强烈建议按顺序过关）
 
 先验证桌面蓝块单抓，再联动叠放。**所有实机联调统一使用已加固的主入口 [run_task2_pick_stack.py](../task2_visual_servoing/scripts/run_task2_pick_stack.py)**（内含启动模式校验门控、写前观测时效保护、目标驱动平滑轨迹断流取消与量化限速）；原独立脚本 [run_m21_ibvs_pick.py](../task2_visual_servoing/scripts/run_m21_ibvs_pick.py) 冻结保留作历史 M2.1 归档基线，不再用于实机联调（其 `--no-gemini --fixed-top-z-mm` 仅作离线/归档对照）。
+
+<a id="wrist-calib-3dfit"></a>
+
+**多姿态腕部手眼重标与双机 2.5 mm 门卫（2026-12-21）**　在未完成腕部多姿手眼重标前，现行 `wrist_camera.json` 仍存在约 `4.0 mm` 工具系 X 过冲，进入 `FINAL_GRASP` 时会被新增的双相机一致性硬门卫（`state_machine.max_dual_camera_xy_diff_mm=2.5`）直接 `ABORT` 拦截，严禁跳过该门卫盲插。
+
+- **棋盘格摆放**：使用 `9×6` 格（`8×5` 内角点、`24.86 mm` 格宽、`2.65 mm` 板厚）黑白棋盘格，平放压实于桌面 **`X ≈ 260 mm, Y ≈ 0 mm`**，**长边（9 格方向）横向平行于桌面左右轴（基座 Y 轴）**，清空周围杂物、确认空爪且两相机无遮挡。
+- **受监护采集、求解、三重验收与写回命令**：
+  ```bash
+  # 0. 可选：纯离线预览 15 姿规划（F5 ∈ {-50,-90,-130}°, F4 ≤ 86°）
+  .venv-arm/bin/python task2_visual_servoing/scripts/calibrate_wrist_handeye.py capture --dry-run
+
+  # 1. 受监护实机采集（安全回 home_deg -> Gemini 自动锚定棋盘 -> 15 姿采集 -> 回 home_deg）
+  SESSION=outputs/wrist-handeye-calib/session-$(date +%Y%m%d-%H%M%S)
+  .venv-arm/bin/python task2_visual_servoing/scripts/calibrate_wrist_handeye.py capture --out-dir "$SESSION"
+
+  # 2. 离线联合求解 6DoF T_tool_cam + LOO-CV
+  .venv-arm/bin/python task2_visual_servoing/scripts/calibrate_wrist_handeye.py solve "$SESSION"
+
+  # 3. 自动化三重硬验收（棋盘 RMSE<2px/LOO<2.5px、零FK固定指+PCB、跨F5历史蓝块<1.5mm）
+  .venv-arm/bin/python task2_visual_servoing/scripts/calibrate_wrist_handeye.py verify --solution "$SESSION"
+
+  # 4. 三重 PASS 且眼检 gate2_jaw_tips_zoom.png 贴合后，备份并原子写回 Task 2 wrist_camera.json
+  .venv-arm/bin/python task2_visual_servoing/scripts/calibrate_wrist_handeye.py apply "$SESSION"
+  ```
 
 <a id="field-1221"></a>
 

@@ -123,7 +123,9 @@ class StaticPickTest(unittest.TestCase):
             t = .7 + .05*i
             wrist = replace(self.obs, timestamp_s=t, target_speed_mm_s=55., velocity_valid=i != 1,
                             s_dot_ext=np.array([1., -1.]))
-            ext = replace(self.ext, timestamp_s=t, center_xyz_base_mm=self.point+[12., 0., 0.]) if i else None
+            # 缓降流式阶段不因 Gemini 瞬时漂移或缺失中断；最终锁点帧需在双机一致性门限内或无外置。
+            ext = (replace(self.ext, timestamp_s=t, center_xyz_base_mm=self.point+[12., 0., 0.])
+                   if i in (1, 2) else None)
             with patch.object(self.machine.controller, "solve", wraps=self.machine.controller.solve) as solve:
                 action = self.machine.step(t, self.pre, np.zeros(5), wrist, ext)
             if i < 3:
@@ -132,6 +134,82 @@ class StaticPickTest(unittest.TestCase):
             self.assertIsNone(self.machine.last_speed_review)
         self.assertEqual(action.kind, ActionType.EXECUTE_GRASP)
         self.assertEqual(self.machine.state, State.FINAL_GRASP)
+
+    def test_dual_camera_xy_guard_aborts_mismatch_and_allows_consistent_grasp(self):
+        # 复现 12-21 19:12 s338 实录：腕部与外置 XY 相差 ~4.88 mm（> 2.5 mm）必须硬 ABORT，
+        # 修正至 <= 2.5 mm（如重标 T_tool_cam 后 ~1.2 mm）正常放行并记录诊断字段。
+        q = np.array([-35.82418, 24.04396, -17.49451, 69.23077, -49.53846])
+        wrist_top = np.array([322.354, 148.325, 38.892])
+        gem_top = np.array([317.634, 147.093, 38.892])
+        yaw = 70.505
+        for name, gem_xy, expect_abort in (
+            ("s338_uncalibrated_4.88mm", gem_top[:2], True),
+            ("s338_calibrated_1.20mm", wrist_top[:2] - np.array([0.61, 1.02]), False),
+        ):
+            with self.subTest(case=name):
+                m = runner._pick_machine(self.cfg, self.kin, self.kin.bounds, False,
+                                         table_z_mm=wrist_top[2] - 40., pick_only=True)
+                m.state = State.IBVS_DESCENT
+                m._descent_anchor = wrist_top[:2].copy()
+                m._descent_external = np.r_[gem_xy, wrist_top[2]]
+                m._descent_z = wrist_top[2] + 25.
+                for t in (0., .05, .10, .15):
+                    obs = replace(self.obs, timestamp_s=t, center_base_mm=wrist_top, base_yaw_deg=yaw)
+                    ext = ExternalCubeEstimate(np.r_[gem_xy, wrist_top[2]], wrist_top[2],
+                                               1700, .98, .98, (320, 240, 45, 45), t)
+                    action = m.step(t, q, np.zeros(5), obs, ext)
+                    if t < .13:
+                        self.assertEqual(action.kind, ActionType.STREAM_JOINTS)
+                if expect_abort:
+                    self.assertEqual(action.kind, ActionType.ABORT)
+                    self.assertEqual(m.state, State.ABORTED)
+                    self.assertIn("Dual-camera XY mismatch", action.reason)
+                    self.assertGreater(m.last_dual_camera_xy_diff_mm, 4.5)
+                    self.assertIsNotNone(m.last_dual_camera_delta_xy_mm)
+                    self.assertIsNotNone(m.last_dual_camera_tool_delta_xy_mm)
+                else:
+                    self.assertEqual(action.kind, ActionType.EXECUTE_GRASP)
+                    self.assertEqual(m.state, State.FINAL_GRASP)
+                    self.assertLessEqual(m.last_dual_camera_xy_diff_mm, 2.5)
+                    self.assertAlmostEqual(m.last_dual_camera_xy_diff_mm, np.hypot(0.61, 1.02), places=2)
+
+    def test_dual_camera_xy_metrics_logged_in_pick_decision_and_pick_plunge(self):
+        m = self.machine
+        m.state = State.IBVS_DESCENT
+        m._descent_anchor = self.point[:2].copy()
+        m._descent_external = self.point.copy()
+        m._descent_z = self.point[2] + 25.
+        m._stable_since = 0.0
+        arm, gemini, wrist, rows = Mock(), Mock(), Mock(), []
+        arm.motor_snapshot.return_value = (np.r_[self.pre, 45.], {})
+        arm.open_gripper_percent.return_value = 45.
+        ext_obs = replace(self.ext, center_xyz_base_mm=self.point - np.array([0.8, 0.6, 0.0]), timestamp_s=1.0)
+        gemini.get_latest_cube.return_value = ext_obs
+        gemini.get_capture_timestamp_s.return_value = 1.0
+        img_pre = render_top(self.kin, self.pre, self.point, self.cfg["image_size"])
+        wrist.read_latest.return_value = SimpleNamespace(timestamp_s=1.0, seq=1, bgr=img_pre)
+        live = SimpleNamespace(arm=arm, bounds=self.kin.bounds, poll=lambda: False, pick_table_z_mm=0.,
+                               args=runner._arguments(["--pick-only"]), motion_log=rows.append)
+        step = m.step
+        def one_plunge(now, q, qdot, obs, ext):
+            if wrist.read_latest.call_count == 1:
+                return step(now, q, qdot, replace(self.obs, timestamp_s=now), ext)
+            return StateAction(ActionType.DONE)
+
+        with (patch.object(runner, "time", SimpleNamespace(monotonic=lambda: 1., sleep=lambda _: None)),
+              patch.object(runner, "_pick_machine", return_value=m),
+              patch.object(m, "step", side_effect=one_plunge),
+              patch.object(arm, "move_smooth_to", side_effect=runner.MotionCanceled("stop test")),
+              redirect_stdout(io.StringIO())):
+            runner._run_pick(self.cfg, self.kin, live, gemini, wrist, yolo_gate=False)
+        decision = next(x for x in rows if x["event"] == "pick_decision")
+        plunge = next(x for x in rows if x["event"] == "pick_plunge")
+        self.assertAlmostEqual(decision["dual_camera_xy_diff_mm"], 1.0, places=2)
+        self.assertEqual(decision["dual_camera_delta_xy_mm"], [0.8, 0.6])
+        self.assertAlmostEqual(plunge["dual_camera_xy_diff_mm"], 1.0, places=2)
+        self.assertEqual(plunge["dual_camera_delta_xy_mm"], [0.8, 0.6])
+        self.assertEqual(len(plunge["dual_camera_tool_delta_xy_mm"]), 2)
+        json.dumps(rows, allow_nan=False)
 
     def test_only_static_descent_can_start_plunge_slightly_higher_at_the_same_grasp_depth(self):
         for dynamic, height, ready in ((False, 26.7, True), (False, 27.3, False),

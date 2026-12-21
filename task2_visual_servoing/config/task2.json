@@ -408,7 +408,8 @@
     "morph_size_px": 5,
     "capture_latency_s": 0.056,
     "min_rectified_area_ratio": 0.78,
-    "min_area_ratio_near_gripper": 0.91
+    "min_area_ratio_near_gripper": 0.91,
+    "fit_3d_cube": true
   },
   "ibvs": {
     "control_hz": 30.0,
@@ -451,6 +452,7 @@
     "settle_xy_mm": 2.0,
     "settle_speed_mm_s": 10.0,
     "max_descent_error_mm": 5.0,
+    "max_dual_camera_xy_diff_mm": 2.5,
     "push_speed_mm_s": 25.0,
     "push_shift_mm": 7.5,
     "static_after_hover": true,

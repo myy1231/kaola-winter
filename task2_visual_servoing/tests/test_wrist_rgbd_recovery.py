@@ -33,8 +33,34 @@ class WristRecoveryTest(unittest.TestCase):
     def setUp(self):
         self.tracker = WristBlueTracker(self.cfg, self.kin, yolo_gate=lambda _: [])
 
+    @staticmethod
+    def _render_cube_3d(kin, q_deg, point, size, *, yaw_deg=0.0, edge_mm=40.0, ruler=False):
+        cam = kin.forward_camera(q_deg)
+        a = np.deg2rad(yaw_deg)
+        Rz = np.array([[np.cos(a), -np.sin(a), 0.], [np.sin(a), np.cos(a), 0.], [0., 0., 1.]])
+        corners = np.array([
+            [-.5, -.5, 0.], [.5, -.5, 0.], [.5, .5, 0.], [-.5, .5, 0.],
+            [-.5, -.5, -1.], [.5, -.5, -1.], [.5, .5, -1.], [-.5, .5, -1.],
+        ])
+        edges = ((0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7))
+        t = np.linspace(0, 1, 9, endpoint=False)[:, None, None]
+        e0 = corners[[i for i, _ in edges]]
+        e1 = corners[[j for _, j in edges]]
+        xyz = np.asarray(point) + ((e0[None] + t * (e1 - e0)[None]).reshape(-1, 3) * edge_mm) @ Rz.T
+        pc = (xyz - cam[:3, 3]) @ cam[:3, :3]
+        img = np.full((size[1], size[0], 3), 38, dtype=np.uint8)
+        if np.any(pc[:, 2] <= 0):
+            return img
+        uv = cv2.projectPoints(pc, np.zeros(3), np.zeros(3), kin.K, kin.dist)[0][:, 0]
+        hull = cv2.convexHull(uv.astype(np.float32)).reshape(-1, 2)
+        cv2.fillConvexPoly(img, np.rint(hull).astype(np.int32), (220, 63, 18))
+        if ruler:
+            y0, y1 = float(np.min(hull[:, 1])), float(np.max(hull[:, 1]))
+            cv2.rectangle(img, (0, round(y0)), (size[0], round(y0 + 0.36 * (y1 - y0))), (118, 118, 118), cv2.FILLED)
+        return img
+
     def image(self, point, yaw=15., *, ruler=False):
-        img = render_top(self.kin, self.q, point, self.cfg["image_size"], yaw_deg=yaw, ruler=ruler)
+        img = self._render_cube_3d(self.kin, self.q, point, self.cfg["image_size"], yaw_deg=yaw, ruler=ruler)
         mask = (img[:, :, 0] > 180).astype(np.uint8) * 255
         img[self.tracker.allowed == 0] = (220, 63, 18)
         return img, mask

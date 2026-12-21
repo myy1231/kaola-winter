@@ -2,6 +2,7 @@
 
 ## 当前摘要与记录导航
 
+- **12 月 21 日晚双相机诊断与 3D 拟合**　[3D 拟合耗时与双机一致性日志](#wrist-calib-3dfit)。`WristBlueTracker` 开启 `fit_3d_cube=true`，6 份实录流式耗时中位 `1.27 ms`（P95 `2.11 ms`）；`pick_decision` 与 `pick_plunge` 新增 `dual_camera_xy_diff_mm`、`dual_camera_delta_xy_mm`、`dual_camera_tool_delta_xy_mm`，超 `2.5 mm` 拒绝进入下探。
 - **19:12 接触停机**　[只读、悬停、俯角与下探实录](#field-1221)。固定指碰块，疑似顶棱。实机采用预抓下限 20°，指定 18° 后仅作离线验证。下探越界新增停止事件与冻结回读标志。[静止入爪日志](#static-entry)区分计划让位和实测跟随误差。
 - **12 月 21 日腕部原图**　[CPU 重跑检测和决策](#raw-descent)覆盖 938 帧，另查 35 帧贴近夹指的跟踪图。预抓允许略高接入后 8 段完整缓降均生成计划，其中 2 段触发更早，另有 1 段人工中断。后续反馈来自旧日志，实机待测。
 - **静止缓降**　[悬停趋势与卡点字段](#static-descent)加入 `pick_decision`。默认平放从缓降起免推块测速和移位检查，仍须腕部对中与相机在线。待实机验收。
@@ -18,6 +19,7 @@
 
 | 锚点 / 章节 | 涵盖内容 |
 | --- | --- |
+| [3D 拟合与双机一致日志](#wrist-calib-3dfit) | 腕部 3D 轮廓拟合耗时、H1 回归与 `dual_camera_*` 新增日志字段 |
 | [静止入爪日志](#static-entry) | 估算指尖余量、实测俯角、横移与持物起升对照 |
 | [现场实录](#field-1221) | 12 月 21 日双路采样、预抓俯角、固定指碰块、回抬时序与停止事件 |
 | [原图复核](#raw-descent) | 腕部 YOLO、曝光位姿、夹指遮角、预抓高度与首次计划样本 |
@@ -53,6 +55,15 @@
 运行 `.venv-arm/bin/python -m task2_visual_servoing.scripts.check_pick_recording outputs/task2-so101-runs/run-20261220-222217-7gx5Qm`。共 1,066 个采样，1,062 次成功流式写入，1 次否决。因结尾 `KeyboardInterrupt`，核验结果为 `paired=false`，唯一问题 `run_error=1`。没有记录存图失败。
 
 按 `sample_id=3` 关联 `pick_sample`、`pick_decision`、`pick_stream`。腕部 682 号帧采样读完时仅 26.1 ms，YOLO 耗时 92.328 ms（整轮中位 13.981 ms）。决策完成时 `decision_s - receive_s` 为 127.953 ms。量化后写前再次检查，超过 130 ms 触发冻结。冻结返回时帧龄约 149.862 ms，不能当成检查瞬间的精确帧龄。第 4 拍恢复发送，第 5 拍测速有效。保留时效保护和重建测速，未据此认定存图或 GPU 是延迟根因。
+
+<a id="wrist-calib-3dfit"></a>
+
+### 2026-12-21 腕部 3D 立方体拟合与双相机一致性日志
+
+[双相机 5 mm 修复](Task2视觉伺服与深度感知规划.md#wrist-calib-3dfit)离线覆盖 `run-20261221-{185859,190042,190153,191214}-*` 与 `run-20261220-{193347,231131}-*` 六份历史实录原图。
+
+- `WristBlueTracker` 默认启用 `wrist_tracker.fit_3d_cube=true`，流式连续跟踪 360 帧拟合中位耗时 `1.27 ms`（P95 `2.11 ms`），冷启动 401 帧中位 `1.82 ms`（P95 `2.60 ms`），实时耗时通过 `last_fit_3d_ms` 暴露。
+- `pick_decision` 与 `pick_plunge` 新增 3 个可选字段（旧日志可缺省）：`dual_camera_xy_diff_mm`（基座 XY 模长，mm）、`dual_camera_delta_xy_mm`（`wrist - gemini` 基座 XY，mm）、`dual_camera_tool_delta_xy_mm`（同向量转至工具系 XY，mm，便于区分固定指侧与切向偏差）。进入 `FINAL_GRASP` 前超过 `state_machine.max_dual_camera_xy_diff_mm`（默认 `2.5 mm`）直接中止并记录原因。
 
 <a id="static-entry"></a>
 

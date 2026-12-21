@@ -643,11 +643,26 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
         raw_review = getattr(machine, "last_speed_review", None)
         review = raw_review if isinstance(raw_review, SpeedReviewResult) else None
         if log is not None:
+            raw_dual_diff = getattr(machine, "last_dual_camera_xy_diff_mm", None)
+            dual_diff = float(raw_dual_diff) if isinstance(raw_dual_diff, (int, float, np.floating)) and np.isfinite(raw_dual_diff) else None
+            raw_dual_delta = getattr(machine, "last_dual_camera_delta_xy_mm", None)
+            dual_delta = raw_dual_delta if isinstance(raw_dual_delta, np.ndarray) else None
+            raw_dual_tool = getattr(machine, "last_dual_camera_tool_delta_xy_mm", None)
+            dual_tool = raw_dual_tool if isinstance(raw_dual_tool, np.ndarray) else None
+            if dual_diff is None and wrist_obs is not None and ext is not None:
+                delta_xy = np.asarray(wrist_obs.center_base_mm[:2], dtype=float) - np.asarray(ext.center_xyz_base_mm[:2], dtype=float)
+                if np.isfinite(delta_xy).all():
+                    dual_diff = float(np.linalg.norm(delta_xy))
+                    dual_delta = delta_xy
+                    dual_tool = kin.forward_tool(pose[:5])[:2, :2].T @ delta_xy
             log({"event": "pick_decision", "phase": "M2.1", "sample_id": sample_id,
                  "decision_s": time.monotonic(), "state": machine.state.name,
                  "action": action.kind.name, "reason": action.reason,
                  "static_descent": static_descent, "settle_blocker": machine.settle_blocker,
                  "hover_trend_mm_s": machine.hover_trend_mm_s,
+                 "dual_camera_xy_diff_mm": None if dual_diff is None else round(dual_diff, 3),
+                 "dual_camera_delta_xy_mm": None if dual_delta is None else np.asarray(dual_delta, float).round(3).tolist(),
+                 "dual_camera_tool_delta_xy_mm": None if dual_tool is None else np.asarray(dual_tool, float).round(3).tolist(),
                  "speed_trend_mm_s": None if review is None or review.trend is None else round(review.trend, 2),
                  "speed_review": None if review is None else review.status,
                  "speed_review_verdict": None if review is None else review.verdict,
@@ -810,12 +825,21 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             if frame_only:
                 print(f"M2.1 静止下探，固定指让位 {action.jaw_offset_mm:.2f} mm，保留相机在线检查", flush=True)
             if log is not None:
+                raw_p_diff = getattr(machine, "last_dual_camera_xy_diff_mm", None)
+                plunge_dual_diff = float(raw_p_diff) if isinstance(raw_p_diff, (int, float, np.floating)) and np.isfinite(raw_p_diff) else None
+                raw_p_delta = getattr(machine, "last_dual_camera_delta_xy_mm", None)
+                plunge_dual_delta = raw_p_delta if isinstance(raw_p_delta, np.ndarray) else None
+                raw_p_tool = getattr(machine, "last_dual_camera_tool_delta_xy_mm", None)
+                plunge_dual_tool = raw_p_tool if isinstance(raw_p_tool, np.ndarray) else None
                 log({"event": "pick_plunge", "sample_id": sample_id,
                      "check_plunge_shift": not frame_only,
                      "tilt_deg": getattr(machine, "last_grasp_tilt_deg", None),
                      "lift_inset_mm": action.lift_inset_mm, "jaw_offset_mm": action.jaw_offset_mm,
                      "target_xy_mm": None if action.target_xy_mm is None else action.target_xy_mm.tolist(),
-                     "fixed_normal_xy": None if action.jaw_target is None else action.jaw_target.fixed_normal_xy.tolist()})
+                     "fixed_normal_xy": None if action.jaw_target is None else action.jaw_target.fixed_normal_xy.tolist(),
+                     "dual_camera_xy_diff_mm": None if plunge_dual_diff is None else round(plunge_dual_diff, 3),
+                     "dual_camera_delta_xy_mm": None if plunge_dual_delta is None else np.asarray(plunge_dual_delta, float).round(3).tolist(),
+                     "dual_camera_tool_delta_xy_mm": None if plunge_dual_tool is None else np.asarray(plunge_dual_tool, float).round(3).tolist()})
             observation_deadline: float | None = None
             observation_source = observation_q = None
             observation_self_occluded = False
