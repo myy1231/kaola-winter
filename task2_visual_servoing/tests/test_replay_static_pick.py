@@ -14,6 +14,7 @@ import numpy as np
 from ..config.loader import load_config
 from ..core.kinematics import SO101Kinematics
 from ..scripts import replay_static_pick as replay
+from ..scripts import replay_wrist_descent as wrist
 
 
 class ReplayPickTest(unittest.TestCase):
@@ -60,6 +61,37 @@ class ReplayPickTest(unittest.TestCase):
             with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failure:
                 replay.main(["log", "--sim-root", "unused", *args])
             self.assertEqual(failure.exception.code, 2)
+
+    def test_recorded_attempts_keep_incomplete_tail_separate(self):
+        descent = dict(self.sample, event="descent")
+        self.write(self.sample, descent, dict(event="pick_plunge"), self.sample, descent, descent,
+                   dict(event="error", type="KeyboardInterrupt"))
+        attempts = list(wrist.segments(self.path))
+        self.assertEqual([(len(h), len(d), recorded) for h, d, recorded in attempts],
+                         [(1, 1, True), (1, 2, False)])
+        with self.assertRaisesRegex(ValueError, "no paired exposure"):
+            cfg = load_config()
+            wrist.replay_segment(cfg, SO101Kinematics(cfg), False, self.path.parent, *attempts[0])
+
+    def test_recorded_images_use_exposure_pose_and_only_first_plan(self):
+        cfg = load_config()
+        kin = SO101Kinematics(cfg)
+        top = np.array([230., -20., 40.])
+        q = kin.topdown_ik(top+[0., 0., 25.], 25., 0., seed=np.array([-10., -27., 31., 77., -90.]))
+        image = replay.render_top(kin, q, top, cfg["image_size"])
+        anchor = dict(self.sample, joint_deg=q.tolist(), wrist_mm=top.tolist(), joint_s=0.)
+        rows = [dict(anchor, event="descent", sample_id=i+4, raw_bmp=f"/old/machine/{i}.bmp",
+                     q_image_deg=q.tolist(), dq_image_rad_s=[0.]*5, receive_s=i*.04,
+                     joint_s=i*.04+.001, read_end_s=i*.04+.002) for i in range(1, 10)]
+        with patch.object(wrist.cv2, "imread", return_value=image) as read:
+            data = wrist.replay_segment(cfg, kin, False, self.path.parent, [anchor], rows, True)
+        self.assertEqual(read.call_args_list[0].args[0], str(self.path.parent / "wrist/1.bmp"))
+        self.assertEqual(read.call_count, len(rows))
+        self.assertEqual(data["actions"]["EXECUTE_GRASP"], 1)
+        self.assertLess(data["first"]["sample_id"], rows[-1]["sample_id"])
+        rows[0]["joint_s"] = anchor["joint_s"]
+        with patch.object(wrist.cv2, "imread", return_value=image), self.assertRaisesRegex(ValueError, "clock"):
+            wrist.replay_segment(cfg, kin, False, self.path.parent, [anchor], rows, True)
 
     def test_ideal_bus_reaches_grasp_and_lift_without_opening_a_port(self):
         cfg = load_config()

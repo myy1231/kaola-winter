@@ -35,6 +35,9 @@ python -m task2_visual_servoing.scripts.test_task2_pbvs_sim_offline
 # 离线重放裸桌启动自检 NPZ 或历史 gemini/ 帧目录
 python -m task2_visual_servoing.scripts.replay_bare_table <startup_plane.npz 或目录>
 
+# 只读重跑已录制缓降的腕部 YOLO 和首次抓取决策，需本地权重和原图
+python -B -m task2_visual_servoing.scripts.replay_wrist_descent --cpu <run_dir>
+
 # 从首次悬停到位后跑实际夹取控制，使用相邻仿真树的五轴响应
 python -B -m task2_visual_servoing.scripts.replay_static_pick <run_dir> --sim-root ../kaola-winter-task2-sim --sweep
 
