@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, auto
 
 import numpy as np
@@ -90,6 +90,8 @@ class M21StateMachine:
             SpeedReview(self.cfg) if review_cfg.get("enabled", True) else None
         )
         self.last_speed_review: SpeedReviewResult | None = None
+        self.settle_blocker: str | None = None
+        self.hover_trend_mm_s: float | None = None
         self._descent_anchor = None
         self._descent_external = None
         self._descent_z = None
@@ -114,6 +116,12 @@ class M21StateMachine:
         self.poll_fn = poll_fn
         self.plunge_visible: Callable[[np.ndarray, np.ndarray, float], bool] | None = None
         self.target_self_occluded: Callable[[np.ndarray, np.ndarray, float], bool] | None = None
+
+    @property
+    def static_descent(self) -> bool:
+        """仅平放定高、明确选择静止且未要求移位保护时，悬停通过后按静止目标对中。"""
+        return (self.fixed_z is not None and self.require_external and not self.check_plunge_shift
+                and self.cfg.get("static_after_hover", False))
 
     def _poll(self) -> None:
         if self.poll_fn is not None:
@@ -215,14 +223,38 @@ class M21StateMachine:
         self._verify_retreat = True
         return self._issue(StateAction(ActionType.SMOOTH_MOVE, goal, fine=True, reason=reason))
 
-    def _settled(self, condition: bool, now: float, duration: float) -> bool:
-        """条件须连续成立 duration 秒，任一帧失败即重新计时。"""
-        if not condition:
+    def reset_settling(self) -> None:
+        """写前取消后重新收敛，禁止把未实际下发的周期计入稳定期。"""
+        self._stable_since = None
+        if self.static_descent and self.speed_review is not None:
+            self.speed_review.reset()
+
+    def _hover_speed_ok(self, obs: WristObservation) -> bool:
+        """静止模式允许短时间差分尖峰由同一批有效新帧的趋势复核。"""
+        valid = obs.velocity_valid and np.isfinite(obs.target_speed_mm_s)
+        if self.static_descent and self.speed_review is not None:
+            if not valid or obs.partial_occlusion or not obs.orientation_valid:
+                self.speed_review.reset()
+                return False
+            self.hover_trend_mm_s = self.speed_review.fit(obs.timestamp_s, obs.center_base_mm[:2])
+        threshold = self.cfg["settle_speed_mm_s"]
+        return valid and (obs.target_speed_mm_s <= threshold or (
+            obs.target_speed_mm_s <= self.cfg["push_speed_mm_s"]
+            and self.hover_trend_mm_s is not None and self.hover_trend_mm_s <= threshold
+        ))
+
+    def _settled(self, conditions: tuple[tuple[str, bool], ...], now: float, duration: float) -> bool:
+        """只记录首个不满足条件，便于区分对中、测速、机械到位和等待计时。"""
+        self.settle_blocker = next((name for name, passed in conditions if not passed), None)
+        if self.settle_blocker is not None:
             self._stable_since = None
             return False
         if self._stable_since is None:
             self._stable_since = now
-        return now - self._stable_since >= duration
+        if now - self._stable_since < duration:
+            self.settle_blocker = "dwell"
+            return False
+        return True
 
     def grasp_observation_ok(self, now: float, q: np.ndarray, obs: WristObservation | None,
                              ext: ExternalCubeEstimate | None) -> bool:
@@ -243,18 +275,18 @@ class M21StateMachine:
             return "wrist target partially occluded"
         if not obs.orientation_valid:
             return "wrist orientation invalid"
-        if self.require_external and ext is None:
+        if not self.static_descent and self.require_external and ext is None:
             return "Gemini estimate missing, stale or invalid"
         if self._descent_anchor is None:
             return "wrist anchor missing"
         # 两路各自相对下降起点测移位，不能把两相机的固定偏差算作推块。
-        if ext is not None and self._descent_external is not None:
+        if not self.static_descent and ext is not None and self._descent_external is not None:
             shift = guarded_shift_mm(ext, self._descent_external)
             if not shift <= cfg["push_shift_mm"]:
                 return f"Gemini XYZ shift {shift:.2f} mm (limit {cfg['push_shift_mm']:g})"
         target = obs.center_base_mm[:2]
         shift = np.linalg.norm(target - self._descent_anchor)
-        if not shift <= cfg["push_shift_mm"]:
+        if not self.static_descent and not shift <= cfg["push_shift_mm"]:
             return f"wrist XY shift {shift:.2f} mm (limit {cfg['push_shift_mm']:g})"
         error = np.linalg.norm(target - self.kin.forward_tcp(q)[:2, 3])
         if not error <= cfg["max_descent_error_mm"]:
@@ -265,6 +297,8 @@ class M21StateMachine:
         roll = abs(self.controller.roll_error(q, obs))
         if not roll <= 6.0:
             return f"yaw error {roll:.2f} deg (limit 6)"
+        if self.static_descent:
+            return None
         # 仅在其他保护全部通过后，才允许区分测速重建和真实异常。
         if not obs.velocity_valid:
             return self._NO_VELOCITY
@@ -421,6 +455,9 @@ class M21StateMachine:
     def _stream(self, q: np.ndarray, obs: WristObservation, z: float, dt: float,
                 *, descent: bool = False, z_ff: float = 0.0, xy_enabled: bool = True,
                 min_tcp_z_mm: float | None = None) -> StateAction:
+        if self.state == State.IBVS_DESCENT and self.static_descent:
+            # 位置、朝向仍用本帧，静止目标不把帧间差分噪声作为前馈送给控制器。
+            obs = replace(obs, velocity_valid=False)
         result = self.controller.solve(q, obs, self.z_top_mm, z, self.cfg["tilt_deg"], dt,
                                        descent=descent, v_z_ff_m_s=z_ff, xy_enabled=xy_enabled,
                                        min_tcp_z_mm=min_tcp_z_mm)
@@ -437,7 +474,10 @@ class M21StateMachine:
         和 rad/s。两路观测可缺失，平滑运动或抓取须回报完成后才发下一条动作。
         """
         now = now_s
-        self.last_speed_review = SpeedReviewResult() if self.speed_review is not None else None
+        self.hover_trend_mm_s = None
+        self.settle_blocker = None
+        self.last_speed_review = (SpeedReviewResult() if self.speed_review is not None
+                                  and not self.static_descent else None)
         if self.state == State.DONE:
             return StateAction(ActionType.DONE)
         if self.state == State.ABORTED:
@@ -523,7 +563,7 @@ class M21StateMachine:
             return StateAction(ActionType.HOLD, reason="Waiting for a fresh recovery target")
 
         if self.state == State.IBVS_DESCENT:
-            review = self.speed_review
+            review = None if self.static_descent else self.speed_review
             fault = self._descent_fault(q, obs, ext, check_speed=review is None)
             last = self._last_descent_velocity_s
             if review is not None:
@@ -552,18 +592,19 @@ class M21StateMachine:
                     last = None
                 else:
                     review.reset()
-            # 腕部完全漏检时，Gemini 可以短暂维持目标锁，不能代替腕部测速或授权下降。
-            # 固定使用最后有效腕部时间和初始锚点，外置连续来帧也不能延长等待。
-            if (obs is None and ext is not None and ext.timestamp_s is not None
-                    and last is not None and now - ext.timestamp_s <= cfg["wrist_max_age_s"]
-                    and now - last <= cfg["lost_s"] and self._descent_external is not None
-                    and guarded_shift_mm(ext, self._descent_external) <= cfg["push_shift_mm"]
+            # 短缺帧只允许原位等腕部，不能继续走。动态模式还需外置目标锁。
+            if (obs is None and last is not None and now - last <= cfg["lost_s"]
+                    and (self.static_descent or (
+                        ext is not None and ext.timestamp_s is not None
+                        and now - ext.timestamp_s <= cfg["wrist_max_age_s"] and self._descent_external is not None
+                        and guarded_shift_mm(ext, self._descent_external) <= cfg["push_shift_mm"]))
                     and self._descent_anchor is not None
                     and np.linalg.norm(tcp[:2] - self._descent_anchor) <= cfg["max_descent_error_mm"]
                     and tcp[2] >= self.z_top_mm + cfg["pregrasp_clearance_mm"] - .8):
                 self._stable_since = None
                 self.controller.reset()
-                return StateAction(ActionType.HOLD, reason="Gemini tracking, waiting for wrist target")
+                return StateAction(ActionType.HOLD, reason="Waiting for wrist target" if self.static_descent
+                                   else "Gemini tracking, waiting for wrist target")
             # 跟踪器在帧间隔过长或写前取消后重新建锁，首帧无法差分。
             # 仅允许近期连续缓降中的新帧原位等一次，不能用零速替代无效速度。
             if (fault == self._NO_VELOCITY and last is not None
@@ -588,16 +629,21 @@ class M21StateMachine:
             speed = cfg["descent_speed_mm_s"] * min(1., self.nominal_dt / dt) * ratio
             self._descent_z = max(pregrasp_z, max(self._descent_z, tcp[2]) - speed * dt)
             ff = -min(speed, self.controller.cfg["lambda_z"] * max(tcp[2] - pregrasp_z, 0.0)) * 0.001
-            # 切入盲区前须在预抓高度对准，且目标（瞬时与趋势）和机械臂都已稳定。
+            # 预抓高度对准且机械臂已稳定。动态模式额外复核瞬时与趋势速度。
             trend_ok = review is None or (
                 review.trend is not None and np.isfinite(review.trend) and review.trend <= cfg["settle_speed_mm_s"]
             )
-            final_ready = (abs(tcp[2] - pregrasp_z) <= 0.8 and error <= cfg["settle_xy_mm"]
-                           and obs.velocity_valid and obs.target_speed_mm_s <= cfg["settle_speed_mm_s"]
-                           and trend_ok
-                           and np.linalg.norm(q_dot) < 0.1
-                           and abs(np.rad2deg(self.kin.tilt_and_jacobian(q)[0]) - cfg["tilt_deg"])
-                           <= self.kin.tilt_tol_deg)
+            speed_ok = self.static_descent or (
+                obs.velocity_valid and obs.target_speed_mm_s <= cfg["settle_speed_mm_s"] and trend_ok
+            )
+            final_ready = (
+                ("pregrasp_z", abs(tcp[2] - pregrasp_z) <= .8),
+                ("pregrasp_xy", error <= cfg["settle_xy_mm"]),
+                ("target_speed", speed_ok),
+                ("arm_speed", np.linalg.norm(q_dot) < .1),
+                ("tilt", abs(np.rad2deg(self.kin.tilt_and_jacobian(q)[0]) - cfg["tilt_deg"])
+                 <= self.kin.tilt_tol_deg),
+            )
             if self._settled(final_ready, now, cfg["final_settle_s"]):
                 if self.grasp_tilt_deg is None:
                     plunge = self._plan_plunge(tcp, final_z, q)
@@ -623,11 +669,11 @@ class M21StateMachine:
 
         if self.fixed_z is not None and self.require_external and ext is None:
             self.controller.reset()
-            self._stable_since = None
+            self.reset_settling()
             return StateAction(ActionType.HOLD, reason="Waiting for Gemini cube within table height tolerance")
         if obs is None:
             self.controller.reset()
-            self._stable_since = None
+            self.reset_settling()
             if self._lost_since is None:
                 self._lost_since = now
             if now - self._lost_since >= cfg["lost_s"]:
@@ -639,15 +685,16 @@ class M21StateMachine:
         self._lost_since = None
         height_error = abs(tcp[2] - self._hover_z())
         error = np.linalg.norm(obs.center_base_mm[:2] - tcp[:2])
-        # 静止收敛的 9 项条件须连续成立：允许抓取、无遮挡、偏航可信、
-        # 速度有效且足够慢、所需外置观测新鲜、XY 对准、高度到位、偏航对准、边界有余量。
         settled = (
-            not self.track_only and not obs.partial_occlusion and obs.orientation_valid
-            and obs.velocity_valid and obs.target_speed_mm_s <= cfg["settle_speed_mm_s"]
-            and (not self.require_external or ext is not None)
-            and error <= self.hover_settle_xy_mm and height_error < 1.5
-            and abs(self.controller.roll_error(q, obs)) <= 3.0
-            and self.kin.workspace_signed_margin_mm(obs.center_base_mm[:2]) >= cfg["min_grasp_margin_mm"]
+            ("track_only", not self.track_only),
+            ("occlusion", not obs.partial_occlusion),
+            ("orientation", obs.orientation_valid),
+            ("target_speed", self._hover_speed_ok(obs)),
+            ("gemini", not self.require_external or ext is not None),
+            ("hover_xy", error <= self.hover_settle_xy_mm),
+            ("hover_z", height_error < 1.5),
+            ("yaw", abs(self.controller.roll_error(q, obs)) <= 3.0),
+            ("workspace", self.kin.workspace_signed_margin_mm(obs.center_base_mm[:2]) >= cfg["min_grasp_margin_mm"]),
         )
         if self._settled(settled, now, cfg["settle_s"]):
             # 保存两路起始位置，供下降中检测被推或滑动。
@@ -656,7 +703,7 @@ class M21StateMachine:
             self._last_descent_velocity_s = obs.timestamp_s
             self._descent_z = self._hover_z()
             self._transition(State.IBVS_DESCENT, now, "Wrist target settled")
-            if self.speed_review is not None:
+            if self.speed_review is not None and not self.static_descent:
                 self.speed_review.seed(obs.timestamp_s, obs.center_base_mm[:2])
         return self._stream(q, obs, self._hover_z(), dt,
                             xy_enabled=tcp[2] >= self._hover_z() - 8.0,

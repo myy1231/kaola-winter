@@ -1164,7 +1164,7 @@ class M21Test(unittest.TestCase):
     def test_descent_fault_identifies_drift_push_and_loss(self):
         from task2_visual_servoing.scripts.run_task2_pick_stack import _pick_machine
         machine = _pick_machine(self.cfg, self.kin, self.kin.bounds, False)
-        self.assertFalse(machine.check_plunge_shift)  # 末段选项不得影响缓降双路移位检查。
+        self.assertFalse(machine.check_plunge_shift)  # 未指定平放高度时仍检查缓降双路移位。
         q = np.array([-48.48, 17.71, -20.75, 72.84, -112.92])
         point = np.array([273.28, 191.01, 37.])
         machine._descent_anchor = point[:2]
@@ -1509,6 +1509,11 @@ class M21Test(unittest.TestCase):
             self.assertEqual(load_config(config)["state_machine"]["blue_height_tol_mm"], 4.2)
             del cfg["state_machine"]["blue_height_tol_mm"]
             del cfg["state_machine"]["blue_on_table"]
+            cfg["state_machine"]["static_after_hover"] = "false"
+            config.write_text(json.dumps(cfg))
+            with self.assertRaisesRegex(ValueError, "static_after_hover"):
+                load_config(config)
+            del cfg["state_machine"]["static_after_hover"]
             cfg["state_machine"]["check_plunge_shift"] = "false"
             config.write_text(json.dumps(cfg))
             with self.assertRaisesRegex(ValueError, "check_plunge_shift"):

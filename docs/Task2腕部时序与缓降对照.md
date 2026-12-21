@@ -2,6 +2,7 @@
 
 ## 当前摘要与记录导航
 
+- **静止缓降**　[悬停趋势与卡点字段](#static-descent)加入 `pick_decision`。默认平放从缓降起免推块测速和移位检查，仍须腕部对中与相机在线。待实机验收。
 - **12 月 21 日静止块**　[末段在线时效](#plunge-feedback)看 `gemini_capture_s`，不再依赖检测结果。仅离线验证，待受监护复测。
 - **单抓临时对照**　[悬停对中选项与日志](#hover-xy-trial)仅放宽进入缓降的 XY 容差，单次生效。22:42 已进入下探，[第 12 步偏高冻结](#plunge-feedback)。途中高度暂停线改为 3.5 mm，开启移位检查时自遮挡窗口改为 4 s，闭爪前仍 <3 mm。新控制仅离线通过。
 - **12 月 20 日 22:22**　[首个跟踪样本写前超时](#hover-expiry)仅 1 次，下一拍恢复。后续掉高回抬与持续失配见[悬停记录](Task2视觉伺服与深度感知规划.md#hover-pitch-limit)。F4 约束重解仅离线验证，未改时效和日志接口。
@@ -15,6 +16,7 @@
 
 | 锚点 / 章节 | 涵盖内容 |
 | --- | --- |
+| [悬停趋势与卡点](#static-descent) | 静止模式、稳定计时、写前取消、动态恢复 |
 | [临时对中选项](#hover-xy-trial) | 单抓对照的两档门限与日志兼容 |
 | [悬停首拍与写前复核](#hover-expiry) | 区分采样帧龄、决策帧龄与写前否决 |
 | [末段反馈日志](#plunge-feedback) | 采集与检测时间、等帧、测速恢复、锁定线、22:42 肩肘反向、暂停与闭爪门限、移位开关和自遮挡时限 |
@@ -45,6 +47,14 @@
 运行 `.venv-arm/bin/python -m task2_visual_servoing.scripts.check_pick_recording outputs/task2-so101-runs/run-20261220-222217-7gx5Qm`。共 1,066 个采样，1,062 次成功流式写入，1 次否决。因结尾 `KeyboardInterrupt`，核验结果为 `paired=false`，唯一问题 `run_error=1`。没有记录存图失败。
 
 按 `sample_id=3` 关联 `pick_sample`、`pick_decision`、`pick_stream`。腕部 682 号帧采样读完时仅 26.1 ms，YOLO 耗时 92.328 ms（整轮中位 13.981 ms）。决策完成时 `decision_s - receive_s` 为 127.953 ms。量化后写前再次检查，超过 130 ms 触发冻结。冻结返回时帧龄约 149.862 ms，不能当成检查瞬间的精确帧龄。第 4 拍恢复发送，第 5 拍测速有效。保留时效保护和重建测速，未据此认定存图或 GPU 是延迟根因。
+
+<a id="static-descent"></a>
+
+## 2026-12-21 静止缓降与决策字段
+
+`pick_decision.static_descent` 表示本轮是否启用悬停后静止假设。`hover_trend_mm_s` 为悬停趋势，单位 mm/s。仅有效新帧更新三帧拟合，重复时间不增加样本。悬停不允许无效速度进入缓降。静止模式缓降不使用推块速度，`speed_review*` 和 `speed_trend_mm_s` 可为空，原始 `speed_mm_s` 仍可查。旧日志缺新字段，按旧配置解释。
+
+`settle_blocker` 记录首个未通过项。悬停检查跟踪模式、遮挡、偏航可信度、目标速度、外置估计、XY、Z、偏航和工作区。预抓看 `pregrasp_z`、`pregrasp_xy`、动态模式的 `target_speed`、`arm_speed`、`tilt`。`dwell` 表示条件已通过、稳定时长未满。未执行稳定检查或已通过时为空，结合 `action`、`reason` 和 `pick_stream.veto` 看。写前否决重置稳定时间，不能跨冻结累计。[实录与合成对照](Task2视觉伺服与深度感知规划.md#static-descent)。
 
 <a id="plunge-feedback"></a>
 

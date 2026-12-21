@@ -104,7 +104,7 @@ def _pick_machine(cfg: dict, kin: SO101Kinematics, bounds: Bounds, track_only: b
                   poll_fn: Callable[[], None] | None = None, table_z_mm: float | None = None,
                   relax_hover_xy: bool = False, pick_only: bool = False) -> M21StateMachine:
     stack = cfg["m22_stack"]
-    # 追踪和缓降始终检查外置观测，仅末段可独立关闭蓝块移位检查。
+    # 外置建立初始锁定。平放静止模式由腕部继续精对中，外置只需在线。
     top = None if table_z_mm is None else table_z_mm + stack["cube_edge_mm"]
     machine = M21StateMachine(
         cfg, kin, StackedIBVSController(cfg, kin, bounds), track_only,
@@ -493,6 +493,9 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
     observe_samples = getattr(live.args, "observe_samples", None)
     compare = getattr(live.args, "compare_frames", False)
     log = getattr(live, "motion_log", None)
+    static_descent = machine.static_descent is True
+    if static_descent and not live.args.track_only and observe_samples is None:
+        print("M2.1 静止抓取：悬停对准后请保持蓝块静止，缓降由腕部对中，不再复核推块速度和移位", flush=True)
     if relax_hover_xy:
         print(f"M2.1 本轮悬停对中 ≤{machine.hover_settle_xy_mm:g} mm，预抓仍 ≤{settings['settle_xy_mm']:g} mm",
               flush=True)
@@ -642,6 +645,8 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             log({"event": "pick_decision", "phase": "M2.1", "sample_id": sample_id,
                  "decision_s": time.monotonic(), "state": machine.state.name,
                  "action": action.kind.name, "reason": action.reason,
+                 "static_descent": static_descent, "settle_blocker": machine.settle_blocker,
+                 "hover_trend_mm_s": machine.hover_trend_mm_s,
                  "speed_trend_mm_s": None if review is None or review.trend is None else round(review.trend, 2),
                  "speed_review": None if review is None else review.status,
                  "speed_review_verdict": None if review is None else review.verdict,
@@ -653,6 +658,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             last_hold_reason = None
         if action.kind == PickAction.STREAM_JOINTS:
             stream_fault = ""
+            static_step = static_descent and machine.state == PickState.IBVS_DESCENT
 
             def stream_observation_expired() -> bool:
                 nonlocal stream_fault
@@ -660,8 +666,15 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 if wrist_obs is None or not 0 <= t-wrist_obs.timestamp_s <= settings["wrist_max_age_s"]:
                     stream_fault = "wrist observation expired before stream write"
                     return True
-                if gemini is None or (machine.state != PickState.IBVS_DESCENT and recovery_source is None
-                                      and table_z is None):
+                if static_step:
+                    if gemini is None or gemini.get_capture_timestamp_s() is None:
+                        stream_fault = "Gemini capture stale before descent write"
+                        return True
+                    # 直接腕部观测不依赖外置检出。使用外置补检的帧仍须确认其实际来源有效。
+                    if recovery_source is None:
+                        return False
+                elif gemini is None or (machine.state != PickState.IBVS_DESCENT and recovery_source is None
+                                        and table_z is None):
                     return False
                 reference = recovery_source if recovery_source is not None else ext
                 if (reference is None or reference.timestamp_s is None
@@ -679,7 +692,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                         return True
                     anchor = (getattr(machine, "_descent_external", None) if machine.state == PickState.IBVS_DESCENT
                               else reference.center_xyz_base_mm)
-                    if isinstance(anchor, np.ndarray):
+                    if not static_step and isinstance(anchor, np.ndarray):
                         shift = guarded_shift_mm(source, anchor)
                         if not shift <= settings["push_shift_mm"]:
                             stream_fault = (f"Gemini XYZ shift {shift:.2f} mm "
@@ -711,6 +724,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 history.clear()
                 obs = None
                 machine.controller.reset()
+                machine.reset_settling()
             elif review is not None and review.reason == "resumed":
                 print("M2.1 IBVS_DESCENT  Wrist speed resumed", flush=True)
         elif action.kind == PickAction.SMOOTH_MOVE:

@@ -199,6 +199,8 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     _number(cfg["state_machine"]["lost_s"], "state_machine.lost_s", 1e-9)
     if type(cfg["state_machine"].setdefault("blue_on_table", False)) is not bool:
         raise ValueError("state_machine.blue_on_table must be a boolean")
+    if type(cfg["state_machine"].setdefault("static_after_hover", False)) is not bool:
+        raise ValueError("state_machine.static_after_hover must be a boolean")
     if type(cfg["state_machine"].setdefault("check_plunge_shift", True)) is not bool:
         raise ValueError("state_machine.check_plunge_shift must be a boolean")
     tol = cfg["state_machine"].setdefault("blue_height_tol_mm", defaults["state_machine"]["blue_height_tol_mm"])

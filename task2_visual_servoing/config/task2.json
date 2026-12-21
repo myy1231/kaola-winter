@@ -453,6 +453,7 @@
     "max_descent_error_mm": 5.0,
     "push_speed_mm_s": 25.0,
     "push_shift_mm": 7.5,
+    "static_after_hover": true,
     "check_plunge_shift": false,
     "min_grasp_margin_mm": 8.0,
     "lost_s": 0.25,
