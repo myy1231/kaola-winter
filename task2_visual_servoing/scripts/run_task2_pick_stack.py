@@ -1023,19 +1023,12 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
 
                     try:
                         live.poll()
-                        # 远伸时 F4 触顶，首段需抬肩并同时展开肘。先保留原肘预紧，
-                        # 避免 F3 先于 F2 动作压低块底。其他原位抬升沿用渐增前馈。
-                        preload = "shoulder_elbow" if action.lift_inset_mm else None
-                        if static_descent and action.lift_via_deg and not action.lift_inset_mm:
-                            first = action.lift_via_deg[0]
-                            if (first[3] >= live.bounds[1][3] - cfg["motion"]["fine_settle_deg"]
-                                    and first[1] < grasp_q[1] and first[2] > grasp_q[2]):
-                                preload = "shoulder"
                         live.arm.move_smooth_to(action.lift_deg, None, live.bounds, fine=True,
                                                 label="M2.1 lift",
                                                 check_cancel=lambda: live.poll() or not live.holding_ok(),
                                                 z_dir="up", via_deg=action.lift_via_deg, step_guard=lift_guard,
-                                                lift_preload=preload, preserve_gripper_goal=True)
+                                                lift_preload=static_descent and bool(action.lift_via_deg),
+                                                preserve_gripper_goal=True)
                     except MotionCanceled as error:
                         machine.last_grasp_q_deg = None
                         machine.complete_action(time.monotonic(), action, False, f"Lift holding lost: {error}",

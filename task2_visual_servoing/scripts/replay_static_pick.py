@@ -34,6 +34,11 @@ from .test_task2_pbvs_sim_offline import EncoderBus
 
 # Hz、相机时延 ms、像素高斯抖动标准差。独立重复，避免作业调度顺序改变样本。
 PROFILES = ((30, 56, 0.), (25, 56, .3), (20, 48, .3), (25, 65, .55), (15, 56, 0.), (30, 70, .2))
+# 五轴空爪标定值及敏感性对照。比例仅用于离线扰动，不代表实测范围。
+RESPONSE_KEYS = ("tau_s", "deadband_deg", "gravity_deg_per_nm", "delay_s")
+RESPONSE_SCALES = ((1., 1., 1., 1.), (1.4, 1., 1., 1.3), (.7, 1., 1., .7),
+                   (1., 1.15, 1., 1.), (1., .85, 1., 1.), (1., 1., 1.1, 1.), (1., 1., .9, 1.),
+                   (1.25, 1.1, 1.08, 1.25), (.75, .9, .92, .75), (1., 1., 1., 1.8))
 
 
 @dataclass(frozen=True)
@@ -148,8 +153,7 @@ def run_control(cfg, kin, start, plant, profile, linked):
     def frame(timeout):
         nonlocal seq, last
         seq += 1
-        if seq > 18*hz:
-            raise RuntimeError("tracking frame budget exhausted")
+        # 虚拟时钟持续前进，超时由实机状态机按配置判定。
         last = max(last + 1/hz, clock.now - .003)
         clock.now = last + .003
         image = render_top(kin, plant.at(last-delay_ms/1000), start.blue, cfg["image_size"],
@@ -238,12 +242,13 @@ def score_contact(cfg, kin, start, events, close_s):
 def trial(job, *, linked, close_times, green_pose):
     from ..sim.response import EncoderPlant, Response
 
-    start, profile, model = job
+    start, profile, model, scales = job
     cfg = load_config()
     kin = SO101Kinematics(cfg)
-    plant = EncoderPlant(kin, start.q, Response.parse(model))
+    scaled = {key: np.asarray(model[key]) * scale for key, scale in zip(RESPONSE_KEYS, scales, strict=True)}
+    plant = EncoderPlant(kin, start.q, Response.parse(model | scaled))
     result = dict(log=start.source, sample_id=start.sample_id, profile=profile, yaw_deg=start.yaw_deg,
-                  yaw_fallback=start.yaw_fallback, done=False, contact=[])
+                  yaw_fallback=start.yaw_fallback, response_scale=scales, done=False, contact=[])
     try:
         machine, events = run_control(cfg, kin, start, plant, profile, linked)
     except (RuntimeError, ValueError) as exc:
@@ -278,6 +283,7 @@ def main(argv=None):
     parser.add_argument("--green-pose", nargs=4, type=float, metavar=("X", "Y", "TOP", "YAW"),
                         help="联动后另查 M2.2 转运几何可行性，单位 mm、度，不执行叠放")
     parser.add_argument("--sweep", action="store_true", help="运行全部六组时延和噪声条件")
+    parser.add_argument("--response-sweep", action="store_true", help="标称五轴响应与九组参数扰动")
     parser.add_argument("--close-s", nargs="+", type=float, default=[], help="另做 P2 评分，例 0.8 0.85")
     parser.add_argument("--jobs", type=int, default=1)
     args = parser.parse_args(argv)
@@ -291,7 +297,9 @@ def main(argv=None):
         model = json.loads(response.read_text(encoding="utf-8"))["model"]
     except (ValueError, KeyError, OSError) as exc:
         parser.error(str(exc))
-    jobs = [(start, profile, model) for start in starts for profile in (PROFILES if args.sweep else PROFILES[:1])]
+    scales = RESPONSE_SCALES if args.response_sweep else RESPONSE_SCALES[:1]
+    profiles = PROFILES if args.sweep else PROFILES[:1]
+    jobs = [(start, profile, model, scale) for start in starts for profile in profiles for scale in scales]
     execute = partial(trial, linked=args.linked, close_times=args.close_s, green_pose=args.green_pose)
     with ProcessPoolExecutor(max_workers=args.jobs, initializer=attach_sim, initargs=(args.sim_root,)) as pool:
         rows = list(pool.map(execute, jobs))
@@ -300,6 +308,7 @@ def main(argv=None):
               for i, s in enumerate(args.close_s)}
     transit = None if args.green_pose is None else sum(r["transit"]["planned"] for r in rows if r["done"])
     print(json.dumps(dict(linked=args.linked, profiles=["Hz", "delay_ms", "jitter_px"], seed=42,
+                          response_keys=RESPONSE_KEYS,
                           done=done, total=len(rows), contact_pass=counts, green_pose=args.green_pose,
                           transit_planned=transit, results=rows),
                      ensure_ascii=False, allow_nan=False, indent=2))

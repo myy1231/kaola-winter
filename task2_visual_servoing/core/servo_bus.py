@@ -7,7 +7,6 @@ from itertools import product
 from pathlib import Path
 import sys
 import time
-from typing import Literal
 
 import numpy as np
 
@@ -19,6 +18,7 @@ class MotionCanceled(RuntimeError):
     """观测或操作员守卫请求取消当前运动或闭爪。"""
 
 
+_FF_DIRECTION_DEADBAND_DEG = .25
 SMOOTH_TRACKING_LIMIT_DEG = 8.0
 SMOOTH_FEEDBACK_LIMIT_DEG = SMOOTH_TRACKING_LIMIT_DEG
 SMOOTH_RELATIVE_LIMIT_DEG = 9.0
@@ -717,9 +717,9 @@ class SO101ServoBus:
         if directional:
             for idx, scale in enumerate(scales, 1):
                 delta = float(target[idx] - start[idx])
-                if delta < -0.25:
+                if delta < -_FF_DIRECTION_DEADBAND_DEG:
                     ticks[idx] = float(ff_table["up"][idx]) * scale
-                elif delta > 0.25:
+                elif delta > _FF_DIRECTION_DEADBAND_DEG:
                     ticks[idx] = float(ff_table["down"][idx]) * scale
         if not np.any(ticks):
             return target
@@ -819,19 +819,17 @@ class SO101ServoBus:
                        on_gripper_write: Callable[[int], None] | None = None, label: str = "",
                        max_step_deg: float | None = None, plunge_xy_mm: np.ndarray | None = None,
                        shoulder_lift_start: Callable[[], None] | None = None,
-                       lift_preload: Literal["shoulder", "shoulder_elbow"] | None = None) -> None:
+                       lift_preload: bool = False) -> None:
         """按 Minimum-Jerk 时间律执行悬停、恢复、下探或抬升的分段轨迹。
 
         目标、途经点及关节限位用 deg，夹爪开度用百分比。fine 选精细步长和
         稳定门限，max_step_deg 仅可收紧步长。z_dir 可选方向相关重力静差前馈。
         M2.1 下探传入锁定的 base 系 plunge_xy_mm 启用反馈。到位后返回，取消或异常时尝试保力矩冻结。
-        远伸持物时 lift_preload 可在首个抬升点前平滑预紧肩轴或肩肘。
+        持物时 lift_preload 仅提前预紧首段计划向上运动的肩轴或肘轴。
         低位单肩起身只在 shoulder_lift_start 首写核验通过后接管目标，此前拒绝时不改写原预紧。
         """
-        if lift_preload is not None and (
-                lift_preload not in ("shoulder", "shoulder_elbow") or not preserve_gripper_goal
-                or z_dir != "up" or step_guard is None or gripper_opening is not None
-                or plunge_xy_mm is not None or not via_deg):
+        if lift_preload and (not preserve_gripper_goal or z_dir != "up" or step_guard is None
+                             or gripper_opening is not None or plunge_xy_mm is not None or not via_deg):
             raise ValueError("Lift preload requires a closed, guarded lift path")
         context = f"Smooth move [{label}]" if label else "Smooth move"
         stream_prev, settled = self._last_sent_q, self._last_settled_goal
@@ -970,24 +968,26 @@ class SO101ServoBus:
             except ValueError:
                 nominal_ff = np.zeros_like(target_q)
         sample_target, ramp_ff = target, nominal_ff
-        if lift_preload is not None:
-            # 极远端腕俯仰可能先于肩肘动作，导致块底先下沉。先沿原有上行标定
-            # 平滑建立预紧，保持其余轴，所有新增路径也做整段及逐 tick 检查。
-            lead = origin.copy()
-            if lift_preload == "shoulder":
-                # 腕俯仰已到上限时，F3 卸预紧会先压低块底。F2 提前补偿并保持，
-                # 从渐增前馈中扣除这一项，最后仍按原物理目标判到位。
-                lead[1] = min(lead[1], start[1] + nominal_ff[1])
-                ramp_ff = nominal_ff.copy()
-                ramp_ff[1] = 0.
-                offset = np.r_[nominal_ff - ramp_ff, 0.]
-                via = tuple(q + offset for q in via)
-                sample_target = target + offset
-            else:
+        preload_axes = ""
+        if lift_preload:
+            # 腕部响应快，先松开肩肘会压低块底。首段按实测起点和第一路点的
+            # 差值选择抬升轴，其余轴从已发指令续接原有渐增补偿。
+            axes = 1 + np.flatnonzero(via[0][1:3] - start[1:3] < -_FF_DIRECTION_DEADBAND_DEG)
+            if axes.size:
+                preload_axes = "_".join("shoulder" if i == 1 else "elbow" for i in axes)
                 up = self._gravity_goal(start[:5], "up", correction_limit)
-                lead[1:3] = np.minimum(lead[1:3], up[1:3])
-            via = (lead, *via)
-            check_path(origin, sample_target)
+                lead = origin.copy()
+                lead[axes] = np.minimum(lead[axes], up[axes])
+                # 首段用上行补偿，后续过渡到终点实际方向。已补偿的轴不再叠加
+                # 渐增前馈，最终到位仍对照原物理目标。
+                first = via[0].copy()
+                first[axes] += up[axes] - start[axes]
+                ramp_ff = nominal_ff.copy()
+                ramp_ff[axes] = 0.
+                offset = np.r_[nominal_ff - ramp_ff, 0.]
+                via = (lead, first, *(q + offset for q in via[1:]))
+                sample_target = target + offset
+                check_path(origin, sample_target)
         margin = max_step - quantization / 2
         gripper_has_moved = False
 
@@ -1043,7 +1043,7 @@ class SO101ServoBus:
             total_steps = len(samples)
             self._log_motion("smooth_start", label=label, actual=start, origin=origin, target=target,
                              ff=nominal_ff, steps=total_steps,
-                             **({"lift_preload": lift_preload} if lift_preload else {}))
+                             **({"lift_preload": preload_axes} if preload_axes else {}))
             next_tick = last_sample = time.monotonic()
             step_idx = 0
             reference = origin

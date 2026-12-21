@@ -70,6 +70,7 @@ class M21StateMachine:
                  poll_fn: Callable[[], None] | None = None):
         """绑定运动学与控制器，可指定 base 顶面 Z（mm）或仅跟踪模式。"""
         self.cfg = cfg["state_machine"]
+        self._fine_settle_deg = cfg["motion"]["fine_settle_deg"]
         # 仅悬停切入缓降可做单轮对照，预抓到位始终读取原 settle_xy_mm。
         self.hover_settle_xy_mm = self.cfg["settle_xy_mm"]
         self._min_external_z_mm = float(cfg["geometry"]["table_z_mm"]) + 10.0
@@ -449,26 +450,41 @@ class M21StateMachine:
         # 先在抓取方向抬离桌面，所有末端俯角共享这个路点。
         self.lift_inset_mm = 0.
         first = waypoint(grasp, xyz[:2], xyz[2] + 12., grasp_tilt)
+        straight = None
         for lift_tilt in (15., 20., 25.):
             try:
-                return first, waypoint(first, xyz[:2], height, lift_tilt)
+                end = waypoint(first, xyz[:2], height, lift_tilt)
             except ValueError:
                 continue
+            straight = (first, end)
+            # 极远端 F4 触顶，IK 仍可能在俯角容差的最外缘给出解。保留原解，
+            # 不足一个精细到位容差时优先尝试有余量的回收路径。
+            if not self.static_descent or grasp_tilt not in (15., 20.):
+                return straight
+            reached = np.rad2deg(self.kin.tilt_and_jacobian(end)[0])
+            if reached <= self.cfg["tilt_deg"] + self.kin.tilt_tol_deg - self._fine_settle_deg:
+                return straight
+            break
 
-        # 远伸时 F4 可能只在原位抬升的终点触顶。已验证的 20° 静止路径先抬过
-        # 一个块高，再向底座收半个块宽。横移段整条路径须高于桌上的方块。
+        # 原位无解时只用已验证的 20° 回收路径。横移前抬过一个块高，
+        # 向底座收半个块宽时整段持物底角均须高于原物块顶面。
+        if straight is None and (not self.static_descent or grasp_tilt != 20.):
+            raise ValueError("No safe closed-gripper lift")
         edge = self.kin.cube_edge_mm
         clearance_z = xyz[2] + edge + 15.
-        if not self.static_descent or grasp_tilt != 20. or clearance_z >= height:
-            raise ValueError("No safe closed-gripper lift")
         frames, _ = self.kin.forward_chain(grasp)
         radial = xyz[:2] - frames[0, :2, 3]
         reach = np.linalg.norm(radial)
         inset = edge / 2.
-        if reach <= inset:
-            raise ValueError("Insufficient reach for inward lift")
-        clear = waypoint(first, xyz[:2], clearance_z, self.cfg["tilt_deg"])
-        raised = waypoint(clear, xyz[:2] - radial * (inset / reach), height, self.cfg["tilt_deg"], top)
+        try:
+            if reach <= inset or clearance_z >= height:
+                raise ValueError("Insufficient space for inward lift")
+            clear = waypoint(first, xyz[:2], clearance_z, self.cfg["tilt_deg"])
+            raised = waypoint(clear, xyz[:2] - radial * (inset / reach), height, self.cfg["tilt_deg"], top)
+        except ValueError:
+            if straight is not None:
+                return straight
+            raise
         self.lift_inset_mm = inset
         return first, clear, raised
 

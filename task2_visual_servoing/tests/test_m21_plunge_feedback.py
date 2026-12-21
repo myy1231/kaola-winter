@@ -131,10 +131,10 @@ class PlungeFeedbackTest(unittest.TestCase):
         arm._motion_logger = self.events.append
         start = arm.motor_snapshot()[0][:5]
         lead = start.copy()
-        lead[1:3] = arm._gravity_goal(start, "up", 3.5)[1:3]
+        lead[2] = arm._gravity_goal(start, "up", 3.5)[2]
         args = (machine._lift_path[-1], None, self.kin.bounds)
         kwargs = dict(fine=True, via_deg=machine._lift_path[:-1], z_dir="up",
-                      preserve_gripper_goal=True, lift_preload="shoulder_elbow")
+                      preserve_gripper_goal=True, lift_preload=True)
         with self.assertRaisesRegex(ValueError, "guarded lift"):
             arm.move_smooth_to(*args, **kwargs)
 
@@ -146,12 +146,41 @@ class PlungeFeedbackTest(unittest.TestCase):
             arm.move_smooth_to(*args, step_guard=veto_lead, **kwargs)
         self.assertEqual(bus.writes, [])
         arm.move_smooth_to(*args, step_guard=lambda a, b: None, **kwargs)
-        self.assertEqual(self.events[0]["lift_preload"], "shoulder_elbow")
+        self.assertEqual(self.events[0]["lift_preload"], "elbow")
         self.assertTrue(all("gripper" not in v for _, v in bus.writes))
         self.assertEqual(self.events[-1]["event"], "smooth_done")
         sent = np.vstack([start, *(e["sent"] for e in self.moves())])
         self.assertLessEqual(np.max(abs(np.diff(sent, axis=0))), self.cfg["motion"]["fine_step_deg"] + .01)
-        self.assertLess(np.min(np.max(abs(sent - lead), axis=1)), .12)
+        # 过路点时 F2 仍沿用渐增补偿，只有 F3 直接按上行预紧轨迹执行。
+        intended = np.array([e["intended"] for e in self.moves()])
+        nearest = np.argmin(np.max(abs(intended - lead), axis=1))
+        np.testing.assert_allclose(intended[nearest], lead, atol=.12)
+        u = (nearest + 1) / len(intended)
+        scale = u**3 * (10. + u * (-15. + 6.*u))
+        ff = np.asarray(self.events[0]["ff"])
+        ff[2] = 0.
+        np.testing.assert_allclose(sent[nearest+1], intended[nearest]+scale*ff, atol=.06)
+
+    def test_near_tilt_limit_prefers_inset_but_retains_a_clear_vertical_solution(self):
+        # 22:22 五轴响应扰动，原位抬升仍能求解，但终点贴近 28.5° 容差边缘。
+        q = np.array([-44.17582, 60.79121, -67.6044, 85.58242, -127.07692])
+        machine = _pick_machine(self.cfg, self.kin, self.kin.bounds, False, table_z_mm=-1.215)
+        args = (q, 15., 87.76, 20.785)
+        path = machine._plan_closed_lift(*args)
+        self.assertEqual(machine.lift_inset_mm, 20.)
+        self.assertAlmostEqual(np.rad2deg(self.kin.tilt_and_jacobian(path[-1])[0]), 25., delta=.1)
+        original = self.kin.check_carried_cube_clearance
+
+        def no_inset(a, b, bottom, floor, **kwargs):
+            if floor >= 38.78:
+                raise ValueError("inset blocked")
+            original(a, b, bottom, floor, **kwargs)
+
+        with patch.object(self.kin, "check_carried_cube_clearance", side_effect=no_inset):
+            straight = machine._plan_closed_lift(*args)
+        self.assertEqual(machine.lift_inset_mm, 0.)
+        self.assertEqual(len(straight), 2)
+        self.assertAlmostEqual(np.rad2deg(self.kin.tilt_and_jacobian(straight[-1])[0]), 28.44, delta=.1)
 
     def test_linked_lift_preloads_shoulder_before_elbow_and_does_not_double_compensate(self):
         # 19:33 第一组 10° 联动回放，F4 触顶。前两行是模型到位读数和已发目标。
@@ -169,7 +198,7 @@ class PlungeFeedbackTest(unittest.TestCase):
         checked = []
         arm.move_smooth_to(target, None, self.kin.bounds, fine=True, via_deg=(first,), z_dir="up",
                            preserve_gripper_goal=True, step_guard=lambda a, b: checked.append(b.copy()),
-                           lift_preload="shoulder")
+                           lift_preload=True)
         self.assertEqual(self.events[0]["lift_preload"], "shoulder")
         self.assertEqual(self.events[-1]["event"], "smooth_done")
         sent = np.asarray([e["sent"] for e in self.moves()])

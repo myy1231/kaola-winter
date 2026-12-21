@@ -45,7 +45,7 @@ python -B -m task2_visual_servoing.scripts.replay_static_pick <run_dir> --sim-ro
 python -m task2_visual_servoing.scripts.check_pick_recording <run_dir>
 ```
 
-合成回放可加 `--close-s 0.80 0.85` 做独立的 MuJoCo 持物检查，也可加 `--linked --green-pose 239 -85 37.6 12` 检查指定绿块的转运规划。报告字段和局限见[回放口径](../docs/Task2视觉伺服与深度感知规划.md#static-replay)。
+合成回放可加 `--response-sweep` 比较十组五轴响应，与 `--sweep` 同用时每个起点运行 60 组。可加 `--close-s 0.80 0.85` 做独立的 MuJoCo 持物检查，也可加 `--linked --green-pose 239 -85 37.6 12` 检查指定绿块的转运规划。报告字段和局限见[回放口径](../docs/Task2视觉伺服与深度感知规划.md#static-replay)。
 
 ### 2. 实机只读诊断与受控运行（推荐通过 `scripts/task2-so101-save` 自动存日志）
 
