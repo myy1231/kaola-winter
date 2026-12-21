@@ -174,14 +174,19 @@ class PlungeBlindGuardTest(unittest.TestCase):
                     self.assertFalse(before_write_cancel())
                     if fault in ("xy", "z"):
                         bus.position["shoulder_pan" if fault == "xy" else "shoulder_lift"] += 24
-                        self.assertTrue(before_write_cancel())
-                        raise servo_bus.MotionCanceled("closure drift")
+                        before_write_cancel()
+                        self.fail("closure should have stopped on measured drift")
                     return False, 1792, 0
 
                 with (patch.object(runner, "time", clock), patch.object(servo_bus, "time", clock),
                       patch.object(runner, "_pick_machine", return_value=machine),
                       patch.object(arm, "close_gripper_and_verify", side_effect=closure) as close,
                       redirect_stdout(io.StringIO())):
+                    if fault in ("xy", "z"):
+                        with self.assertRaisesRegex(servo_bus.PlungeSafetyStop, fault.upper()):
+                            runner._run_pick(self.cfg, self.kin, live, gemini, wrist)
+                        machine.complete_action.assert_not_called()
+                        continue
                     runner._run_pick(self.cfg, self.kin, live, gemini, wrist)
                 if fault in ("missing", "shifted"):
                     guards = [row for row in rows if row["event"] == "pick_plunge_guard"]
@@ -192,6 +197,40 @@ class PlungeBlindGuardTest(unittest.TestCase):
                 self.assertEqual(close.called, fault not in ("stale", "disconnect"))
                 self.assertEqual(machine.complete_action.call_args.kwargs.get("interrupted", False),
                                  fault not in ("missing", "shifted"))
+
+    def test_measured_plunge_excursion_stops_once_without_retreat_or_rewriting_sag(self):
+        clock = self._clock()
+        _, bus, arm, machine, _, gemini, wrist, live = self._setup_stack_plunge(clock, use_default=True)
+        gemini.get_latest_cube = lambda: None
+        gemini.get_capture_timestamp_s = lambda: clock.now
+        rows = []
+        live.motion_log = rows.append
+        arm._motion_logger = rows.append
+        write = bus.sync_write
+
+        def slip_after_goal(register, values, **kwargs):
+            write(register, values, **kwargs)
+            if register == "Goal_Position" and not arm._brake_applied:
+                bus.position["shoulder_pan"] += 15
+
+        with (patch.object(runner, "time", clock), patch.object(servo_bus, "time", clock),
+              patch.object(runner, "_pick_machine", return_value=machine),
+              patch.object(bus, "sync_write", side_effect=slip_after_goal),
+              patch.object(arm, "close_gripper_and_verify") as close,
+              redirect_stdout(io.StringIO())):
+            with self.assertRaisesRegex(servo_bus.PlungeSafetyStop, "XY"):
+                runner._run_pick(self.cfg, self.kin, live, gemini, wrist)
+            self.assertTrue(arm.freeze_confirmed)
+            # 模拟冻结后继续下沉。退出清理不能用新姿态覆盖已回读的冻结目标。
+            bus.position["shoulder_lift"] += 8
+            runner._LiveArm(arm, live.bounds, live.args).cleanup()
+        close.assert_not_called()
+        machine.complete_action.assert_not_called()
+        self.assertEqual(machine.step.call_count, 1)
+        self.assertEqual([r["confirmed"] for r in rows if r["event"] == "freeze"], [True])
+        self.assertEqual(sum(r["event"] == "pick_plunge_stop" for r in rows), 1)
+        self.assertEqual(sum(reg == "Goal_Position" for reg, _ in bus.writes), 2)
+        self.assertNotEqual(bus.goal["shoulder_lift"], bus.position["shoulder_lift"])
 
     def test_lift_uses_verified_post_close_pose_but_never_rebases_outside_the_corridor(self):
         for axis, ticks in (("elbow_flex", 2), ("shoulder_pan", 24), ("shoulder_lift", 24)):

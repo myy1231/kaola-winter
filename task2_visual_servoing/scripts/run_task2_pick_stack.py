@@ -32,7 +32,7 @@ from ..control.observation_start import (
 )
 from ..control.pbvs_controller import LookAtBothPBVSController
 from ..core.kinematics import Bounds, SO101Kinematics
-from ..core.servo_bus import PLUNGE_Z_TOL_MM, MotionCanceled, SO101ServoBus, load_magnitude
+from ..core.servo_bus import PLUNGE_Z_TOL_MM, MotionCanceled, PlungeSafetyStop, SO101ServoBus, load_magnitude
 from ..core.wrist_stream import WristCameraStream
 from ..perception.cube_model_rgbd import (
     CubePoseEstimate, HandStatus, detect_hand_intrusion_rgbd, detect_held_blue_cube_rgbd, draw_cube_wireframe,
@@ -394,7 +394,8 @@ class _LiveArm:
 
     def cleanup(self) -> None:
         try:
-            if not self.completed:
+            # 内层出错时可能已冻结并回读。重采样下垂后的姿态写回会继续降低目标。
+            if not self.completed and getattr(self.arm, "freeze_confirmed", False) is not True:
                 soft_brake = getattr(self.arm, "soft_brake", None)
                 if callable(soft_brake):
                     soft_brake()
@@ -893,6 +894,10 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                     plunge_fault = ("TCP XY corridor violated during plunge" if frame_only else
                                     "Gemini target missing at plunge check" if external is None
                                     else "Gemini shift or TCP XY corridor violated during plunge")
+                outside = (not ok and action.target_xy_mm is not None
+                           and not machine.plunge_corridor_ok(actual[:5]))
+                if outside:
+                    plunge_fault = "TCP XY corridor violated during plunge"
                 if machine.require_external and external_frames is not None and log is not None:
                     log({"event": "pick_plunge_guard", "sample_id": sample_id,
                          "check_plunge_shift": not frame_only,
@@ -903,6 +908,8 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                          "gemini_npz": path, "gemini_queue_full": image is not None and path is None,
                          "ok": ok, "self_occluded": observation_self_occluded,
                          "reason": "" if ok else plunge_fault})
+                if outside:
+                    raise PlungeSafetyStop(plunge_fault)
                 return not ok
 
             def observation_expired() -> bool:
@@ -945,16 +952,17 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 if action.target_xy_mm is not None:
                     dz = closure_z_error(pose_now[:5])
                     if not abs(dz) < PLUNGE_Z_TOL_MM:
-                        plunge_fault = f"closure TCP Z error {dz:+.2f} mm exceeds tolerance"
-                        return True
+                        raise PlungeSafetyStop(f"closure TCP Z error {dz:+.2f} mm exceeds tolerance")
+                    if not machine.plunge_corridor_ok(pose_now[:5]):
+                        raise PlungeSafetyStop("TCP XY corridor violated before closure")
                 latest = None if frame_only else gemini.get_latest_cube()
                 now = time.monotonic()
                 if observation_deadline is None or now > observation_deadline:
                     plunge_fault = "closure observation deadline expired"
                     return True
                 if frame_only:
-                    if not machine.plunge_corridor_ok(pose_now[:5]) or gemini.get_capture_timestamp_s() is None:
-                        plunge_fault = "TCP outside plunge corridor or stale Gemini frame before closure"
+                    if gemini.get_capture_timestamp_s() is None:
+                        plunge_fault = "stale Gemini frame before closure"
                         return True
                     return False
                 if latest is None:
@@ -998,6 +1006,11 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 pre_close_q = observation_q
                 grasped, tick, load = live.arm.close_gripper_and_verify(
                     pre_close_q, live.bounds, check_cancel=live.poll, before_write_cancel=closure_expired)
+            except PlungeSafetyStop as error:
+                # 实测越界与观测超时分流。不得重入 TRACK 触发低位自动回抬。
+                if log is not None:
+                    log({"event": "pick_plunge_stop", "sample_id": sample_id, "reason": str(error)})
+                raise
             except MotionCanceled as error:
                 detail = str(error)
                 if plunge_fault and plunge_fault not in detail and "Observation expired before" not in detail:

@@ -2015,7 +2015,11 @@ class TestM22(unittest.TestCase):
               patch.object(runner, "WristBlueTracker", return_value=tracker),
               patch.object(arm, "_quantized_goal", side_effect=change_after_quantization),
               patch.object(bus, "write", side_effect=change_before_closure), redirect_stdout(io.StringIO())):
-            self.assertIs(runner._run_pick(self.cfg, self.kin, live, gemini, wrist), machine)
+            if change == "joint_drift":
+                with self.assertRaisesRegex(servo_module.PlungeSafetyStop, "XY"):
+                    runner._run_pick(self.cfg, self.kin, live, gemini, wrist)
+            else:
+                self.assertIs(runner._run_pick(self.cfg, self.kin, live, gemini, wrist), machine)
         self.assertIs(gemini.get_latest_cube.return_value, replacement)
         # 守卫取消后只允许按实测位置冻结。闭爪前另有一次五轴保持，禁止任何推进或闭合。
         goals = [ticks for _, ticks in self._goal_writes(bus)]
@@ -2025,7 +2029,10 @@ class TestM22(unittest.TestCase):
             if change == "joint_drift":
                 expected[-1] = {**initial, "shoulder_pan": initial["shoulder_pan"] + 24}
         self.assertEqual(goals, expected)
-        if phase != "stream":
+        if change == "joint_drift":
+            self.assertTrue(arm.freeze_confirmed)
+            machine.complete_action.assert_not_called()
+        elif phase != "stream":
             machine.complete_action.assert_called_once()
             self.assertFalse(machine.complete_action.call_args.args[2])
             self.assertTrue(machine.complete_action.call_args.kwargs["interrupted"])

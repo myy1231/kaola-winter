@@ -18,6 +18,10 @@ class MotionCanceled(RuntimeError):
     """观测或操作员守卫请求取消当前运动或闭爪。"""
 
 
+class PlungeSafetyStop(MotionCanceled):
+    """测得下探几何越界，不允许按普通视觉丢帧回到跟踪。"""
+
+
 _FF_DIRECTION_DEADBAND_DEG = .25
 SMOOTH_TRACKING_LIMIT_DEG = 8.0
 SMOOTH_FEEDBACK_LIMIT_DEG = SMOOTH_TRACKING_LIMIT_DEG
@@ -117,7 +121,7 @@ class _PlungeFeedback:
     def check_xy(self, tcp: np.ndarray) -> float:
         error = float(np.linalg.norm(self.xy - tcp[:2]))
         if not error <= self.limit_mm:
-            raise MotionCanceled(f"Plunge TCP XY error {error:.3f} mm (limit {self.limit_mm:g})")
+            raise PlungeSafetyStop(f"Plunge TCP XY error {error:.3f} mm (limit {self.limit_mm:g})")
         return error
 
     def update(self, previous: np.ndarray, actual: np.ndarray, now: float) -> tuple[bool, np.ndarray, float, float]:
@@ -226,6 +230,17 @@ class SO101ServoBus:
         self._last_settled_preload_bounds: tuple[np.ndarray, np.ndarray] | None = None
         self._configured_acceleration: int | None = None
         self._brake_applied = False
+        self._freeze_confirmed = False
+
+    @property
+    def freeze_confirmed(self) -> bool:
+        """本连接最近一次目标写入已完成故障冻结并通过回读。"""
+        return self._freeze_confirmed
+
+    def _write_goals(self, ticks: dict[str, int]) -> None:
+        # 即使写入抛出通信错误，舵机也可能收到了新目标。须在调用总线前失效。
+        self._freeze_confirmed = False
+        self.bus.sync_write("Goal_Position", ticks, normalize=False)
 
     def _log_motion(self, event: str, **fields) -> None:
         if self._motion_logger is None:
@@ -269,6 +284,7 @@ class SO101ServoBus:
         self._last_settled_tol_deg = PRELOAD_GOAL_TOL_DEG
         self._last_settled_preload_bounds = None
         self._brake_applied = False
+        self._freeze_confirmed = False
         from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
         try:
@@ -315,6 +331,7 @@ class SO101ServoBus:
             self._last_settled_goal = None
             self._last_settled_tol_deg = PRELOAD_GOAL_TOL_DEG
             self._brake_applied = False
+            self._freeze_confirmed = False
 
     def read_joint_bounds(self) -> Bounds:
         """核对六舵机的 EEPROM 与本地校准，返回前五轴有效角度下、上限（deg）。
@@ -541,7 +558,7 @@ class SO101ServoBus:
             raise RuntimeError("Arm or gripper position drifted excessively during servo initialization")
         # 以读回位置作为第一条指令，避免刚上力矩便追向遗留目标。
         expected = {m: latest_ticks[m] for m in motors}
-        self.bus.sync_write("Goal_Position", expected, normalize=False)
+        self._write_goals(expected)
         goal_readback = self.bus.sync_read("Goal_Position", normalize=False)
         self._check_goal_readback(expected, goal_readback, "Startup")
         drift_error = "Arm or gripper drifted after startup Goal_Position write before torque enable"
@@ -593,7 +610,7 @@ class SO101ServoBus:
                               if not (preserve_gripper_goal and m == "gripper")}
                 if hold_ticks:
                     self._check_ticks(hold_ticks)
-                    self.bus.sync_write("Goal_Position", hold_ticks, normalize=False)
+                    self._write_goals(hold_ticks)
                     hold_readback = {m: self.bus.read("Goal_Position", m, normalize=False) for m in hold_ticks}
                     self._check_goal_readback(hold_ticks, hold_readback, "Partial torque-enable hold")
                 if preserve_gripper_goal:
@@ -800,7 +817,7 @@ class SO101ServoBus:
             self._freeze_after_error(bounds, error, preserve_gripper_goal=preserve_gripper_goal)
             raise error
         # 写入成功后才切换指令参考，发送失败的重试仍受上一条平滑指令约束。
-        self.bus.sync_write("Goal_Position", ticks, normalize=False)
+        self._write_goals(ticks)
         self._last_settled_goal = None
         self._last_settled_tol_deg = PRELOAD_GOAL_TOL_DEG
         self._last_settled_preload_bounds = None
@@ -1124,7 +1141,7 @@ class SO101ServoBus:
                 if shoulder_lift_start is not None and not write_attempted:
                     shoulder_lift_start()
                 write_attempted = True
-                self.bus.sync_write("Goal_Position", ticks, normalize=False)
+                self._write_goals(ticks)
                 if on_gripper_write is not None and "gripper" in ticks:
                     gripper_has_moved = True
                     on_gripper_write(ticks["gripper"])
@@ -1246,7 +1263,7 @@ class SO101ServoBus:
                             if not np.array_equal(next_sent, sent):
                                 if before_write_cancel is not None and before_write_cancel():
                                     raise MotionCanceled("Observation expired before Goal_Position write")
-                                self.bus.sync_write("Goal_Position", ticks, normalize=False)
+                                self._write_goals(ticks)
                                 sent = next_sent
                                 trim_steps += 1
                                 unstable_in_tol_frames = 0
@@ -1392,14 +1409,20 @@ class SO101ServoBus:
         self._last_settled_goal = None
         self._last_settled_tol_deg = PRELOAD_GOAL_TOL_DEG
         self._last_settled_preload_bounds = None
+        # 同一次异常可被下探、闭爪及最外层清理连续捕获。重复采样下垂后的
+        # 位置再写回会把已冻结的目标继续往下移。只复用已回读确认的冻结。
+        if self._freeze_confirmed:
+            return
         # 致命错误或取消冻结：尽力先降低加速度柔刹，通信失败不得阻止后续冻结写入。
         self.soft_brake()
         try:
             self.hold_current_pose(bounds, preserve_gripper_goal=preserve_gripper_goal)
+            self._freeze_confirmed = True
         except Exception as hold_error:
             raise RuntimeError(f"Six-motor freeze failed after {error}: {hold_error}") from hold_error
         finally:
-            self._log_motion("freeze", reason=str(error), preserve_gripper_goal=preserve_gripper_goal)
+            self._log_motion("freeze", reason=str(error), preserve_gripper_goal=preserve_gripper_goal,
+                             confirmed=self._freeze_confirmed)
 
     def close_gripper_and_verify(self, q_hold_deg: np.ndarray, bounds: Bounds, *,
                                  check_cancel: Callable[[], bool] | None = None,
@@ -1441,7 +1464,7 @@ class SO101ServoBus:
                     # 开始闭爪后允许目标被遮挡，继续按负载与位置核验。
                     if not closing_started and before_write_cancel is not None and before_write_cancel():
                         raise MotionCanceled("Observation expired before Goal_Position write")
-                    self.bus.sync_write("Goal_Position", {"gripper": command}, normalize=False)
+                    self._write_goals({"gripper": command})
                     closing_started = True
                 tick = int(self.bus.read("Present_Position", "gripper", normalize=False))
                 load = load_magnitude(self.bus.read("Present_Load", "gripper", normalize=False))
@@ -1483,7 +1506,7 @@ class SO101ServoBus:
         motors = JOINTS if preserve else MOTORS
         expected = {name: ticks[name] for name in motors}
         try:
-            self.bus.sync_write("Goal_Position", expected, normalize=False)
+            self._write_goals(expected)
             goal_readback = self.bus.sync_read("Goal_Position", normalize=False)
         except OSError as comm_error:
             raise RuntimeError(f"Hold Goal_Position bus communication failed: {comm_error}") from comm_error

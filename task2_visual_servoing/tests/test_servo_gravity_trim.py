@@ -521,15 +521,18 @@ class ServoSafetyHardeningTest(EncoderTestCase):
         bus, arm, start = self.encoder()
         arm._configured_acceleration = 25
         arm._freeze_after_error(self.bounds, servo_bus.MotionCanceled("stop"))
+        self.assertTrue(arm.freeze_confirmed)
+        arm._freeze_after_error(self.bounds, RuntimeError("same stop"))
         registers = [register for register, _ in bus.writes]
         braking = [(m, v) for r, d in bus.writes if r == "Acceleration" for m, v in d.items()]
         self.assertEqual(braking, [(joint, 12) for joint in JOINTS])
         self.assertEqual(registers[:5], ["Acceleration"] * 5)
-        self.assertEqual(registers[5], "Goal_Position")
+        self.assertEqual(registers[5:], ["Goal_Position"])
         self.assertIsNone(arm._last_settled_goal)
 
         bus.writes.clear()
         arm.move_smooth_to(start, None, self.bounds)
+        self.assertFalse(arm.freeze_confirmed)
         restored = [(m, v) for r, d in bus.writes if r == "Acceleration" for m, v in d.items()]
         self.assertEqual(restored, [(joint, 25) for joint in JOINTS])
         self.assertEqual(bus.writes[0][0], "Acceleration")
@@ -761,6 +764,23 @@ class ServoSafetyHardeningTest(EncoderTestCase):
         self.assertEqual(braking, [(joint, servo_bus.EMERGENCY_BRAKE_ACCELERATION) for joint in JOINTS])
         first_goal = next(i for i, (r, _) in enumerate(bus.writes) if r == "Goal_Position")
         self.assertEqual(first_goal, len(JOINTS))
+
+    def test_unknown_write_or_unconfirmed_freeze_still_requires_cleanup_hold(self):
+        from task2_visual_servoing.scripts import run_task2_pick_stack as runner
+
+        bus, arm, _ = self.encoder()
+        arm._freeze_after_error(self.bounds, RuntimeError("first"))
+        with patch.object(bus, "sync_write", side_effect=OSError("write status unknown")):
+            with self.assertRaisesRegex(RuntimeError, "write status unknown"):
+                arm.hold_current_pose(self.bounds)
+        self.assertFalse(arm.freeze_confirmed)
+        with patch.object(arm, "_check_goal_readback", side_effect=RuntimeError("bad readback")):
+            with self.assertRaisesRegex(RuntimeError, "Six-motor freeze failed"):
+                arm._freeze_after_error(self.bounds, RuntimeError("second"))
+        self.assertFalse(arm.freeze_confirmed)
+        bus.writes.clear()
+        runner._LiveArm(arm, self.bounds, SimpleNamespace(show=False)).cleanup()
+        self.assertEqual(sum(r == "Goal_Position" for r, _ in bus.writes), 1)
 
     def test_stream_hold_gravity_feedforward_scales_by_torque_and_preserves_preload(self):
         bus, arm, start = self.encoder(frozen=True)
