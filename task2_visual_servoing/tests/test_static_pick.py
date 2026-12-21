@@ -76,6 +76,31 @@ class StaticPickTest(unittest.TestCase):
         self.assertEqual(action.kind, ActionType.EXECUTE_GRASP)
         self.assertEqual(self.machine.state, State.FINAL_GRASP)
 
+    def test_only_static_descent_can_start_plunge_slightly_higher_at_the_same_grasp_depth(self):
+        for dynamic, height, ready in ((False, 26.7, True), (False, 27.3, False),
+                                       (False, 24., False), (True, 26.7, False)):
+            with self.subTest(dynamic=dynamic, height=height):
+                machine = runner._pick_machine(self.cfg, self.kin, self.kin.bounds, False, table_z_mm=0.)
+                machine.check_plunge_shift = dynamic
+                machine.speed_review = None
+                machine.state = State.IBVS_DESCENT
+                machine._descent_anchor = self.point[:2]
+                machine._descent_external = self.point.copy()
+                machine._descent_z = 65.
+                q = self.kin.topdown_ik(self.point + [0., 0., height], 25., 0., seed=self.hover)
+                for t in (0., .05, .10, .15):
+                    action = machine.step(t, q, np.zeros(5), replace(self.obs, timestamp_s=t),
+                                          replace(self.ext, timestamp_s=t))
+                    if t < .13:
+                        self.assertEqual(action.kind, ActionType.STREAM_JOINTS)
+                if ready:
+                    self.assertEqual(action.kind, ActionType.EXECUTE_GRASP)
+                    np.testing.assert_allclose(action.target_xy_mm, self.kin.forward_tcp(q)[:2, 3])
+                    self.assertAlmostEqual(self.kin.forward_tcp(action.q_deg)[2, 3], 22., delta=.1)
+                else:
+                    self.assertEqual(action.kind, ActionType.STREAM_JOINTS)
+                    self.assertEqual(machine.settle_blocker, "pregrasp_z")
+
     def test_static_keeps_geometry_and_arm_stability_guards(self):
         machine = self.machine
         machine.state = State.IBVS_DESCENT

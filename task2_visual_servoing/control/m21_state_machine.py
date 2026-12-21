@@ -672,8 +672,11 @@ class M21StateMachine:
             speed_ok = self.static_descent or (
                 obs.velocity_valid and obs.target_speed_mm_s <= cfg["settle_speed_mm_s"] and trend_ok
             )
+            # 静止块已对中时允许从略高处接入。末段按实测起点重新分段求解，
+            # 不必贴着预抓高度反复调腕。下侧余量与最终夹取深度保持不变。
+            above_mm = 2.0 if self.static_descent else .8
             final_ready = (
-                ("pregrasp_z", abs(tcp[2] - pregrasp_z) <= .8),
+                ("pregrasp_z", -.8 <= tcp[2] - pregrasp_z <= above_mm),
                 ("pregrasp_xy", error <= cfg["settle_xy_mm"]),
                 ("target_speed", speed_ok),
                 ("arm_speed", np.linalg.norm(q_dot) < .1),
