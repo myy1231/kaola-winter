@@ -29,7 +29,7 @@ SMOOTH_RELATIVE_LIMIT_DEG = 9.0
 PRELOAD_GOAL_TOL_DEG = 3.5
 PLUNGE_PAUSE_Z_MM = 3.5  # 下探途中相对上一参考点的双向暂停线
 PLUNGE_Z_TOL_MM = 3.0  # 终点微调与闭爪前验收
-PLUNGE_RELEASE_STEP_DEG = (0.16, 0.10)  # F2 卸载、F3 反向跟随时的名义步长
+PLUNGE_RELEASE_STEP_DEG = (0.16, 0.10)  # F2 卸载、F3 反向跟随时各自的名义步长
 STREAM_FEEDBACK_LIMIT_DEG = 4.5
 PLUNGE_PRELOAD_TOL_DEG = STREAM_FEEDBACK_LIMIT_DEG + 0.5
 PLUNGE_PRELOAD_HEADROOM_DEG = 0.85
@@ -203,7 +203,12 @@ class _PlungeFeedback:
                     if lag[axis] > 0. and jac[2, axis] < 0.:
                         # 仅加速到目标与实测相等，越过实测后的正向纠偏仍走原积分。
                         remaining = -(lag[axis] + self.bias[axis] + .5 * correction[axis])
-                        release = min(.1, .15 * lag[axis], remaining)
+                        # 肩肘都落后于下行参考时，4° 上抬预紧按 0.1°/拍卸载
+                        # 会耗尽整段暂停时间。肩轴可在实测上方按细分步长卸载。
+                        if axis == 1 and lag[2] >= 0.:
+                            release = min(PLUNGE_RELEASE_STEP_DEG[0], .2 * lag[axis], remaining)
+                        else:
+                            release = min(.1, .15 * lag[axis], remaining)
                         increment[axis] = max(increment[axis], release)
             self.bias = np.clip(self.bias + increment, -self.neg_limit, self.pos_limit)
             compensation = np.clip(self.bias + .5 * correction, -self.neg_limit, self.pos_limit)
@@ -1034,13 +1039,17 @@ class SO101ServoBus:
                 # 仅对承担臂重的肩/肘轴（J2/J3）的向上预紧方向（sent < start）放宽至 PLUNGE_PRELOAD_TOL_DEG，
                 # 其余轴及全部下压方向（sent > start）严守 correction_limit。
                 init_preload = sent - start[:5]
-                # 肩部卸载而肘部反向跟随时，肘部破静摩擦可能较慢，避免肩部先行导致掉高。
-                # 仅细分原路径，量化写入和反馈纠偏仍受原步长与预紧包络约束。
-                first = via[0] if via else target
-                if init_preload[1] < 0. and first[1] > start[1] and first[2] < start[2]:
-                    limits[1:3] = np.minimum(limits[1:3], PLUNGE_RELEASE_STEP_DEG)
                 plunge_neg_tol = np.full(5, correction_limit, dtype=float)
                 plunge_pos_tol = np.full(5, correction_limit, dtype=float)
+                # 肘部首段可能同向、随后才反向。只要肩轴从上抬预紧切入下行，
+                # 就细分肩轴路径。下压领先至多一个精细步长加一格编码器量化余量。
+                # 上抬方向仍保留重力预紧，量化写入及到位微调共用正向包络。
+                if init_preload[1] < 0. and any(p[1] > start[1] for p in (*via, target)):
+                    limits[1] = min(limits[1], PLUNGE_RELEASE_STEP_DEG[0])
+                    plunge_pos_tol[1] = min(correction_limit, min(motion["fine_step_deg"], max_step) + quantization)
+                    first = via[0] if via else target
+                    if first[1] > start[1] and first[2] < start[2]:
+                        limits[2] = min(limits[2], PLUNGE_RELEASE_STEP_DEG[1])
                 for axis in (1, 2):
                     if init_preload[axis] < 0.:
                         plunge_neg_tol[axis] = min(

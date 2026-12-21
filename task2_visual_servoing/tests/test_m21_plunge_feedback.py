@@ -421,6 +421,59 @@ class PlungeFeedbackTest(unittest.TestCase):
             bus.goal[name] = round(prev_sent[idx] / bus.degrees_per_tick + bus._zero(idx))
         bus.sync_write = write
 
+    def test_191214_release_limits_downward_lead_even_when_elbow_reverses_later(self):
+        # 第 338 帧、末次流式目标、第一次下探守卫的实际反馈。保留原 15° 路径，
+        # 单独检查总线。合成延迟和静摩擦用于施加负载，不代表现场标定。
+        tick = EncoderBus.degrees_per_tick
+        lock = np.array([-407.5, 273.5, -199., 787.5, -563.5]) * tick
+        prev = np.array([-410.5, 228.5, -214., 778.5, -572.5]) * tick
+        start = lock - np.array([0., 0., 0., 1., 5.]) * tick
+        tcp = self.kin.forward_tcp(lock)[:3, 3]
+        machine = _pick_machine(self.cfg, self.kin, self.kin.bounds, False, table_z_mm=-1.108, pick_only=True)
+        path = machine._plan_plunge(tcp, 20.892, lock, 70.505)
+        self.assertGreater(path[0][2], start[2])
+        self.assertLess(path[-1][2], start[2])
+        for frozen in ((), (1, 2)):
+            with self.subTest(frozen=frozen):
+                bus = _PickEncoder(start)
+                arm = bus.arm(self.cfg, self.kin)
+                arm._last_sent_q = prev.copy()
+                arm._motion_logger = self.events.append
+                self.events.clear()
+                low = np.array([-.45, -4.13, -2.38, -.8, -.2])
+                high = np.array([.2, .4, -.25, .05, .25])
+                self._install_stiction_plant(bus, arm, start, prev, delay=3,
+                                              deadband=(low, high), frozen_axes=frozen)
+                pairs = []
+                write = bus.sync_write
+
+                def record(register, values, **kwargs):
+                    if register == "Goal_Position" and not arm._brake_applied:
+                        pairs.append((arm._decode(values)[:5], arm._decode(bus.position)[:5]))
+                    write(register, values, **kwargs)
+
+                bus.sync_write = record
+
+                def execute():
+                    arm.move_smooth_to(path[-1], None, self.kin.bounds, fine=True,
+                                       via_deg=path[:-1], plunge_xy_mm=tcp[:2])
+
+                if frozen:
+                    with self.assertRaisesRegex(RuntimeError, "failed to recover"):
+                        execute()
+                    self.assertTrue(arm.freeze_confirmed)
+                else:
+                    execute()
+                    self.assertEqual(self.events[-1]["event"], "smooth_done")
+                    self.assertLess(abs(self.kin.forward_tcp(arm.motor_snapshot()[0][:5])[2, 3] - 20.892), 1.)
+                sent, measured = np.transpose(pairs, (1, 0, 2))
+                step = self.cfg["motion"]["fine_step_deg"]
+                self.assertLessEqual(np.max(sent[:, 1] - measured[:, 1]), step + tick)
+                self.assertLessEqual(np.max(abs(np.diff(np.vstack([prev, sent]), axis=0))), step)
+                self.assertLess(sent[0, 1] - measured[0, 1], -3.5)
+                refs = np.array([start[1], *(e["intended"][1] for e in self.moves())])
+                self.assertLessEqual(np.max(abs(np.diff(refs))), servo_bus.PLUNGE_RELEASE_STEP_DEG[0] + .01)
+
     def test_224245_release_shoulder_while_elbow_reverses(self):
         # 176 号预抓姿态与实际起步相差一个 F3 tick。按实录固定 15° 分支。
         tick = EncoderBus.degrees_per_tick
