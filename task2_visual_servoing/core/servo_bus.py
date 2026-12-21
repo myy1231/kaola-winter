@@ -817,14 +817,19 @@ class SO101ServoBus:
                        preserve_gripper_goal: bool = False,
                        on_gripper_write: Callable[[int], None] | None = None, label: str = "",
                        max_step_deg: float | None = None, plunge_xy_mm: np.ndarray | None = None,
-                       shoulder_lift_start: Callable[[], None] | None = None) -> None:
+                       shoulder_lift_start: Callable[[], None] | None = None,
+                       prime_lift: bool = False) -> None:
         """按 Minimum-Jerk 时间律执行悬停、恢复、下探或抬升的分段轨迹。
 
         目标、途经点及关节限位用 deg，夹爪开度用百分比。fine 选精细步长和
         稳定门限，max_step_deg 仅可收紧步长。z_dir 可选方向相关重力静差前馈。
         M2.1 下探传入锁定的 base 系 plunge_xy_mm 启用反馈。到位后返回，取消或异常时尝试保力矩冻结。
+        远伸持物时 prime_lift 可在首个抬升点前平滑预紧肩肘。
         低位单肩起身只在 shoulder_lift_start 首写核验通过后接管目标，此前拒绝时不改写原预紧。
         """
+        if prime_lift and (not preserve_gripper_goal or z_dir != "up" or step_guard is None
+                           or gripper_opening is not None or plunge_xy_mm is not None or not via_deg):
+            raise ValueError("Lift preload requires a closed, guarded lift path")
         context = f"Smooth move [{label}]" if label else "Smooth move"
         stream_prev, settled = self._last_sent_q, self._last_settled_goal
         settled_tol, settled_bounds = self._last_settled_tol_deg, self._last_settled_preload_bounds
@@ -961,6 +966,14 @@ class SO101ServoBus:
                 step_guard(target_q + nominal_ff, target_q)
             except ValueError:
                 nominal_ff = np.zeros_like(target_q)
+        if prime_lift:
+            # 极远端起升时，腕俯仰可能先于肩肘动作，导致块底先下沉。先沿原有
+            # 上行标定平滑建立 F2/F3 预紧，保持其余轴，完整检查新增的两条线段。
+            lead = origin.copy()
+            up = self._gravity_goal(start[:5], "up", correction_limit)
+            lead[1:3] = np.minimum(lead[1:3], up[1:3])
+            via = (lead, *via)
+            check_path(origin)
         margin = max_step - quantization / 2
         gripper_has_moved = False
 

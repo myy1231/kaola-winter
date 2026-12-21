@@ -3,7 +3,7 @@
 ## 当前摘要与记录导航
 
 - **静止缓降**　[悬停趋势与卡点字段](#static-descent)加入 `pick_decision`。默认平放从缓降起免推块测速和移位检查，仍须腕部对中与相机在线。待实机验收。
-- **12 月 21 日静止块**　[末段在线时效](#plunge-feedback)看 `gemini_capture_s`，不再依赖检测结果。仅离线验证，待受监护复测。
+- **12 月 21 日静止块**　[末段在线时效](#plunge-feedback)看 `gemini_capture_s`，不再依赖检测结果。新增[远伸和持物字段](#static-lift)。仅离线验证，待受监护复测。
 - **单抓临时对照**　[悬停对中选项与日志](#hover-xy-trial)仅放宽进入缓降的 XY 容差，单次生效。22:42 已进入下探，[第 12 步偏高冻结](#plunge-feedback)。途中高度暂停线改为 3.5 mm，开启移位检查时自遮挡窗口改为 4 s，闭爪前仍 <3 mm。新控制仅离线通过。
 - **12 月 20 日 22:22**　[首个跟踪样本写前超时](#hover-expiry)仅 1 次，下一拍恢复。后续掉高回抬与持续失配见[悬停记录](Task2视觉伺服与深度感知规划.md#hover-pitch-limit)。F4 约束重解仅离线验证，未改时效和日志接口。
 - **12 月 20 日 22:15**　排查实机 `213912-VW8njt`（`IBVS_DESCENT 129/129` 零缺测、`pick_plunge_guard 94/94 ok=True`，第 `43/99` 步报 `Plunge feedback failed to recover within 1 s`），修复 [肩轴零上抬余量、饱和代偿死锁、分方向原始 tick 包络与任务空间到位微调](#plunge-feedback)，补齐 14 项下探回归测试并离线全通，待受监护实机复测。
@@ -16,6 +16,7 @@
 
 | 锚点 / 章节 | 涵盖内容 |
 | --- | --- |
+| [远伸与持物](#static-lift) | 选角、回收距离、闭爪位置和负载 |
 | [悬停趋势与卡点](#static-descent) | 静止模式、稳定计时、写前取消、动态恢复 |
 | [临时对中选项](#hover-xy-trial) | 单抓对照的两档门限与日志兼容 |
 | [悬停首拍与写前复核](#hover-expiry) | 区分采样帧龄、决策帧龄与写前否决 |
@@ -47,6 +48,12 @@
 运行 `.venv-arm/bin/python -m task2_visual_servoing.scripts.check_pick_recording outputs/task2-so101-runs/run-20261220-222217-7gx5Qm`。共 1,066 个采样，1,062 次成功流式写入，1 次否决。因结尾 `KeyboardInterrupt`，核验结果为 `paired=false`，唯一问题 `run_error=1`。没有记录存图失败。
 
 按 `sample_id=3` 关联 `pick_sample`、`pick_decision`、`pick_stream`。腕部 682 号帧采样读完时仅 26.1 ms，YOLO 耗时 92.328 ms（整轮中位 13.981 ms）。决策完成时 `decision_s - receive_s` 为 127.953 ms。量化后写前再次检查，超过 130 ms 触发冻结。冻结返回时帧龄约 149.862 ms，不能当成检查瞬间的精确帧龄。第 4 拍恢复发送，第 5 拍测速有效。保留时效保护和重建测速，未据此认定存图或 GPU 是延迟根因。
+
+<a id="static-lift"></a>
+
+## 2026-12-21 远伸和持物日志
+
+按 `sample_id` 对齐 `pick_plunge` 和 `pick_grip`。前者的 `tilt_deg` 是下探规划终点俯角，`lift_inset_mm` 是闭爪后计划朝肩轴回收的距离，单位 mm。后者只在闭爪验证返回后写入，`tick` 为夹爪最后一次位置读数，`load` 为负载幅值，`holding` 为连续核验结果。提前取消时不会生成成功记录。再看 `label=M2.1 lift` 的 `smooth_start`、`smooth_moving` 和 `smooth_done` 区分已计划、已起升和已到位。旧日志缺字段时不能当作 0。仿真中的负载占位值不能用作实物证据。[路径与接触对照](Task2视觉伺服与深度感知规划.md#static-lift)。
 
 <a id="static-descent"></a>
 

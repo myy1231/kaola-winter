@@ -54,6 +54,7 @@ class StateAction:
     target_source: str | None = None
     target_xy_mm: np.ndarray | None = None
     max_step_deg: float | None = None
+    lift_inset_mm: float = 0.
 
 
 class M21StateMachine:
@@ -113,6 +114,7 @@ class M21StateMachine:
         self.last_grasp_q_deg: np.ndarray | None = None
         self.last_grasp_top_z_mm: float | None = None
         self._lift_path: tuple[np.ndarray, ...] = ()
+        self.lift_inset_mm = 0.
         self.poll_fn = poll_fn
         self.plunge_visible: Callable[[np.ndarray, np.ndarray, float], bool] | None = None
         self.target_self_occluded: Callable[[np.ndarray, np.ndarray, float], bool] | None = None
@@ -359,7 +361,7 @@ class M21StateMachine:
 
     def _plan_erect_plunge(self, tcp: np.ndarray, final_z: float, q: np.ndarray,
                            yaw_deg: float) -> tuple[np.ndarray, ...]:
-        """选择同时满足下探与闭爪抬升净空的最小俯角。"""
+        """按候选顺序选择同时满足下探与闭爪抬升净空的俯角。"""
         bounds = self.controller.bounds
         # 切换前允许俯角有小幅静差。首段若直接拉到标称俯角，会把几度的
         # 肩轴回抬和肘腕下压挤进同一段，肩轴尚未跟上时 TCP 已横移。
@@ -430,27 +432,45 @@ class M21StateMachine:
         bottom = rotation.T @ [0., 0., -bottom_distance]
         floor = float(xyz[2] - bottom_distance - 0.25)
         bounds = self.controller.bounds
-        for lift_tilt in (15., 20., 25.):
+
+        def waypoint(prev: np.ndarray, xy: np.ndarray, z: float, tilt: float,
+                     min_bottom: float = floor) -> np.ndarray:
             self._poll()
-            segment = []
-            prev = grasp
+            goal = self.kin.topdown_ik(np.r_[xy, z], tilt, yaw_deg,
+                                       tcp_mm=closed_tcp, bounds=bounds, seed=prev,
+                                       single_roll_branch=single_roll_branch)
+            if abs(goal[4] - prev[4]) >= 45.:
+                raise ValueError("Wrist roll branch change during lift")
+            self.kin.check_carried_cube_clearance(
+                prev, goal, bottom, min_bottom, bounds=bounds,
+                max_step_deg=float(max(abs(goal - prev))), cube_rotation_tool=cube_rotation)
+            return goal
+
+        # 先在抓取方向抬离桌面，所有末端俯角共享这个路点。
+        self.lift_inset_mm = 0.
+        first = waypoint(grasp, xyz[:2], xyz[2] + 12., grasp_tilt)
+        for lift_tilt in (15., 20., 25.):
             try:
-                for z, tilt in ((xyz[2] + 12., grasp_tilt), (height, lift_tilt)):
-                    self._poll()
-                    goal = self.kin.topdown_ik(np.r_[xyz[:2], z], tilt, yaw_deg,
-                                               tcp_mm=closed_tcp, bounds=bounds, seed=prev,
-                                               single_roll_branch=single_roll_branch)
-                    if abs(goal[4] - prev[4]) >= 45.:
-                        raise ValueError("Wrist roll branch change during lift")
-                    self.kin.check_carried_cube_clearance(
-                        prev, goal, bottom, floor, bounds=bounds,
-                        max_step_deg=float(max(abs(goal - prev))), cube_rotation_tool=cube_rotation)
-                    segment.append(goal)
-                    prev = goal
+                return first, waypoint(first, xyz[:2], height, lift_tilt)
             except ValueError:
                 continue
-            return tuple(segment)
-        raise ValueError("No safe closed-gripper lift")
+
+        # 远伸时 F4 可能只在原位抬升的终点触顶。已验证的 20° 静止路径先抬过
+        # 一个块高，再向底座收半个块宽。横移段整条路径须高于桌上的方块。
+        edge = self.kin.cube_edge_mm
+        clearance_z = xyz[2] + edge + 15.
+        if not self.static_descent or grasp_tilt != 20. or clearance_z >= height:
+            raise ValueError("No safe closed-gripper lift")
+        frames, _ = self.kin.forward_chain(grasp)
+        radial = xyz[:2] - frames[0, :2, 3]
+        reach = np.linalg.norm(radial)
+        inset = edge / 2.
+        if reach <= inset:
+            raise ValueError("Insufficient reach for inward lift")
+        clear = waypoint(first, xyz[:2], clearance_z, self.cfg["tilt_deg"])
+        raised = waypoint(clear, xyz[:2] - radial * (inset / reach), height, self.cfg["tilt_deg"], top)
+        self.lift_inset_mm = inset
+        return first, clear, raised
 
     def _stream(self, q: np.ndarray, obs: WristObservation, z: float, dt: float,
                 *, descent: bool = False, z_ff: float = 0.0, xy_enabled: bool = True,
@@ -655,7 +675,7 @@ class M21StateMachine:
                 self._transition(State.FINAL_GRASP, now, "Settled at pregrasp height")
                 return self._issue(StateAction(ActionType.EXECUTE_GRASP, plunge[-1], lift,
                                                fine=True, via_deg=plunge[:-1], lift_via_deg=self._lift_path[:-1],
-                                               target_xy_mm=self._plunge_xy.copy()))
+                                               target_xy_mm=self._plunge_xy.copy(), lift_inset_mm=self.lift_inset_mm))
             return self._stream(q, obs, self._descent_z, dt, descent=True, z_ff=ff,
                                 min_tcp_z_mm=pregrasp_z)
 

@@ -114,8 +114,9 @@ def _pick_machine(cfg: dict, kin: SO101Kinematics, bounds: Bounds, track_only: b
         grasp_tilt_fallbacks_deg=tuple(stack["pick_grasp_tilt_fallbacks_deg"]), poll_fn=poll_fn)
     # 静止单抓无需迁就外置可见性。远伸时 10° 易逼近伸直位，优先尝试较短的 15° 路径。
     # 仅重排默认组合，不覆盖自定义候选或联动模式的最小俯角优先策略。
-    if pick_only and not machine.check_plunge_shift and machine.grasp_tilt_fallbacks_deg == (5., 10., 15., 25.):
-        machine.grasp_tilt_fallbacks_deg = (5., 15., 10., 25.)
+    if (pick_only and not machine.check_plunge_shift
+            and machine.grasp_tilt_fallbacks_deg == (5., 10., 15., 20., 25.)):
+        machine.grasp_tilt_fallbacks_deg = (5., 15., 10., 20., 25.)
     if relax_hover_xy:
         machine.hover_settle_xy_mm += .5
     return machine
@@ -802,14 +803,17 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             history.clear()
             obs = None
         elif action.kind == PickAction.EXECUTE_GRASP:
-            # 静止蓝块对照从预抓到位开始，仍检查相机在线、FK 通道和闭爪高度。
+            # 预抓到位后锁定 XY，仍检查相机在线、FK 通道和闭爪高度。
+            if action.lift_inset_mm:
+                print(f"M2.1 远伸抬升：先垂直抬离，再向底座收回 {action.lift_inset_mm:g} mm", flush=True)
             frame_only = machine.require_external and not machine.check_plunge_shift
             if frame_only:
                 print("M2.1 末段已锁定 XY，暂停蓝块移位检查，保留相机在线检查", flush=True)
             if log is not None:
                 log({"event": "pick_plunge", "sample_id": sample_id,
                      "check_plunge_shift": not frame_only,
-                     "tilt_deg": getattr(machine, "last_grasp_tilt_deg", None)})
+                     "tilt_deg": getattr(machine, "last_grasp_tilt_deg", None),
+                     "lift_inset_mm": action.lift_inset_mm})
             observation_deadline: float | None = None
             observation_source = observation_q = None
             observation_self_occluded = False
@@ -998,6 +1002,9 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 machine.complete_action(time.monotonic(), action, False, detail, interrupted=True)
             else:
                 print(f"M2.1 grip tick={tick} load={load} holding={grasped}", flush=True)
+                if log is not None:
+                    log({"event": "pick_grip", "sample_id": sample_id, "tick": tick,
+                         "load": load, "holding": grasped})
                 if grasped:
                     # Retain the achieved grasp orientation for the tool-frame cube geometry.
                     machine.last_grasp_q_deg = grasp_q.copy()
@@ -1020,7 +1027,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                                                 label="M2.1 lift",
                                                 check_cancel=lambda: live.poll() or not live.holding_ok(),
                                                 z_dir="up", via_deg=action.lift_via_deg, step_guard=lift_guard,
-                                                preserve_gripper_goal=True)
+                                                prime_lift=bool(action.lift_inset_mm), preserve_gripper_goal=True)
                     except MotionCanceled as error:
                         machine.last_grasp_q_deg = None
                         machine.complete_action(time.monotonic(), action, False, f"Lift holding lost: {error}",

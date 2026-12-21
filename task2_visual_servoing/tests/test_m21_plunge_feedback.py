@@ -99,11 +99,77 @@ class PlungeFeedbackTest(unittest.TestCase):
         machine = _pick_machine(self.cfg, self.kin, self.kin.bounds, False, pick_only=True)
         path = machine._plan_plunge(self.tcp, 20.438, self.lock, 1.728)
         self.assertEqual(machine.last_grasp_tilt_deg, 15.)
+        self.assertEqual(machine.lift_inset_mm, 0.)
         self.assertLess(max(abs(np.diff(np.vstack([self.lock, *path, *machine._lift_path])[:, 4]))), 45.)
-        self.assertEqual(self.cfg["m22_stack"]["pick_grasp_tilt_fallbacks_deg"], [5., 10., 15., 25.])
+        self.assertEqual(self.cfg["m22_stack"]["pick_grasp_tilt_fallbacks_deg"], [5., 10., 15., 20., 25.])
         dynamic = dict(self.cfg, state_machine=dict(self.cfg["state_machine"], check_plunge_shift=True))
         guarded = _pick_machine(dynamic, self.kin, self.kin.bounds, False, pick_only=True)
-        self.assertEqual(guarded.grasp_tilt_fallbacks_deg, (5., 10., 15., 25.))
+        self.assertEqual(guarded.grasp_tilt_fallbacks_deg, (5., 10., 15., 20., 25.))
+
+    def far_lift(self):
+        # 222217 首次悬停实测起点，以下预抓位由空爪响应模型闭环产生。
+        q = np.array([-497.5, 513.5, -632., 947.5, -1437.5]) * EncoderBus.degrees_per_tick
+        tcp = self.kin.forward_tcp(q)[:3, 3]
+        machine = _pick_machine(self.cfg, self.kin, self.kin.bounds, False, table_z_mm=-1.215, pick_only=True)
+        path = machine._plan_plunge(tcp, 20.785, q, 87.757896)
+        self.assertEqual(machine.last_grasp_tilt_deg, 20.)
+        self.assertEqual(machine.lift_inset_mm, 20.)
+        return machine, path[-1]
+
+    def test_far_lift_stays_over_grasp_until_clear_and_does_not_bypass_guard(self):
+        machine, grasp = self.far_lift()
+        tcp = np.array([self.kin.forward_tcp(q, self.kin.tcp_offset_mm)[:3, 3]
+                        for q in (grasp, *machine._lift_path)])
+        np.testing.assert_allclose(tcp[1:3, :2] - tcp[0, :2], 0., atol=.01)
+        np.testing.assert_allclose(tcp[1:3, 2] - tcp[0, 2], [12., 55.], atol=.01)
+        self.assertAlmostEqual(tcp[-1, 2], 38.785 + 65., delta=.01)
+        shoulder = self.kin.forward_chain(grasp)[0][0, :2, 3]
+        reach = np.linalg.norm(tcp[:, :2] - shoulder, axis=1)
+        self.assertAlmostEqual(reach[0] - reach[-1], 20., delta=.01)
+
+        checked = self.kin.check_carried_cube_clearance
+
+        def veto_inset(a, b, bottom, floor, **kwargs):
+            if floor >= 38.78:
+                raise ValueError("obstructed")
+            checked(a, b, bottom, floor, **kwargs)
+
+        with patch.object(self.kin, "check_carried_cube_clearance", side_effect=veto_inset):
+            with self.assertRaisesRegex(ValueError, "obstructed"):
+                machine._plan_closed_lift(grasp, 20., 87.757896, 20.785)
+        self.assertEqual(machine.lift_inset_mm, 0.)
+        machine.check_plunge_shift = True
+        with self.assertRaisesRegex(ValueError, "No safe"):
+            machine._plan_closed_lift(grasp, 20., 87.757896, 20.785)
+
+    def test_lift_preload_keeps_grip_checks_new_segments_and_limits_steps(self):
+        machine, grasp = self.far_lift()
+        bus = _PickEncoder(grasp)
+        bus.position["gripper"] = 1818
+        arm = bus.arm(self.cfg, self.kin)
+        arm._motion_logger = self.events.append
+        start = arm.motor_snapshot()[0][:5]
+        lead = start.copy()
+        lead[1:3] = arm._gravity_goal(start, "up", 3.5)[1:3]
+        args = (machine._lift_path[-1], None, self.kin.bounds)
+        kwargs = dict(fine=True, via_deg=machine._lift_path[:-1], z_dir="up",
+                      preserve_gripper_goal=True, prime_lift=True)
+        with self.assertRaisesRegex(ValueError, "guarded lift"):
+            arm.move_smooth_to(*args, **kwargs)
+
+        def veto_lead(a, b):
+            if np.allclose(b, lead):
+                raise ValueError("blocked preload")
+
+        with self.assertRaisesRegex(ValueError, "blocked preload"):
+            arm.move_smooth_to(*args, step_guard=veto_lead, **kwargs)
+        self.assertEqual(bus.writes, [])
+        arm.move_smooth_to(*args, step_guard=lambda a, b: None, **kwargs)
+        self.assertTrue(all("gripper" not in v for _, v in bus.writes))
+        self.assertEqual(self.events[-1]["event"], "smooth_done")
+        sent = np.vstack([start, *(e["sent"] for e in self.moves())])
+        self.assertLessEqual(np.max(abs(np.diff(sent, axis=0))), self.cfg["motion"]["fine_step_deg"] + .01)
+        self.assertLess(np.min(np.max(abs(sent - lead), axis=1)), .12)
 
     def test_stuck_shoulder_and_delayed_elbow(self):
         # 合成压力条件：F2 固定，其他轴保留起点静差，延迟两拍后跟随。
