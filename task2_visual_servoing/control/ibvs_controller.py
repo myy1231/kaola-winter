@@ -92,7 +92,8 @@ class StackedIBVSController:
 
     def solve(self, q_deg: np.ndarray, wrist_obs: WristObservation, z_top_mm: float, z_des_mm: float,
               tilt_des_deg: float, dt: float, *, descent: bool = False, v_z_ff_m_s: float = 0.0,
-              xy_enabled: bool = True, min_tcp_z_mm: float | None = None) -> IBVSCommand:
+              xy_enabled: bool = True, min_tcp_z_mm: float | None = None,
+              alignment_min_tilt_deg: float | None = None) -> IBVSCommand:
         """用腕部观测和当前五轴角度（deg）解一次 5 任务加权 DLS。
 
         顶面、期望 TCP 和可选下限高度均为 base 系 Z（mm），俯角为 deg，
@@ -172,7 +173,13 @@ class StackedIBVSController:
                 break
             free = [i for i in range(5) if i not in fixed]
             # 保留俯角目标，腕部顶限时优先保高度和对中。末段俯角验收仍由状态机独立检查。
-            if 3 in fixed or abs(np.rad2deg(tilt) - tilt_des_deg) < self.kin.tilt_tol_deg:
+            # 静止目标悬停时，F2 已无上行余量。若俯角仍在可用范围内，
+            # 跨过标称俯角容差时不要突然恢复全权重，避免 F4 来回摆动而无法对中。
+            static_alignment = (1 in fixed and alignment_min_tilt_deg is not None
+                                and alignment_min_tilt_deg <= np.rad2deg(tilt) <= tilt_des_deg)
+            if static_alignment:
+                weighted[:, 3] = J[3] * self.weight[3] * .04
+            elif 3 in fixed or abs(np.rad2deg(tilt) - tilt_des_deg) < self.kin.tilt_tol_deg:
                 weighted[:, 3] = J[3] * self.weight[3] * 0.25
             residual = rhs - J[:, fixed] @ velocity[fixed]
             velocity[free] = np.linalg.solve(

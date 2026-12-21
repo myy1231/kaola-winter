@@ -20,6 +20,27 @@ MOTORS = (*JOINTS, "gripper")
 Bounds = tuple[np.ndarray, np.ndarray]
 
 
+class JawTarget(NamedTuple):
+    """静止方块顶面中心（base mm）和朝固定指一侧的水平面法向。"""
+
+    top_mm: np.ndarray
+    fixed_normal_xy: np.ndarray
+
+
+class JawGaps(NamedTuple):
+    """指尖相对各自侧面的横向余量和相对顶面的高度，单位 mm。"""
+
+    fixed_side: float
+    moving_side: float
+    fixed_above: float
+    moving_above: float
+
+    @property
+    def minimum_mm(self) -> float:
+        # 每个指尖可从侧面或顶面分离。取较大的分离量作为保守下界。
+        return min(max(self.fixed_side, self.fixed_above), max(self.moving_side, self.moving_above))
+
+
 def wrap_angle_90(angle_deg: float) -> float:
     """将方块偏航差折叠至 [-45°, 45°)。"""
     return float((angle_deg + 45.0) % 90.0 - 45.0)
@@ -161,6 +182,8 @@ class SO101Kinematics:
         cube_z_top = float(self.tcp_offset_mm[2]) - grasp_depth
         # 分开夹指与手掌，并相对标定 tcp_offset_mm 留出蓝块包络，避免把蓝块自身误当作活动指剔除。
         z_split = min(-15.0, cube_z_top)
+        # 用现有张爪 CAD 的指尖段，排除掌部和未张开时的活动指扫掠体。
+        self._open_tips = tuple(points[points[:, 2] >= z_split] for points in (fixed, moving_open))
         rear = fixed[fixed[:, 2] < z_split]
         tip = fixed[(fixed[:, 2] >= z_split)
                     & ((fixed[:, 0] > cube_x_max + 1.0) | (fixed[:, 0] < cube_x_min))]
@@ -332,6 +355,31 @@ class SO101Kinematics:
         if self._has_compliance:
             axes = self._compliance_jacobian(q_motor_deg).T @ axes
         return tool[:3, :3], axes
+
+    def jaw_target(self, q_deg: np.ndarray, top_mm: np.ndarray, yaw_deg: float) -> JawTarget:
+        """以预抓时工具 +X 选定方块的固定指侧，保持 90° 等价偏航不变。"""
+        top = np.asarray(top_mm, dtype=float)
+        if top.shape != (3,) or not np.isfinite(top).all() or not np.isfinite(yaw_deg):
+            raise ValueError("Expected finite cube top and yaw")
+        a = np.deg2rad(yaw_deg)
+        axes = np.array([[np.cos(a), np.sin(a)], [-np.sin(a), np.cos(a)]])
+        dot = axes @ self.forward_tool(q_deg)[:2, 0]
+        i = int(np.argmax(abs(dot)))
+        return JawTarget(top.copy(), axes[i] * np.sign(dot[i]))
+
+    def open_jaw_gaps(self, q_deg: np.ndarray, target: JawTarget) -> JawGaps:
+        """分别检查固定指、活动指的张爪 CAD 相对静止块顶面和两侧面的余量。"""
+        tool = self.forward_tool(q_deg)
+        normal = target.fixed_normal_xy
+        shift = tool[:3, 3] - target.top_mm
+        direction = normal @ tool[:2, :3]
+        lateral = float(normal @ shift[:2])
+        fixed, moving = self._open_tips
+        half = self.cube_edge_mm / 2.
+        return JawGaps(float(np.min(fixed @ direction) + lateral - half),
+                       float(-np.max(moving @ direction) - lateral - half),
+                       float(np.min(fixed @ tool[2, :3]) + shift[2]),
+                       float(np.min(moving @ tool[2, :3]) + shift[2]))
 
     def _minimum_envelope_z_mm(self, T_base_tool: np.ndarray) -> float:
         # 最低点再留 0.1 mm，覆盖夹指扫掠包络离散采样的弦误差。

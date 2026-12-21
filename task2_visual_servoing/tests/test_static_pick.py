@@ -44,6 +44,61 @@ class StaticPickTest(unittest.TestCase):
                                  replace(self.obs, timestamp_s=t, target_speed_mm_s=speed),
                                  replace(self.ext, timestamp_s=t))
 
+    def test_static_alignment_weight_is_not_enabled_for_dynamic_tracking(self):
+        m = self.machine
+        with patch.object(m.controller, "solve", wraps=m.controller.solve) as solve:
+            for obs, expected in ((self.obs, 18.), (replace(self.obs, target_speed_mm_s=25.), None),
+                                  (replace(self.obs, velocity_valid=False), None),
+                                  (replace(self.obs, partial_occlusion=True), None)):
+                m._stream(self.hover, obs, 105., .03)
+                self.assertEqual(solve.call_args.kwargs["alignment_min_tilt_deg"], expected)
+            m.state = State.IBVS_DESCENT
+            m._stream(self.hover, self.obs, 105., .03, descent=True)
+            self.assertEqual(solve.call_args.kwargs["alignment_min_tilt_deg"], 18.)
+            self.assertFalse(solve.call_args.args[1].velocity_valid)
+            m.check_plunge_shift = True
+            m._stream(self.hover, self.obs, 105., .03, descent=True)
+            self.assertIsNone(solve.call_args.kwargs["alignment_min_tilt_deg"])
+
+    def test_static_wide_entry_keeps_pregrasp_angle_and_first_lift(self):
+        # 12 月 20 日 19:33 样本 207。腕部日志缺偏航，沿用离线复核角。
+        q = np.array([-34.59341, 24.65934, -19.86813, 68.96703, -114.32967])
+        top = np.array([316.593, 136.104, 38.438])
+        m = runner._pick_machine(self.cfg, self.kin, self.kin.bounds, False, table_z_mm=top[2]-40.)
+        obs = replace(self.obs, center_base_mm=top, base_yaw_deg=1.728)
+        tcp = self.kin.forward_tcp(q)[:3, 3]
+        path, jaw, offset = m._plan_static_entry(tcp, top[2]-18., q, obs)
+        self.assertGreater(self.kin.open_jaw_gaps(q, jaw).fixed_side, 4.)
+        self.assertEqual(offset, 0.)
+        measured = np.degrees(self.kin.tilt_and_jacobian(q)[0])
+        self.assertAlmostEqual(m.last_grasp_tilt_deg, measured)
+        for pose in (*path, m._lift_path[0]):
+            self.assertAlmostEqual(np.degrees(self.kin.tilt_and_jacobian(pose)[0]), measured, delta=.1)
+        closed_z = lambda a: self.kin.forward_tcp(a, self.kin.tcp_offset_mm)[2, 3]
+        self.assertAlmostEqual(closed_z(m._lift_path[0])-closed_z(path[-1]), 12., delta=.1)
+
+    def test_fixed_jaw_uses_measured_residual_and_finishes_offset_above_edge(self):
+        # 12 月 21 日 19:12 样本 338。确认固定指碰块，接触棱的位置仍有不确定性。
+        q = np.array([-35.82418, 24.04396, -17.49451, 69.23077, -49.53846])
+        top = np.array([322.354, 148.325, 38.892])
+        yaw = 70.505
+        tcp = self.kin.forward_tcp(q)[:3, 3]
+        m = runner._pick_machine(self.cfg, self.kin, self.kin.bounds, False, table_z_mm=top[2]-40.)
+        obs = replace(self.obs, center_base_mm=top, base_yaw_deg=yaw)
+        path, jaw, offset = m._plan_static_entry(tcp, top[2]-18., q, obs)
+        for angle in (yaw+90., yaw-90., yaw+180.):
+            np.testing.assert_allclose(self.kin.jaw_target(q, top, angle).fixed_normal_xy, jaw.fixed_normal_xy)
+        gaps = self.kin.open_jaw_gaps(q, jaw)
+        self.assertAlmostEqual(gaps.fixed_side, .94, delta=.03)
+        self.assertAlmostEqual(offset, 3.06, delta=.03)
+        self.assertAlmostEqual(m.last_grasp_tilt_deg, 15.)
+        self.assertGreater(self.kin.open_jaw_gaps(path[1], jaw).fixed_above, 0.)
+        for pose in path[1:]:
+            np.testing.assert_allclose(self.kin.forward_tcp(pose)[:2, 3],
+                                       tcp[:2]+offset*jaw.fixed_normal_xy, atol=.15)
+            self.assertGreaterEqual(self.kin.open_jaw_gaps(pose, jaw).minimum_mm, 2.)
+        self.assertAlmostEqual(self.kin.forward_tcp(path[-1])[2, 3], top[2]-18., delta=.1)
+
     def test_hover_trend_filters_spikes_but_never_accepts_fast_or_invalid_samples(self):
         for t in (0., .05, .10):
             self.hover_step(t, 0.)

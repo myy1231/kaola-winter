@@ -198,6 +198,37 @@ class PlungeBlindGuardTest(unittest.TestCase):
                 self.assertEqual(machine.complete_action.call_args.kwargs.get("interrupted", False),
                                  fault not in ("missing", "shifted"))
 
+    def test_fixed_finger_clearance_stops_on_observed_pose_and_vetoes_bad_ticks(self):
+        clock = self._clock()
+        _, _, arm, machine, action, gemini, wrist, live = self._setup_stack_plunge(clock, use_default=True)
+        gemini.get_latest_cube = lambda: None
+        gemini.get_capture_timestamp_s = lambda: clock.now
+        # 19:12 的预抓读位和第 27 步读位，只复核张爪几何，不向仿真臂写入。
+        q = np.array([-35.82418, 24.04396, -17.49451, 69.23077, -49.53846])
+        low = np.array([-35.82, 30.64, -18.20, 66.42, -48.48])
+        jaw = self.kin.jaw_target(q, np.array([322.354, 148.325, 38.892]), 70.505)
+        machine.step.side_effect = [replace(action, jaw_target=jaw, jaw_offset_mm=3.06)]
+        rows = []
+        live.motion_log = rows.append
+
+        def inspect_step(*args, step_guard, plunge_follow_xy_path, **kwargs):
+            self.assertTrue(plunge_follow_xy_path)
+            step_guard(q, q)
+            with self.assertRaisesRegex(ValueError, "intersects cube"):
+                step_guard(q, low)
+            step_guard(low, q)
+
+        with (patch.object(runner, "time", clock), patch.object(servo_bus, "time", clock),
+              patch.object(runner, "_pick_machine", return_value=machine),
+              patch.object(arm, "move_smooth_to", side_effect=inspect_step),
+              patch.object(arm, "close_gripper_and_verify") as close,
+              redirect_stdout(io.StringIO())):
+            with self.assertRaisesRegex(servo_bus.PlungeSafetyStop, "finger clearance"):
+                runner._run_pick(self.cfg, self.kin, live, gemini, wrist)
+        close.assert_not_called()
+        machine.complete_action.assert_not_called()
+        self.assertEqual(sum(e["event"] == "pick_plunge_stop" for e in rows), 1)
+
     def test_measured_plunge_excursion_stops_once_without_retreat_or_rewriting_sag(self):
         clock = self._clock()
         _, bus, arm, machine, _, gemini, wrist, live = self._setup_stack_plunge(clock, use_default=True)

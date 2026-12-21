@@ -353,6 +353,7 @@ def trial(job, *, linked, close_times, green_pose):
     if green_pose is not None:
         result["transit"] = check_transit(cfg, kin, machine, events, green_pose)
     return dict(result, done=True, tilt_deg=plunge["tilt_deg"], lift_inset_mm=plunge["lift_inset_mm"],
+                jaw_offset_mm=plunge["jaw_offset_mm"], target_xy_mm=plunge["target_xy_mm"],
                 peak_xy_mm=peak, plunge_moving_writes=len(steps),
                 shoulder_down_lead_deg=round(max(0., max(e["sent"][1] - e["actual"][1] for e in steps)), 2),
                 contact=[score_contact(cfg, kin, start, events, t) for t in close_times])

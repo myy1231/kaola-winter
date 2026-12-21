@@ -210,6 +210,26 @@ class PlungeFeedbackTest(unittest.TestCase):
         self.assertAlmostEqual(sent[-1, 1], target[1] - 35*tick, delta=tick)
         self.assertAlmostEqual(self.events[-1]["actual"][1], target[1], delta=.55)
 
+    def test_lift_wrist_waits_for_actual_shoulder_and_elbow_motion(self):
+        # 样本 207 的持物回放。两轴卡住时，即使名义路点已开始抬升，腕部仍须等待。
+        start = np.array([-34.95, 27.30, -5.54, 52., -113.71])
+        previous = np.array([-35.74, 26.51, -5.63, 52.35, -114.15])
+        bus = _PickEncoder(start)
+        arm = bus.arm(self.cfg, self.kin)
+        self._install_stiction_plant(bus, arm, start, previous, frozen_axes=(1, 2))
+        bus.position["gripper"] = 1818
+        arm._last_settled_goal = (previous, start)
+        arm._motion_logger = self.events.append
+        m = _pick_machine(self.cfg, self.kin, self.kin.bounds, False, table_z_mm=-1.562)
+        path = m._plan_closed_lift(start, 22.81, 1.728, 20.438)
+        with self.assertRaises(servo_bus.MotionCanceled):
+            arm.move_smooth_to(path[-1], None, self.kin.bounds, fine=True, via_deg=path[:-1], z_dir="up",
+                               preserve_gripper_goal=True, step_guard=lambda a, b: None, lift_preload=True,
+                               check_cancel=lambda: len(self.moves()) >= 45)
+        self.assertGreater(max(e["intended"][3] for e in self.moves()), previous[3]+.5)
+        self.assertLessEqual(max(e["sent"][3] for e in self.moves()), previous[3]+bus.degrees_per_tick)
+        self.assertTrue(arm.freeze_confirmed)
+
     def test_grip_samples_show_load_confirmation_without_changing_close_duration(self):
         self.bus.position["gripper"] = 1818
         self.bus.load = self.cfg["gripper_ticks"]["min_holding_load"]

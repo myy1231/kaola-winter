@@ -112,8 +112,7 @@ def _pick_machine(cfg: dict, kin: SO101Kinematics, bounds: Bounds, track_only: b
         check_plunge_shift=cfg["state_machine"].get("check_plunge_shift", True),
         grasp_tilt_deg=stack["pick_grasp_tilt_deg"],
         grasp_tilt_fallbacks_deg=tuple(stack["pick_grasp_tilt_fallbacks_deg"]), poll_fn=poll_fn)
-    # 静止单抓无需迁就外置可见性。远伸时 10° 易逼近伸直位，优先尝试较短的 15° 路径。
-    # 仅重排默认组合，不覆盖自定义候选或联动模式的最小俯角优先策略。
+    # 仅重排单抓的默认候选。静止入爪在规划时还会优先实测角度，再按角差排序。
     if (pick_only and not machine.check_plunge_shift
             and machine.grasp_tilt_fallbacks_deg == (5., 10., 15., 20., 25.)):
         machine.grasp_tilt_fallbacks_deg = (5., 15., 10., 20., 25.)
@@ -804,17 +803,19 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             history.clear()
             obs = None
         elif action.kind == PickAction.EXECUTE_GRASP:
-            # 预抓到位后锁定 XY，仍检查相机在线、FK 通道和闭爪高度。
+            # 预抓到位后锁定静止块。先沿已规划路径让位，再竖直下探。
             if action.lift_inset_mm:
                 print(f"M2.1 远伸抬升：先垂直抬离，再向底座收回 {action.lift_inset_mm:g} mm", flush=True)
             frame_only = machine.require_external and not machine.check_plunge_shift
             if frame_only:
-                print("M2.1 末段已锁定 XY，暂停蓝块移位检查，保留相机在线检查", flush=True)
+                print(f"M2.1 静止下探，固定指让位 {action.jaw_offset_mm:.2f} mm，保留相机在线检查", flush=True)
             if log is not None:
                 log({"event": "pick_plunge", "sample_id": sample_id,
                      "check_plunge_shift": not frame_only,
                      "tilt_deg": getattr(machine, "last_grasp_tilt_deg", None),
-                     "lift_inset_mm": action.lift_inset_mm})
+                     "lift_inset_mm": action.lift_inset_mm, "jaw_offset_mm": action.jaw_offset_mm,
+                     "target_xy_mm": None if action.target_xy_mm is None else action.target_xy_mm.tolist(),
+                     "fixed_normal_xy": None if action.jaw_target is None else action.jaw_target.fixed_normal_xy.tolist()})
             observation_deadline: float | None = None
             observation_source = observation_q = None
             observation_self_occluded = False
@@ -823,6 +824,24 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             # 15° 肩肘反向下探离线估计末段连续自遮挡含微调约 3.4 s。
             # 从末次可见且通过移位检查的帧计时，遮挡帧不续期，单帧时效独立检查。
             blind_max_s = 4.0
+
+            def finger_gap(q: np.ndarray) -> float | None:
+                if action.jaw_target is None:
+                    return None
+                return kin.open_jaw_gaps(q, action.jaw_target).minimum_mm
+
+            def check_fingers(q: np.ndarray) -> float | None:
+                gap = finger_gap(q)
+                if gap is not None and not gap > 1.25:
+                    raise PlungeSafetyStop(f"Open finger clearance {gap:.2f} mm during plunge")
+                return gap
+
+            def finger_step_guard(actual_q: np.ndarray, sent_q: np.ndarray) -> None:
+                check_fingers(actual_q)
+                # 量化指令不是实测姿态，排除预计已侵入方块的候选，再尝试相邻 tick。
+                predicted = finger_gap(sent_q)
+                if predicted is not None and not predicted > 0.:
+                    raise ValueError("Quantized open finger path intersects cube")
 
             def blind_self_occlusion_ok(t: float, q5: np.ndarray, image=None) -> bool:
                 """仅当进入盲区前已确认目标静止、相机帧实时在线且当前姿态确属 FK 自遮挡时放行末段盲区。"""
@@ -863,6 +882,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 else:
                     t, actual, _, wrist_check, external = observe(.006, show=False)
                     path = None
+                jaw_gap = check_fingers(actual[:5])
                 ok = machine.final_grasp_observation_ok(t, actual[:5], wrist_check, external)
                 if ok:
                     if machine.require_external:
@@ -902,6 +922,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                     log({"event": "pick_plunge_guard", "sample_id": sample_id,
                          "check_plunge_shift": not frame_only,
                          "joint_deg": actual[:5].tolist(),
+                         "jaw_gap_mm": jaw_gap,
                          "gemini_s": None if external is None else external.timestamp_s,
                          "gemini_frame_s": None if image is None else image.timestamp_s,
                          "gemini_capture_s": capture_s,
@@ -949,6 +970,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 if not machine.require_external:
                     return observation_expired()
                 pose_now, _ = live.arm.motor_snapshot()
+                check_fingers(pose_now[:5])
                 if action.target_xy_mm is not None:
                     dz = closure_z_error(pose_now[:5])
                     if not abs(dz) < PLUNGE_Z_TOL_MM:
@@ -997,7 +1019,9 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 live.arm.move_smooth_to(action.q_deg, gripper, live.bounds, fine=True,
                                         label="M2.1 plunge", z_dir=None,
                                         check_cancel=cancel_plunge, before_write_cancel=observation_expired,
-                                        via_deg=action.via_deg, plunge_xy_mm=action.target_xy_mm)
+                                        via_deg=action.via_deg, plunge_xy_mm=action.target_xy_mm,
+                                        plunge_follow_xy_path=action.jaw_offset_mm > 0.,
+                                        step_guard=finger_step_guard if action.jaw_target is not None else None)
                 refresh = getattr(live, "refresh_health_before_window", None)
                 if callable(refresh):
                     refresh(settings["external_max_age_s"] + .10)

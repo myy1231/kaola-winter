@@ -8,12 +8,18 @@ from enum import Enum, auto
 
 import numpy as np
 
-from ..core.kinematics import SO101Kinematics
+from ..core.kinematics import JawTarget, SO101Kinematics
 from ..core.servo_bus import ARM_STEP_CEILING_DEG
 from ..perception.gemini305_rgbd import ExternalCubeEstimate, guarded_shift_mm
 from ..perception.wrist_tracker import WristObservation
 from .descent_speed import SpeedReview, SpeedReviewResult
 from .ibvs_controller import StackedIBVSController
+
+# Task 1 的严格侧面对齐档。偏角过大时，即使指尖未碰棱也可能只咬住一角。
+_MAX_CLOSING_MISALIGNMENT_DEG = 12.
+_PREFERRED_FIXED_GAP_MM = 4.
+_MAX_ENTRY_OFFSET_MM = 4.
+_PLANNED_JAW_GAP_MM = 2.
 
 
 class State(Enum):
@@ -55,6 +61,8 @@ class StateAction:
     target_xy_mm: np.ndarray | None = None
     max_step_deg: float | None = None
     lift_inset_mm: float = 0.
+    jaw_target: JawTarget | None = None
+    jaw_offset_mm: float = 0.
 
 
 class M21StateMachine:
@@ -71,6 +79,7 @@ class M21StateMachine:
         """绑定运动学与控制器，可指定 base 顶面 Z（mm）或仅跟踪模式。"""
         self.cfg = cfg["state_machine"]
         self._fine_settle_deg = cfg["motion"]["fine_settle_deg"]
+        self._fine_step_deg = cfg["motion"]["fine_step_deg"]
         # 仅悬停切入缓降可做单轮对照，预抓到位始终读取原 settle_xy_mm。
         self.hover_settle_xy_mm = self.cfg["settle_xy_mm"]
         self._min_external_z_mm = float(cfg["geometry"]["table_z_mm"]) + 10.0
@@ -360,9 +369,29 @@ class M21StateMachine:
             path.append(q)
         return tuple(path)
 
+    def _plan_static_entry(self, tcp: np.ndarray, final_z: float, q: np.ndarray,
+                           obs: WristObservation) -> tuple[tuple[np.ndarray, ...], JawTarget, float]:
+        """只沿固定指所对侧面向外让位，保留张爪标定、夹入深度和原抬升检查。"""
+        target = self.kin.jaw_target(q, np.r_[obs.center_base_mm[:2], self.z_top_mm], obs.base_yaw_deg)
+        gaps = self.kin.open_jaw_gaps(q, target)
+        # 4 mm 是希望在指尖留出的横向余量，不再叠加历史 TCP 标定值。
+        # 让位不得耗尽另一指的空间或起点与锁定位置间的横偏余量。
+        maximum = max(0., min(_MAX_ENTRY_OFFSET_MM, .8 * self.cfg["max_descent_error_mm"],
+                              gaps.moving_side - _PLANNED_JAW_GAP_MM))
+        shift = float(np.clip(_PREFERRED_FIXED_GAP_MM - gaps.fixed_side, 0., maximum))
+        for offset in dict.fromkeys((shift, maximum, 0.)):
+            try:
+                plunge = self._plan_erect_plunge(tcp, final_z, q, obs.base_yaw_deg,
+                                                  jaw_target=target, offset_mm=offset)
+            except ValueError:
+                continue
+            return plunge, target, offset
+        raise ValueError("No safe static entry for both open fingers, plunge and lift")
+
     def _plan_erect_plunge(self, tcp: np.ndarray, final_z: float, q: np.ndarray,
-                           yaw_deg: float) -> tuple[np.ndarray, ...]:
-        """按候选顺序选择同时满足下探与闭爪抬升净空的俯角。"""
+                           yaw_deg: float, *, jaw_target: JawTarget | None = None,
+                           offset_mm: float = 0.) -> tuple[np.ndarray, ...]:
+        """优先保持静止块预抓姿态，必要时取最近的可达、对齐且可安全抬离的俯角。"""
         bounds = self.controller.bounds
         # 切换前允许俯角有小幅静差。首段若直接拉到标称俯角，会把几度的
         # 肩轴回抬和肘腕下压挤进同一段，肩轴尚未跟上时 TCP 已横移。
@@ -371,33 +400,56 @@ class M21StateMachine:
         if visibility_target is not None and self.fixed_z is not None:
             visibility_target = np.r_[visibility_target[:2], self.fixed_z]
         segments = max(4, int(np.ceil((tcp[2] - final_z) / 6.0)))
+        xy = tcp[:2] if jaw_target is None else tcp[:2] + offset_mm * jaw_target.fixed_normal_xy
         candidates = (self.grasp_tilt_deg, *self.grasp_tilt_fallbacks_deg)
+        if jaw_target is not None:
+            candidates = tuple(dict.fromkeys((start_tilt, *sorted(candidates, key=lambda t: abs(t - start_tilt)))))
+
+        def aligned(goal: np.ndarray, tilt: float) -> bool:
+            if jaw_target is None:
+                return True
+            axis = self.kin.forward_tool(goal)[:3, 0]
+            # 固定指更低时，单侧活动指会从高处斜压。P2 近端对照得到的候选筛选档，
+            # 仅限这种朝向。相反朝向仍按两侧面与闭合轴的 12° 总夹角验收。
+            down_limit = 5. if tilt > 20. else 8. if tilt > 15. else _MAX_CLOSING_MISALIGNMENT_DEG
+            return bool(axis[2] >= -np.sin(np.deg2rad(down_limit))
+                        and axis[:2] @ jaw_target.fixed_normal_xy >= np.cos(np.deg2rad(_MAX_CLOSING_MISALIGNMENT_DEG)))
+
         has_vis = self.plunge_visible is not None and visibility_target is not None
         passes = ((True, True), (True, False), (False, True), (False, False)) if has_vis else ((False, True), (False, False))
         # 同一条路径禁止跳换 F5 分支。快筛时沿种子最近分支求解全程，失败仍回退完整枚举。
         for check_vis, fast_screen in passes:
             for tilt in candidates:
                 self._poll()
+                early_tilt = False
                 if fast_screen:
                     # 先做终点可达与可见性快筛，跳过注定失败的俯角，避免在 8 段细分上耗费数秒。
                     try:
                         end_goal = self.kin.topdown_ik(
-                            np.r_[tcp[:2], final_z], tilt, yaw_deg, bounds=bounds, seed=q,
+                            np.r_[xy, final_z], tilt, yaw_deg, bounds=bounds, seed=q,
                             single_roll_branch=True)
                     except ValueError:
                         continue
-                    if abs(end_goal[4] - q[4]) >= 45.:
+                    if abs(end_goal[4] - q[4]) >= 45. or not aligned(end_goal, tilt):
                         continue
                     if check_vis and not self.plunge_visible(end_goal, visibility_target, yaw_deg):
                         continue
+                    # 跨至少两个 5° 档且 F4 向上行程不足一个精细步时，肩肘
+                    # 需要承担几乎全部转角。先在高处调姿，避开低位的预紧冲突。
+                    # 其余路径保留平缓插值，完整枚举时也可回退到缓变轨迹。
+                    early_tilt = (jaw_target is not None and start_tilt - tilt >= 10.
+                                  and end_goal[3] >= q[3] - self._fine_step_deg)
                 path = []
                 prev = q
                 try:
                     for t in np.linspace(0, 1, segments + 1)[1:]:
                         self._poll()
+                        # 在前两段仍高于顶棱时完成横移，之后保持同一 XY 下探。
+                        waypoint_xy = tcp[:2] + min(1., t * segments / 2.) * (xy - tcp[:2])
+                        tilt_fraction = min(1., t * segments / 3.) if early_tilt else t
                         goal = self.kin.topdown_ik(
-                            np.r_[tcp[:2], tcp[2] + t * (final_z - tcp[2])],
-                            start_tilt + t * (tilt - start_tilt), yaw_deg, bounds=bounds, seed=prev,
+                            np.r_[waypoint_xy, tcp[2] + t * (final_z - tcp[2])],
+                            start_tilt + tilt_fraction * (tilt - start_tilt), yaw_deg, bounds=bounds, seed=prev,
                             single_roll_branch=fast_screen)
                         # 正方形的 90° 等价解不等于夹爪能在贴近物块时切换抓取方向。
                         if abs(goal[4] - prev[4]) >= 45.:
@@ -406,8 +458,14 @@ class M21StateMachine:
                             raise ValueError("Gemini view obstructed during plunge")
                         self.kin.check_step_safety(prev, goal, bounds=bounds,
                                                    max_step_deg=float(max(abs(goal - prev))))
+                        if jaw_target is not None:
+                            for sample in ((prev + goal) * .5, goal):
+                                if not self.kin.open_jaw_gaps(sample, jaw_target).minimum_mm >= _PLANNED_JAW_GAP_MM:
+                                    raise ValueError("Insufficient planned finger clearance")
                         path.append(goal)
                         prev = goal
+                    if not aligned(prev, tilt):
+                        raise ValueError("Closing direction is too far from the cube face normal")
                     lift_path = self._plan_closed_lift(prev, tilt, yaw_deg, final_z, fast_screen)
                 except ValueError:
                     continue
@@ -494,9 +552,15 @@ class M21StateMachine:
         if self.state == State.IBVS_DESCENT and self.static_descent:
             # 位置、朝向仍用本帧，静止目标不把帧间差分噪声作为前馈送给控制器。
             obs = replace(obs, velocity_valid=False)
+        static_alignment = (self.static_descent and not self.track_only and xy_enabled
+                            and not obs.partial_occlusion and obs.orientation_valid
+                            and (descent or (self.state == State.IBVS_TRACK and obs.velocity_valid
+                                             and obs.target_speed_mm_s <= self.cfg["settle_speed_mm_s"])))
         result = self.controller.solve(q, obs, self.z_top_mm, z, self.cfg["tilt_deg"], dt,
                                        descent=descent, v_z_ff_m_s=z_ff, xy_enabled=xy_enabled,
-                                       min_tcp_z_mm=min_tcp_z_mm)
+                                       min_tcp_z_mm=min_tcp_z_mm,
+                                       alignment_min_tilt_deg=(self.cfg.get("static_pregrasp_min_tilt_deg")
+                                                               if static_alignment else None))
         speed = self.controller.cfg["descent_speed_deg_s" if descent else "track_speed_deg_s"]
         return StateAction(ActionType.STREAM_JOINTS, result.q_next_deg,
                            boundary_braking=result.boundary_braking,
@@ -689,17 +753,24 @@ class M21StateMachine:
                 ("tilt", min_tilt <= tilt <= cfg["tilt_deg"] + self.kin.tilt_tol_deg),
             )
             if self._settled(final_ready, now, cfg["final_settle_s"]):
+                jaw_target, offset = None, 0.
                 if self.grasp_tilt_deg is None:
                     plunge = self._plan_plunge(tcp, final_z, q)
                     lift = self._ik(np.r_[tcp[:2], self.z_top_mm + cfg["lift_mm"]], plunge[-1])
+                elif self.static_descent:
+                    plunge, jaw_target, offset = self._plan_static_entry(tcp, final_z, q, obs)
+                    lift = self._lift_path[-1]
                 else:
                     plunge = self._plan_plunge(tcp, final_z, q, obs.base_yaw_deg)
                     lift = self._lift_path[-1]
                 self._plunge_xy = tcp[:2].copy()
+                if jaw_target is not None:
+                    self._plunge_xy += offset * jaw_target.fixed_normal_xy
                 self._transition(State.FINAL_GRASP, now, "Settled at pregrasp height")
                 return self._issue(StateAction(ActionType.EXECUTE_GRASP, plunge[-1], lift,
                                                fine=True, via_deg=plunge[:-1], lift_via_deg=self._lift_path[:-1],
-                                               target_xy_mm=self._plunge_xy.copy(), lift_inset_mm=self.lift_inset_mm))
+                                               target_xy_mm=self._plunge_xy.copy(), lift_inset_mm=self.lift_inset_mm,
+                                               jaw_target=jaw_target, jaw_offset_mm=offset))
             return self._stream(q, obs, self._descent_z, dt, descent=True, z_ff=ff,
                                 min_tcp_z_mm=pregrasp_z)
 
