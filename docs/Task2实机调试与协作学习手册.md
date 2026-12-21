@@ -4,7 +4,9 @@
 > **编写原则**：与即将开展的真机调试、参数微调、异常排障强相关的内容**结合当前代码逐层讲透**；纯数学推导和外围理论**只讲工程直觉并附优质外部链接**。  
 > **适用代码基线**：独立目录 [task2_visual_servoing/](../task2_visual_servoing/)（不改动 Task 1 的 `src/` 与 `config/local.json`）及 2026-12-11 重固机位封板标定 [gemini305_calibration.json](../task2_visual_servoing/config/gemini305_calibration.json)。
 >
-> **当前入口**　空爪先到[观察位 1](#observation-1)，每轮[实测桌面](#pick-table)。[低位单肩起身](#low-start)和[末段反馈](#plunge-feedback)只通过离线回归，须独立受监护验收。
+> **12 月 21 日现场已停机**　[固定指碰块](#field-1221)，本次未闭爪。当前仅离线修正，18° 预抓下限未实机验收。
+>
+> **当前入口**　空爪先到[观察位 1](#observation-1)，每轮[实测桌面](#pick-table)。[低位单肩起身](#low-start)已在 19:01 单次通过。[末段反馈](#plunge-feedback)仍待修正和受监护验收。
 >
 > **静止蓝块（12 月 21 日）**　[夹指遮角定位](#pick-view)、[末段采集时效与单抓选角](#plunge-feedback)、[闭爪后读位、分轴预紧与远伸抬升](#static-lift)仅离线验证，待受监护复测。默认从[悬停通过后](#static-descent)要求蓝块保持静止，预抓可从顶面上方 24.2–27.0 mm 接入，缓降不做推块测速复核。物块可能移动时设置 `check_plunge_shift=true`。
 >
@@ -25,6 +27,7 @@
 ## 目录
 
 - [第 0 章：全局地图与四步渐进式真机开跑](#第-0-章全局地图与四步渐进式真机开跑)
+  - [12 月 21 日现场停机、取流与复测边界](#field-1221)
   - [空爪启动与第一观察位](#observation-1) · [低位条件](#low-start) · [每轮桌高与容差](#pick-table)
   - [首拍超时、回抬与远伸悬停](#hover-pitch-limit) · [临时放宽对中](#hover-xy-trial)
   - [双 RGB 取流、移位与联动切换验收](#pick-rgb-status) · [WSLg 窗口自检](#wslg-show) · [从臂串口](#wsl-serial)
@@ -74,6 +77,12 @@ flowchart TD
 ### 0.2 四步渐进式真机开跑（强烈建议按顺序过关）
 
 先验证桌面蓝块单抓，再联动叠放。**所有实机联调统一使用已加固的主入口 [run_task2_pick_stack.py](../task2_visual_servoing/scripts/run_task2_pick_stack.py)**（内含启动模式校验门控、写前观测时效保护、目标驱动平滑轨迹断流取消与量化限速）；原独立脚本 [run_m21_ibvs_pick.py](../task2_visual_servoing/scripts/run_m21_ibvs_pick.py) 冻结保留作历史 M2.1 归档基线，不再用于实机联调（其 `--no-gemini --fixed-top-z-mm` 仅作离线/归档对照）。
+
+<a id="field-1221"></a>
+
+**12 月 21 日停机交接**　[实录](Task2视觉伺服与深度感知规划.md#field-1221)中固定指接触蓝块，疑似顶棱，组长已确认停机。恢复前按现场规程检查指尖、腕相机刚性和线缆，若机位变动须复核标定。程序不能代替现场解除接触或支撑。后续须从空爪高位重新做只读检查，先核对腕部、外置和夹指相对位置，再按现场安排分开验证悬停、入爪及抬升。任何实际碰块、意外掉高或回抬异常都停止运动测试，保留该次日志。
+
+**设备分配**　配置使用 `dshow:USB HD Camera` 时腕部相机保留在 Windows，由 `ffmpeg.exe` 取流。只把从臂和 Gemini 305 交给 WSL。先按序列号核对归属。忽略上轮 BUSID。若出现 DirectShow 打不开相机，先查 Windows 能否访问腕部相机。
 
 <a id="observation-1"></a>
 
@@ -286,7 +295,7 @@ flowchart TD
 
 **默认平放单抓和联动**　悬停阶段仍追踪物块。进入 `IBVS_DESCENT` 后请勿再移动蓝块，保持工作区无人。默认 `static_after_hover=true` 且 `check_plunge_shift=false`。此时继续用腕部完整观测闭环对中，不用速度前馈、推块速度复核或两路锚点位移检查。直接腕部定位只要求 Gemini 在线，使用外置补检时还需有效来源。腕部丢失不能授权下降。物块若缓慢移动可能被跟随，预抓锁定后物块移走可能空夹。
 
-缓降上限 24 mm/s，每拍最多 0.8 mm，横偏接近 3 mm 时先对中。预抓目标为顶面上方 25 mm，[静止模式](Task2视觉伺服与深度感知规划.md#static-height)允许 24.2–27.0 mm，动态模式为 24.2–25.8 mm。两种模式均需 XY ≤2 mm、关节速度范数 <0.1 rad/s、俯角 25±3.5°，持续 0.13 s。5 mm 横偏、6° 偏航、遮挡和边界检查继续生效。[下探后续检查](#plunge-feedback)。
+缓降上限 24 mm/s，每拍最多 0.8 mm，横偏接近 3 mm 时先对中。预抓目标为顶面上方 25 mm，[静止模式](Task2视觉伺服与深度感知规划.md#static-height)允许 24.2–27.0 mm，动态模式为 24.2–25.8 mm。新配置的静止预抓俯角为 18°–28.5°，由 `static_pregrasp_min_tilt_deg` 单独控制下限。动态预抓仍为 25±3.5°。两种模式均需 XY ≤2 mm、关节速度范数 <0.1 rad/s，所有条件持续 0.13 s。5 mm 横偏、6° 偏航、遮挡和边界检查继续生效。[下探后续检查](#plunge-feedback)。
 
 **需要推块保护时**　在 Task 2 配置把 `state_machine.check_plunge_shift` 设为 `true` 并重启，覆盖静止假设，缓降与末段都检查移位。只把 `static_after_hover` 改为 `false` 可恢复旧版双路缓降、末段仍按静止处理。以下测速暂停逻辑仅适用于动态缓降。
 

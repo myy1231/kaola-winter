@@ -203,6 +203,10 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
         raise ValueError("state_machine.static_after_hover must be a boolean")
     if type(cfg["state_machine"].setdefault("check_plunge_shift", True)) is not bool:
         raise ValueError("state_machine.check_plunge_shift must be a boolean")
+    sm = cfg["state_machine"]
+    if "static_pregrasp_min_tilt_deg" in sm:
+        _number(sm["static_pregrasp_min_tilt_deg"], "state_machine.static_pregrasp_min_tilt_deg",
+                0., sm["tilt_deg"])
     tol = cfg["state_machine"].setdefault("blue_height_tol_mm", defaults["state_machine"]["blue_height_tol_mm"])
     _number(tol, "state_machine.blue_height_tol_mm", 1e-9, cfg["state_machine"]["push_shift_mm"])
     _validate_descent_speed_review(cfg["state_machine"], defaults["state_machine"])

@@ -4,6 +4,8 @@ from contextlib import redirect_stdout
 from dataclasses import replace
 import io
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -100,6 +102,58 @@ class StaticPickTest(unittest.TestCase):
                 else:
                     self.assertEqual(action.kind, ActionType.STREAM_JOINTS)
                     self.assertEqual(machine.settle_blocker, "pregrasp_z")
+
+    def test_reach_at_shoulder_limit_can_handoff_from_measured_tilt(self):
+        # 2026-12-21 19:01:53 的两段预抓，分别取样本 306、1094。
+        for joints, xy, yaw in (
+            ([-35.7363, 24.044, -18.1978, 69.8462, -49.4505], [322.404, 148.054], 70.796),
+            ([-35.8242, 23.4286, -16.9670, 68.7033, -50.2418], [322.448, 148.227], 70.852),
+        ):
+            q = np.array(joints)
+            cube = np.r_[xy, 38.809]
+            tilt = np.rad2deg(self.kin.tilt_and_jacobian(q)[0])
+            self.assertTrue(20. <= tilt < 21.5)
+            with self.subTest(tilt=tilt):
+                m = runner._pick_machine(self.cfg, self.kin, self.kin.bounds, False,
+                                         table_z_mm=cube[2]-40., pick_only=True)
+                m.state = State.IBVS_DESCENT
+                m._descent_anchor = cube[:2]
+                m._descent_external = cube
+                m._descent_z = cube[2]+25.
+                for t in (0., .05, .10, .15):
+                    obs = replace(self.obs, timestamp_s=t, center_base_mm=cube, base_yaw_deg=yaw)
+                    action = m.step(t, q, np.zeros(5), obs, None)
+                    if t < .13:
+                        self.assertEqual(action.kind, ActionType.STREAM_JOINTS)
+                self.assertEqual(action.kind, ActionType.EXECUTE_GRASP)
+                self.assertAlmostEqual(m.last_grasp_tilt_deg, 15.)
+                self.assertAlmostEqual(self.kin.forward_tcp(action.q_deg)[2, 3], cube[2]-18., delta=.1)
+                self.assertIsNotNone(action.lift_deg)
+
+    def test_static_tilt_minimum_is_validated_separately_from_kinematic_tolerance(self):
+        self.assertEqual(self.cfg["state_machine"]["static_pregrasp_min_tilt_deg"], 18.)
+        self.assertEqual(self.kin.tilt_tol_deg, 3.5)
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "task2.json"
+            for invalid in (-1., 25.1, True, None, float("nan")):
+                self.cfg["state_machine"]["static_pregrasp_min_tilt_deg"] = invalid
+                path.write_text(json.dumps(self.cfg))
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "static_pregrasp_min"):
+                    load_config(path)
+
+    def test_pregrasp_tilt_limits_only_extend_towards_upright_in_static_mode(self):
+        for dynamic, tilt in ((False, 17.8), (False, 28.8), (True, 20.8), (False, 18.2)):
+            with self.subTest(dynamic=dynamic, tilt=tilt):
+                m = runner._pick_machine(self.cfg, self.kin, self.kin.bounds, False, table_z_mm=0.)
+                m.state = State.IBVS_DESCENT
+                m.check_plunge_shift = dynamic
+                m.speed_review = None
+                m._descent_anchor = self.point[:2]
+                m._descent_external = self.point
+                m._descent_z = 65.
+                q = self.kin.topdown_ik(self.point+[0., 0., 25.], tilt, 0., seed=self.pre)
+                m.step(0., q, np.zeros(5), self.obs, self.ext)
+                self.assertEqual(m.settle_blocker, "dwell" if tilt == 18.2 else "tilt")
 
     def test_static_keeps_geometry_and_arm_stability_guards(self):
         machine = self.machine

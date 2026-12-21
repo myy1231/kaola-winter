@@ -675,13 +675,18 @@ class M21StateMachine:
             # 静止块已对中时允许从略高处接入。末段按实测起点重新分段求解，
             # 不必贴着预抓高度反复调腕。下侧余量与最终夹取深度保持不变。
             above_mm = 2.0 if self.static_descent else .8
+            tilt = np.rad2deg(self.kin.tilt_and_jacobian(q)[0])
+            min_tilt = cfg["tilt_deg"] - self.kin.tilt_tol_deg
+            if self.static_descent and self.grasp_tilt_deg is not None:
+                # 远伸时肩轴预紧到顶，强追 25° 会让肘腕牺牲已对准的 XY。
+                # 仅调整静止块预抓的下限。下探与抬升仍从实测位完整求解。
+                min_tilt = cfg.get("static_pregrasp_min_tilt_deg", min_tilt)
             final_ready = (
                 ("pregrasp_z", -.8 <= tcp[2] - pregrasp_z <= above_mm),
                 ("pregrasp_xy", error <= cfg["settle_xy_mm"]),
                 ("target_speed", speed_ok),
                 ("arm_speed", np.linalg.norm(q_dot) < .1),
-                ("tilt", abs(np.rad2deg(self.kin.tilt_and_jacobian(q)[0]) - cfg["tilt_deg"])
-                 <= self.kin.tilt_tol_deg),
+                ("tilt", min_tilt <= tilt <= cfg["tilt_deg"] + self.kin.tilt_tol_deg),
             )
             if self._settled(final_ready, now, cfg["final_settle_s"]):
                 if self.grasp_tilt_deg is None:
