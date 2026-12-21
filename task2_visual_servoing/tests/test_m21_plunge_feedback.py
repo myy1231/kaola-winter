@@ -134,7 +134,7 @@ class PlungeFeedbackTest(unittest.TestCase):
         lead[1:3] = arm._gravity_goal(start, "up", 3.5)[1:3]
         args = (machine._lift_path[-1], None, self.kin.bounds)
         kwargs = dict(fine=True, via_deg=machine._lift_path[:-1], z_dir="up",
-                      preserve_gripper_goal=True, prime_lift=True)
+                      preserve_gripper_goal=True, lift_preload="shoulder_elbow")
         with self.assertRaisesRegex(ValueError, "guarded lift"):
             arm.move_smooth_to(*args, **kwargs)
 
@@ -146,11 +146,57 @@ class PlungeFeedbackTest(unittest.TestCase):
             arm.move_smooth_to(*args, step_guard=veto_lead, **kwargs)
         self.assertEqual(bus.writes, [])
         arm.move_smooth_to(*args, step_guard=lambda a, b: None, **kwargs)
+        self.assertEqual(self.events[0]["lift_preload"], "shoulder_elbow")
         self.assertTrue(all("gripper" not in v for _, v in bus.writes))
         self.assertEqual(self.events[-1]["event"], "smooth_done")
         sent = np.vstack([start, *(e["sent"] for e in self.moves())])
         self.assertLessEqual(np.max(abs(np.diff(sent, axis=0))), self.cfg["motion"]["fine_step_deg"] + .01)
         self.assertLess(np.min(np.max(abs(sent - lead), axis=1)), .12)
+
+    def test_linked_lift_preloads_shoulder_before_elbow_and_does_not_double_compensate(self):
+        # 19:33 第一组 10° 联动回放，F4 触顶。前两行是模型到位读数和已发目标。
+        tick = EncoderBus.degrees_per_tick
+        start = np.array([-394.5, 660.5, -710., 1019.5, -1302.5]) * tick
+        previous = np.array([-403.5, 645.5, -737., 1023.5, -1302.5]) * tick
+        first = np.array([-34.6324, 53.6324, -59.1423, 90., -114.2814])
+        target = np.array([-34.1888, 32.5963, -49.4227, 90., -112.6726])
+        bus = _PickEncoder(start)
+        bus.goal.update(bus.ticks(previous))
+        bus.position["gripper"] = 1818
+        arm = bus.arm(self.cfg, self.kin)
+        arm._last_settled_goal = (previous, start)
+        arm._motion_logger = self.events.append
+        checked = []
+        arm.move_smooth_to(target, None, self.kin.bounds, fine=True, via_deg=(first,), z_dir="up",
+                           preserve_gripper_goal=True, step_guard=lambda a, b: checked.append(b.copy()),
+                           lift_preload="shoulder")
+        self.assertEqual(self.events[0]["lift_preload"], "shoulder")
+        self.assertEqual(self.events[-1]["event"], "smooth_done")
+        sent = np.asarray([e["sent"] for e in self.moves()])
+        # 肘预紧开始卸除时，肩轴已经建立 35 tick 前馈，F6 从未改写。
+        elbow = np.flatnonzero(sent[:, 2] > previous[2] + tick/2)[0]
+        self.assertLessEqual(sent[elbow, 1], start[1] - 34*tick)
+        self.assertFalse(any("gripper" in values for _, values in bus.writes))
+        self.assertTrue(any(abs(q[1] - first[1] + 35*tick) < .001 for q in checked))
+        self.assertAlmostEqual(sent[-1, 1], target[1] - 35*tick, delta=tick)
+        self.assertAlmostEqual(self.events[-1]["actual"][1], target[1], delta=.55)
+
+    def test_grip_samples_show_load_confirmation_without_changing_close_duration(self):
+        self.bus.position["gripper"] = 1818
+        self.bus.load = self.cfg["gripper_ticks"]["min_holding_load"]
+        write = self.bus.sync_write
+
+        def held(register, values, **kwargs):
+            write(register, values, **kwargs)
+            self.bus.position["gripper"] = 1818
+
+        with patch.object(self.bus, "sync_write", side_effect=held):
+            result = self.arm.close_gripper_and_verify(self.start, self.kin.bounds)
+        self.assertEqual(result, (True, 1818, self.bus.load))
+        samples = [e for e in self.events if e["event"] == "grip_sample"]
+        self.assertEqual([e["loaded_frames"] for e in samples], [1, 2, 3, 4])
+        self.assertEqual([e["command_tick"] for e in samples], [1802, 1792, 1792, 1792])
+        self.assertEqual([e["elapsed_s"] for e in samples], [0., .025, .05, .075])
 
     def test_stuck_shoulder_and_delayed_elbow(self):
         # 合成压力条件：F2 固定，其他轴保留起点静差，延迟两拍后跟随。

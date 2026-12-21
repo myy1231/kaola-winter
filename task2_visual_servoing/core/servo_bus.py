@@ -7,6 +7,7 @@ from itertools import product
 from pathlib import Path
 import sys
 import time
+from typing import Literal
 
 import numpy as np
 
@@ -818,17 +819,19 @@ class SO101ServoBus:
                        on_gripper_write: Callable[[int], None] | None = None, label: str = "",
                        max_step_deg: float | None = None, plunge_xy_mm: np.ndarray | None = None,
                        shoulder_lift_start: Callable[[], None] | None = None,
-                       prime_lift: bool = False) -> None:
+                       lift_preload: Literal["shoulder", "shoulder_elbow"] | None = None) -> None:
         """按 Minimum-Jerk 时间律执行悬停、恢复、下探或抬升的分段轨迹。
 
         目标、途经点及关节限位用 deg，夹爪开度用百分比。fine 选精细步长和
         稳定门限，max_step_deg 仅可收紧步长。z_dir 可选方向相关重力静差前馈。
         M2.1 下探传入锁定的 base 系 plunge_xy_mm 启用反馈。到位后返回，取消或异常时尝试保力矩冻结。
-        远伸持物时 prime_lift 可在首个抬升点前平滑预紧肩肘。
+        远伸持物时 lift_preload 可在首个抬升点前平滑预紧肩轴或肩肘。
         低位单肩起身只在 shoulder_lift_start 首写核验通过后接管目标，此前拒绝时不改写原预紧。
         """
-        if prime_lift and (not preserve_gripper_goal or z_dir != "up" or step_guard is None
-                           or gripper_opening is not None or plunge_xy_mm is not None or not via_deg):
+        if lift_preload is not None and (
+                lift_preload not in ("shoulder", "shoulder_elbow") or not preserve_gripper_goal
+                or z_dir != "up" or step_guard is None or gripper_opening is not None
+                or plunge_xy_mm is not None or not via_deg):
             raise ValueError("Lift preload requires a closed, guarded lift path")
         context = f"Smooth move [{label}]" if label else "Smooth move"
         stream_prev, settled = self._last_sent_q, self._last_settled_goal
@@ -966,14 +969,25 @@ class SO101ServoBus:
                 step_guard(target_q + nominal_ff, target_q)
             except ValueError:
                 nominal_ff = np.zeros_like(target_q)
-        if prime_lift:
-            # 极远端起升时，腕俯仰可能先于肩肘动作，导致块底先下沉。先沿原有
-            # 上行标定平滑建立 F2/F3 预紧，保持其余轴，完整检查新增的两条线段。
+        sample_target, ramp_ff = target, nominal_ff
+        if lift_preload is not None:
+            # 极远端腕俯仰可能先于肩肘动作，导致块底先下沉。先沿原有上行标定
+            # 平滑建立预紧，保持其余轴，所有新增路径也做整段及逐 tick 检查。
             lead = origin.copy()
-            up = self._gravity_goal(start[:5], "up", correction_limit)
-            lead[1:3] = np.minimum(lead[1:3], up[1:3])
+            if lift_preload == "shoulder":
+                # 腕俯仰已到上限时，F3 卸预紧会先压低块底。F2 提前补偿并保持，
+                # 从渐增前馈中扣除这一项，最后仍按原物理目标判到位。
+                lead[1] = min(lead[1], start[1] + nominal_ff[1])
+                ramp_ff = nominal_ff.copy()
+                ramp_ff[1] = 0.
+                offset = np.r_[nominal_ff - ramp_ff, 0.]
+                via = tuple(q + offset for q in via)
+                sample_target = target + offset
+            else:
+                up = self._gravity_goal(start[:5], "up", correction_limit)
+                lead[1:3] = np.minimum(lead[1:3], up[1:3])
             via = (lead, *via)
-            check_path(origin)
+            check_path(origin, sample_target)
         margin = max_step - quantization / 2
         gripper_has_moved = False
 
@@ -1024,11 +1038,12 @@ class SO101ServoBus:
                     np.maximum(0., plunge_neg_tol - quantization / 2),
                     pos_limit=np.maximum(0., plunge_pos_tol - quantization / 2),
                 )
-            ff_arg = nominal_ff if np.any(nominal_ff) else None
-            samples = list(minimum_jerk_samples(origin, target, limits, via=via, extra_arm_delta=ff_arg))
+            ff_arg = ramp_ff if np.any(ramp_ff) else None
+            samples = list(minimum_jerk_samples(origin, sample_target, limits, via=via, extra_arm_delta=ff_arg))
             total_steps = len(samples)
             self._log_motion("smooth_start", label=label, actual=start, origin=origin, target=target,
-                             ff=nominal_ff, steps=total_steps)
+                             ff=nominal_ff, steps=total_steps,
+                             **({"lift_preload": lift_preload} if lift_preload else {}))
             next_tick = last_sample = time.monotonic()
             step_idx = 0
             reference = origin
@@ -1059,7 +1074,7 @@ class SO101ServoBus:
                 if plunge is None:
                     u = step_idx / total_steps
                     ff_scale = u ** 3 * (10.0 + u * (-15.0 + 6.0 * u))
-                    compensation = ff_scale * nominal_ff
+                    compensation = ff_scale * ramp_ff
                 goal = intended + compensation
                 step_goal_bounds = hold_arm_bounds
                 if plunge is not None:
@@ -1413,7 +1428,8 @@ class SO101ServoBus:
             # 限力并逐 tick 小步逼近闭合目标，降低单侧活动指突然推块的冲击。
             self.bus.write("Torque_Limit", "gripper", int(cfg["close_torque_limit"]))
             count = 0
-            deadline = time.monotonic() + 1.8
+            start = time.monotonic()
+            deadline = start + 1.8
             tick, load = command, 0
             closing_started = False
             while time.monotonic() < deadline:
@@ -1433,6 +1449,8 @@ class SO101ServoBus:
                 # 持物位置窗口与连续负载门限共同排除空夹和瞬时接触尖峰。
                 loaded = low <= tick <= high and load >= cfg["min_holding_load"]
                 count = count + 1 if loaded else 0
+                self._log_motion("grip_sample", command_tick=command, tick=tick, load=load,
+                                 loaded_frames=count, elapsed_s=round(stamp - start, 6))
                 if command == goal_tick and (count >= confirm or tick < low):
                     return count >= confirm, tick, load
                 time.sleep(max(0.0, 0.025 - (time.monotonic() - stamp)))
