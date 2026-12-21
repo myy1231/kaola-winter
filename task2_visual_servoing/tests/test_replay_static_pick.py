@@ -57,10 +57,51 @@ class ReplayPickTest(unittest.TestCase):
 
     def test_close_grid_and_handoff_arguments(self):
         for args in (["--close-s", ".801"], ["--close-s", ".2"], ["--jobs", "0"],
-                     ["--green-pose", "239", "-85", "38", "12"], ["--near-grid"]):
+                     ["--green-pose", "239", "-85", "38", "12"], ["--near-grid"], ["--from-plunge", "--sweep"]):
             with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failure:
                 replay.main(["log", "--sim-root", "unused", *args])
             self.assertEqual(failure.exception.code, 2)
+
+    def test_pregrasp_pairs_only_consecutive_confirmed_stream_and_descent(self):
+        goal = dict(event="stream", sent=self.hover["sent"])
+        stream = dict(event="pick_stream", sent=True, sample_id=3)
+        sample = dict(self.sample, event="descent", gemini_mm=None)
+        plunge = dict(event="pick_plunge", sample_id=4)
+        self.write(goal, stream, sample, plunge, dict(event="freeze"),
+                   goal, dict(stream, sample_id=11), dict(sample, sample_id=12), dict(plunge, sample_id=12))
+        starts = replay.read_plunges(self.path.parent, None)
+        self.assertEqual([s.sample_id for s in starts], [4, 12])
+        self.assertTrue(all(s.from_plunge for s in starts))
+        self.assertIsNone(starts[0].external)
+        np.testing.assert_allclose(starts[0].sent, self.hover["sent"])
+        for bad in (dict(event="freeze"), dict(stream, sample_id=2), dict(stream, sent=False), stream):
+            self.write(goal, stream, bad, sample, plunge)
+            with self.assertRaisesRegex(ValueError, "unpaired"):
+                replay.read_plunges(self.path, None)
+        self.write(self.hover, self.sample)
+        with self.assertRaisesRegex(ValueError, "no recorded"):
+            replay.read_plunges(self.path, None)
+
+    def test_pregrasp_runs_real_motion_with_measured_wrist_without_rendering_or_streaming(self):
+        cfg = load_config()
+        kin = SO101Kinematics(cfg)
+        blue = np.array([322.354, 148.325, 38.892])
+        q = np.array([-35.82418, 24.04396, -17.49451, 69.23077, -49.53846])
+        start = replay.Start("191214", 338, q, q, blue, None, 70.505, False, from_plunge=True)
+
+        class Ideal:
+            def command(self, t, goal):
+                self.q = np.asarray(goal)
+
+            def at(self, t):
+                return self.q
+
+        with (patch.object(replay, "render_top", side_effect=AssertionError("unexpected render")),
+              patch.object(replay.servo_bus.SO101ServoBus, "connect", side_effect=AssertionError("serial port"))):
+            machine, events = replay.run_control(cfg, kin, start, Ideal(), replay.PROFILES[0], False)
+        self.assertEqual(machine.state.name, "DONE")
+        self.assertEqual([e["label"] for e in events if e["event"] == "smooth_done"],
+                         ["M2.1 plunge", "M2.1 lift"])
 
     def test_near_grid_starts_at_hover_with_green_away_from_blue(self):
         starts = list(replay.near_grid())

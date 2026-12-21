@@ -1,6 +1,6 @@
 """用悬停实录或合成摆位、合成腕部图和 task2-sim 空爪响应离线跑 M2.1，可另做自由块接触评分。
 
-只从第一次悬停到位后开始。Gemini 提供固定在线估计，F6 夹持位置和负载是桩值。
+默认从首次悬停到位开始，--from-plunge 由实录预抓反馈和前一条流式目标开始。Gemini 提供固定在线估计，F6 夹持位置和负载是桩值。
 控制器不接收 MuJoCo 真值，闭爪时间扫描独立于控制回放。无串口、相机或模型推理。
 """
 
@@ -23,7 +23,7 @@ import cv2
 import numpy as np
 
 from ..config.loader import load_config
-from ..control.m21_state_machine import State
+from ..control.m21_state_machine import ActionType, State
 from ..control.m22_state_machine import M22StateMachine
 from ..core import servo_bus
 from ..core.kinematics import JOINTS, SO101Kinematics
@@ -49,10 +49,11 @@ class Start:
     q: np.ndarray
     sent: np.ndarray
     blue: np.ndarray
-    external: np.ndarray
+    external: np.ndarray | None
     yaw_deg: float
     yaw_fallback: bool
     contact_green: tuple[float, float, float] | None = None
+    from_plunge: bool = False
 
 
 def near_grid():
@@ -81,18 +82,54 @@ def read_start(path: Path, missing_yaw_deg: float | None) -> Start:
             if (hover is None or row["event"] != "pick_sample" or row["state"] != "IBVS_TRACK"
                     or row.get("wrist_mm") is None or row.get("gemini_mm") is None):
                 continue
-            missing = row.get("wrist_yaw_deg") is None
-            yaw = missing_yaw_deg if missing else row["wrist_yaw_deg"]
-            if yaw is None:
-                raise ValueError(f"{path}: missing wrist yaw, specify --missing-yaw-deg")
-            q, sent, blue, ext = [np.asarray(x, float) for x in
-                                  (row["joint_deg"], hover["sent"], row["wrist_mm"], row["gemini_mm"])]
-            if (q.shape != (5,) or sent.shape != (5,) or blue.shape != (3,) or ext.shape != (3,)
-                    or not np.isfinite(np.r_[q, sent, blue, ext, yaw]).all()):
-                raise ValueError(f"{path}: invalid hover sample")
-            ext[2] = blue[2]
-            return Start(str(path), row["sample_id"], q, sent, blue, ext, float(yaw), missing)
+            return _start(path, row, hover["sent"], missing_yaw_deg)
     raise ValueError(f"{path}: no paired tracking sample after initial hover")
+
+
+def _start(path: Path, row: dict, goal: list, missing_yaw_deg: float | None, *, from_plunge=False) -> Start:
+    missing = row.get("wrist_yaw_deg") is None
+    yaw = missing_yaw_deg if missing else row["wrist_yaw_deg"]
+    if yaw is None:
+        raise ValueError(f"{path}: missing wrist yaw, specify --missing-yaw-deg")
+    q, sent, blue = [np.asarray(x, float) for x in (row["joint_deg"], goal, row["wrist_mm"])]
+    ext = None if from_plunge and row.get("gemini_mm") is None else np.asarray(row["gemini_mm"], float)
+    if (q.shape != (5,) or sent.shape != (5,) or blue.shape != (3,)
+            or not np.isfinite(np.r_[q, sent, blue, yaw]).all()
+            or (ext is not None and (ext.shape != (3,) or not np.isfinite(ext).all()))):
+        raise ValueError(f"{path}: invalid hover or plunge sample")
+    if ext is not None:
+        ext[2] = blue[2]
+    return Start(str(path), row["sample_id"], q, sent, blue, ext, float(yaw), missing, from_plunge=from_plunge)
+
+
+def read_plunges(path: Path, missing_yaw_deg: float | None) -> list[Start]:
+    """按本次预抓帧和紧邻的已发送缓降指令配对。拒绝跨轮、取消或缺失的预紧。"""
+    if path.is_dir():
+        path = path / "motion.jsonl"
+    starts = []
+    pending = goal = sent_id = sample = None
+    with path.open(encoding="utf-8") as records:
+        for line in records:
+            row = json.loads(line)
+            kind = row["event"]
+            if kind in ("smooth_start", "freeze", "pick_sample"):
+                pending = goal = sent_id = sample = None
+            elif kind == "stream":
+                pending, goal, sent_id, sample = row["sent"], None, None, None
+            elif kind == "pick_stream":
+                goal = pending if row["sent"] is True else None
+                pending, sent_id = None, row["sample_id"]
+            elif kind == "descent":
+                sample = row
+            elif kind == "pick_plunge":
+                if (sample is None or goal is None or sample["sample_id"] != row["sample_id"]
+                        or sent_id != row["sample_id"] - 1):
+                    raise ValueError(f"{path}: unpaired pregrasp at sample {row['sample_id']}")
+                starts.append(_start(path, sample, goal, missing_yaw_deg, from_plunge=True))
+                pending = goal = sent_id = sample = None
+    if not starts:
+        raise ValueError(f"{path}: no recorded plunge")
+    return starts
 
 
 class PickEncoder(EncoderBus):
@@ -154,19 +191,54 @@ def run_control(cfg, kin, start, plant, profile, linked):
     hz, delay_ms, jitter = profile
     rng = np.random.default_rng(42)
     clock = _Clock()
-    arm = _ResponseBus(start, plant, clock).arm(cfg, kin)
-    arm._last_settled_goal = (start.sent.copy(), start.q.copy())
+    bus = _ResponseBus(start, plant, clock)
+    arm = bus.arm(cfg, kin)
+    if start.from_plunge:
+        # 末次流式目标已取整到 0.01°，恢复到可表示的 tick 再交给实际的连续限步。
+        bus.goal["gripper"] = bus.position["gripper"] = 2146
+        arm._last_sent_q = arm._decode(bus.goal)[:5]
+        arm._last_sent_gripper = arm.motor_snapshot()[0][-1]
+    else:
+        arm._last_settled_goal = (start.sent.copy(), start.q.copy())
     events = []
     seq, last = 0, 0.
     original = runner._pick_machine
 
-    def from_hover(*args, **kwargs):
+    def from_record(*args, **kwargs):
         machine = original(*args, **kwargs)
-        machine.state = State.IBVS_TRACK
+        if not start.from_plunge:
+            machine.state = State.IBVS_TRACK
+            return machine
+        if not machine.static_descent:
+            raise ValueError("Pregrasp replay requires static descent")
+        machine.state = State.IBVS_DESCENT
+        machine._descent_anchor = start.blue[:2].copy()
+        machine._descent_z = kin.forward_tcp(start.q)[2, 3]
+        # 实录已满足稳定时间。只给入爪决策提供当次腕部估计，不合成后续追踪。
+        machine._stable_since = -machine.cfg["final_settle_s"]
+        step = machine.step
+
+        def first_decision(now, q, qdot, obs, ext):
+            if machine.state == State.DONE:
+                return step(now, q, qdot, obs, ext)
+            if machine.state != State.IBVS_DESCENT:
+                raise RuntimeError(f"Pregrasp replay interrupted: {machine.last_transition_reason}")
+            measured = SimpleNamespace(center_base_mm=start.blue, base_yaw_deg=start.yaw_deg,
+                                       timestamp_s=now, orientation_valid=True, partial_occlusion=False)
+            # 若当前配置不再接纳该起姿，绝不能把未记录的图像特征当作下一拍输入。
+            with patch.object(machine, "_stream", side_effect=RuntimeError("Recorded pregrasp no longer settled")):
+                action = step(now, q, qdot, measured, ext)
+            if action.kind != ActionType.EXECUTE_GRASP:
+                raise RuntimeError(f"Recorded pregrasp rejected: {action.reason or machine.settle_blocker}")
+            return action
+
+        machine.step = first_decision
         return machine
 
     def frame(timeout):
         nonlocal seq, last
+        if start.from_plunge:
+            raise TimeoutError
         seq += 1
         # 虚拟时钟持续前进，超时由实机状态机按配置判定。
         last = max(last + 1/hz, clock.now - .003)
@@ -176,9 +248,13 @@ def run_control(cfg, kin, start, plant, profile, linked):
         return SimpleNamespace(bgr=image, timestamp_s=last, seq=seq)
 
     def estimate():
+        if start.external is None:
+            return None
         return ExternalCubeEstimate(start.external, start.blue[2], 1700., .98, .98, (320, 240, 45, 45), last)
 
     def log(event):
+        if start.from_plunge and event["event"] == "pick_stream":
+            raise RuntimeError("Unexpected stream command in pregrasp replay")
         if event["event"] == "pick_decision" and event["action"] != "EXECUTE_GRASP":
             clock.sleep(.025)  # 合成从观测到发送的计算耗时
         if event["event"] in ("pick_plunge", "pick_grip", "smooth_moving", "smooth_settling", "smooth_done"):
@@ -190,7 +266,7 @@ def run_control(cfg, kin, start, plant, profile, linked):
     live = runner._LiveArm(arm, kin.bounds, args, log)
     live.pick_table_z_mm = start.blue[2]-kin.cube_edge_mm
     with (patch.object(runner, "time", clock), patch.object(servo_bus, "time", clock),
-          patch.object(runner, "_pick_machine", from_hover), redirect_stdout(io.StringIO())):
+          patch.object(runner, "_pick_machine", from_record), redirect_stdout(io.StringIO())):
         machine = runner._run_pick(cfg, kin, live, gemini, SimpleNamespace(read_latest=frame), yolo_gate=False)
     if machine.state != State.DONE:
         raise RuntimeError(f"Unexpected terminal state {machine.state}")
@@ -251,6 +327,7 @@ def score_contact(cfg, kin, start, events, close_s):
                   lift_bilateral=contact["bilateral_fraction"] == 1., tick_window=low <= min(ticks) <= max(ticks) <= high,
                   calibrated=lo <= min(ticks) <= max(ticks) <= hi, allowed_contacts="forbidden" not in contact["first"])
     return dict(close_s=close_s, rise_mm=rise, checks=checks, longest_gap_s=contact["longest_gap_s"],
+                close_blue_tool_mm=states["close"]["blue_tool_mm"], lift_blue_tool_mm=states["lift"]["blue_tool_mm"],
                 max_slip_mm=contact["max_slip_mm"], tick_range=[min(ticks), max(ticks)],
                 first_forbidden=contact["first"].get("forbidden"))
 
@@ -263,18 +340,22 @@ def trial(job, *, linked, close_times, green_pose):
     kin = SO101Kinematics(cfg)
     scaled = {key: np.asarray(model[key]) * scale for key, scale in zip(RESPONSE_KEYS, scales, strict=True)}
     plant = EncoderPlant(kin, start.q, Response.parse(model | scaled))
-    result = dict(log=start.source, sample_id=start.sample_id, profile=profile, yaw_deg=start.yaw_deg,
+    result = dict(log=start.source, sample_id=start.sample_id, profile=None if start.from_plunge else profile,
+                  yaw_deg=start.yaw_deg,
                   yaw_fallback=start.yaw_fallback, response_scale=scales, done=False, contact=[])
     try:
         machine, events = run_control(cfg, kin, start, plant, profile, linked)
     except (RuntimeError, ValueError) as exc:
         return dict(result, failure=str(exc))
     plunge = next(e for e in events if e["event"] == "pick_plunge")
-    peak = max(e["plunge_xy_error_mm"] for e in events if e.get("plunge_xy_error_mm") is not None)
+    steps = [e for e in events if e.get("plunge_xy_error_mm") is not None]
+    peak = max(e["plunge_xy_error_mm"] for e in steps)
     if green_pose is not None:
         result["transit"] = check_transit(cfg, kin, machine, events, green_pose)
     return dict(result, done=True, tilt_deg=plunge["tilt_deg"], lift_inset_mm=plunge["lift_inset_mm"],
-                peak_xy_mm=peak, contact=[score_contact(cfg, kin, start, events, t) for t in close_times])
+                peak_xy_mm=peak, plunge_moving_writes=len(steps),
+                shoulder_down_lead_deg=round(max(0., max(e["sent"][1] - e["actual"][1] for e in steps)), 2),
+                contact=[score_contact(cfg, kin, start, events, t) for t in close_times])
 
 
 def attach_sim(root: Path):
@@ -293,6 +374,7 @@ def attach_sim(root: Path):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("logs", type=Path, nargs="*", help="run 目录或 motion.jsonl")
+    parser.add_argument("--from-plunge", action="store_true", help="逐次由实录预抓起步，保留上拍预紧，不再渲染腕部帧")
     parser.add_argument("--near-grid", action="store_true", help="改用 48 个近中区合成起点，接触评分时绿块远离抓取区")
     parser.add_argument("--sim-root", required=True, type=Path, help="可信的 codex/task2-sim 工作树根目录")
     parser.add_argument("--missing-yaw-deg", type=float, help="仅为缺偏航的旧日志显式指定角度")
@@ -306,13 +388,18 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.near_grid == bool(args.logs):
         parser.error("specify either recorded runs or --near-grid")
+    if args.from_plunge and (args.sweep or args.near_grid):
+        parser.error("--from-plunge requires logs and no camera sweep")
     if args.green_pose is not None and (not args.linked or not np.isfinite(args.green_pose).all()):
         parser.error("--green-pose needs --linked and a finite pose")
     if args.jobs < 1 or any(not .6 <= s <= 1.8 or abs(40*s-round(40*s)) > 1e-8 for s in args.close_s):
         parser.error("jobs must be positive, close-s must be 0.6..1.8 in 0.025 s steps")
     response = args.sim_root / "task2_visual_servoing/sim/data/encoder_response_20261220.json"
     try:
-        starts = list(near_grid()) if args.near_grid else [read_start(log, args.missing_yaw_deg) for log in args.logs]
+        if args.from_plunge:
+            starts = [s for log in args.logs for s in read_plunges(log, args.missing_yaw_deg)]
+        else:
+            starts = list(near_grid()) if args.near_grid else [read_start(log, args.missing_yaw_deg) for log in args.logs]
         model = json.loads(response.read_text(encoding="utf-8"))["model"]
     except (ValueError, KeyError, OSError) as exc:
         parser.error(str(exc))
@@ -326,7 +413,8 @@ def main(argv=None):
     counts = {s: sum(all(r["contact"][i]["checks"].values()) for r in rows if r["done"])
               for i, s in enumerate(args.close_s)}
     transit = None if args.green_pose is None else sum(r["transit"]["planned"] for r in rows if r["done"])
-    print(json.dumps(dict(linked=args.linked, profiles=["Hz", "delay_ms", "jitter_px"], seed=42,
+    print(json.dumps(dict(linked=args.linked, from_plunge=args.from_plunge,
+                          profiles=["Hz", "delay_ms", "jitter_px"], seed=42,
                           response_keys=RESPONSE_KEYS, near_grid=args.near_grid, contact_green=starts[0].contact_green,
                           done=done, total=len(rows), contact_pass=counts, green_pose=args.green_pose,
                           transit_planned=transit, results=rows),
