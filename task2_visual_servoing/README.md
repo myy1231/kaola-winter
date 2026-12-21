@@ -2,7 +2,7 @@
 
 本目录是 Task 2 的独立实现模块（所在分支：`task2`），基于 **SO-ARM101 Pro 从臂 + 腕部 USB 相机 + 外置 Orbbec Gemini 305 深度相机**（不启用主臂），采用两段闭环架构：
 
-- **M2.1（Eye-in-Hand IBVS 追抓）**：Gemini 305 负责 D2C、每轮测桌高与外置移位守卫。蓝块平放，中心高度由当次桌高和半边长决定，默认测高容差 ±6 mm，允许平移与转向。腕部 RGB 执行 5 任务加权阻尼最小二乘（DLS）IBVS 实时追抓（跟踪/缓降保持 `25°` 俯角，`FINAL_GRASP` 联动叠放时平滑竖直至 `0°–5°`）。
+- **M2.1（Eye-in-Hand IBVS 追抓）**　Gemini 305 启动时用 D2C 测桌高。蓝块平放，中心高度由桌高与半边长确定，悬停时可平移和转向。腕部 RGB 执行 5 任务加权阻尼最小二乘 IBVS，跟踪与缓降目标俯角为 `25°`。默认悬停通过后蓝块保持静止，仍做腕部对中与相机在线检查。需推块保护时启用 `state_machine.check_plunge_shift`。下探优先 `0°–5°`，远端按可达性回退，见[实机手册](../docs/Task2实机调试与协作学习手册.md#static-descent)。
 - **M2.2（Eye-to-Hand Look-at-Both PBVS 叠放）**：面向橙框内静止 `40×40×40 mm` 铅笔涂痕绿块（顶面约 `37.6 mm`），采用 Model-Based RGB-D 轮廓联合拟合 + FK 蓝色夹爪遮挡剔除 + 30 Hz PBVS + 7 态受保护状态机 + 3 态深度人手/空洞守卫，放稳抽离后自动回 `home_deg` 做同帧验收。
 
 > **独立基线约定**：本模块使用独立配置 `config/task2.json` 与 `config/gemini305_calibration.json`，严禁修改仓库 Task 1 基线代码（`src/`）与 `config/local.json`。
@@ -26,7 +26,7 @@
 
 ```bash
 # 运行全部 Task 2 单元测试
-python -m unittest discover -s task2_visual_servoing/tests -v
+python -m unittest discover -s task2_visual_servoing/tests -t . -v
 
 # 轻量离线仿真回归（IBVS / PBVS）
 python -m task2_visual_servoing.scripts.test_ibvs_sim_offline
@@ -35,9 +35,14 @@ python -m task2_visual_servoing.scripts.test_task2_pbvs_sim_offline
 # 离线重放裸桌启动自检 NPZ 或历史 gemini/ 帧目录
 python -m task2_visual_servoing.scripts.replay_bare_table <startup_plane.npz 或目录>
 
+# 从首次悬停到位后跑实际夹取控制，使用相邻仿真树的五轴响应
+python -B -m task2_visual_servoing.scripts.replay_static_pick <run_dir> --sim-root ../kaola-winter-task2-sim --sweep
+
 # 离线校验双路同步录帧与日志配对
 python -m task2_visual_servoing.scripts.check_pick_recording <run_dir>
 ```
+
+合成回放可加 `--close-s 0.80 0.85` 做独立的 MuJoCo 持物检查，也可加 `--linked --green-pose 239 -85 37.6 12` 检查指定绿块的转运规划。报告字段和局限见[回放口径](../docs/Task2视觉伺服与深度感知规划.md#static-replay)。
 
 ### 2. 实机只读诊断与受控运行（推荐通过 `scripts/task2-so101-save` 自动存日志）
 

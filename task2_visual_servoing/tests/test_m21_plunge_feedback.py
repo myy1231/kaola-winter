@@ -9,28 +9,9 @@ import numpy as np
 from task2_visual_servoing.config.loader import load_config
 from task2_visual_servoing.core import servo_bus
 from task2_visual_servoing.core.kinematics import JOINTS, SO101Kinematics
+from task2_visual_servoing.scripts.replay_static_pick import PickEncoder as _PickEncoder
 from task2_visual_servoing.scripts.run_task2_pick_stack import _pick_machine
 from task2_visual_servoing.scripts.test_task2_pbvs_sim_offline import EncoderBus
-
-
-class _PickEncoder(EncoderBus):
-    """沿用离线 4096 tick 总线，给本次 F1/F2/F4/F5 的零点补半格。"""
-
-    def __init__(self, q):
-        super().__init__(q, gripper_tick=2150)
-        for i, name in enumerate(JOINTS):
-            self.position[name] = self.goal[name] = round(q[i]/self.degrees_per_tick + self._zero(i))
-
-    @staticmethod
-    def _zero(i):
-        return 2050.5 if i in (0, 1, 3, 4) else 2050.
-
-    def _normalize(self, values):
-        return super()._normalize({i: tick - self._zero(i) + 2050 for i, tick in values.items()})
-
-    def _unnormalize(self, values):
-        return super()._unnormalize({i: q + (self._zero(i)-2050)*self.degrees_per_tick
-                                     for i, q in values.items()})
 
 
 class PlungeFeedbackTest(unittest.TestCase):
