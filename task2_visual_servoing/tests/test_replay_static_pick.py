@@ -57,10 +57,24 @@ class ReplayPickTest(unittest.TestCase):
 
     def test_close_grid_and_handoff_arguments(self):
         for args in (["--close-s", ".801"], ["--close-s", ".2"], ["--jobs", "0"],
-                     ["--green-pose", "239", "-85", "38", "12"]):
+                     ["--green-pose", "239", "-85", "38", "12"], ["--near-grid"]):
             with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failure:
                 replay.main(["log", "--sim-root", "unused", *args])
             self.assertEqual(failure.exception.code, 2)
+
+    def test_near_grid_starts_at_hover_with_green_away_from_blue(self):
+        starts = list(replay.near_grid())
+        self.assertEqual(len(starts), 48)
+        self.assertEqual(len({s.source for s in starts}), len(starts))
+        cfg = load_config()
+        kin = SO101Kinematics(cfg)
+        for start in starts:
+            with self.subTest(source=start.source):
+                self.assertTrue(start.source.startswith("synthetic/"))
+                self.assertGreater(np.linalg.norm(start.blue[:2] - start.contact_green[:2]), 120.)
+                np.testing.assert_allclose(start.q, start.sent)
+                target = start.blue + [0., 0., cfg["state_machine"]["hover_offset_mm"]]
+                np.testing.assert_allclose(kin.forward_tcp(start.q)[:3, 3], target, atol=1.)
 
     def test_recorded_attempts_keep_incomplete_tail_separate(self):
         descent = dict(self.sample, event="descent")

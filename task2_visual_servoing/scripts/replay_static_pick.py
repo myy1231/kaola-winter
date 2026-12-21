@@ -1,4 +1,4 @@
-"""用悬停实录、合成腕部图和 task2-sim 空爪响应离线跑 M2.1，可另做自由块接触评分。
+"""用悬停实录或合成摆位、合成腕部图和 task2-sim 空爪响应离线跑 M2.1，可另做自由块接触评分。
 
 只从第一次悬停到位后开始。Gemini 提供固定在线估计，F6 夹持位置和负载是桩值。
 控制器不接收 MuJoCo 真值，闭爪时间扫描独立于控制回放。无串口、相机或模型推理。
@@ -12,6 +12,7 @@ from contextlib import redirect_stdout
 from dataclasses import dataclass
 from functools import partial
 import io
+from itertools import product
 import json
 from pathlib import Path
 import sys
@@ -51,6 +52,20 @@ class Start:
     external: np.ndarray
     yaw_deg: float
     yaw_fallback: bool
+    contact_green: tuple[float, float, float] | None = None
+
+
+def near_grid():
+    """近中区 48 个合成起点。将绿块移出抓取区，专门检查夹指和蓝块接触。"""
+    cfg = load_config()
+    kin = SO101Kinematics(cfg)
+    sm = cfg["state_machine"]
+    for x, y, yaw in product((190, 225, 265, 300), (-40, 20, 85, 135), (0, 38, 78)):
+        top = np.array([x, y, 38.8])
+        q = kin.topdown_ik(top + [0., 0., sm["hover_offset_mm"]], sm["tilt_deg"], yaw,
+                           seed=np.asarray(cfg["home_deg"]))
+        yield Start(f"synthetic/{x}_{y}_{yaw}", 0, q, q.copy(), top, top.copy(), float(yaw), False,
+                    contact_green=(205., -170., 12.))
 
 
 def read_start(path: Path, missing_yaw_deg: float | None) -> Start:
@@ -222,7 +237,8 @@ def score_contact(cfg, kin, start, events, close_s):
     ref = Reference.build(kin, np.arange(len(poses)+1)/hz, [poses[0], *poses], [*ticks, ticks[-1]],
                           phases, initial, cfg["motion"]["acceleration"], dt)
     geometry = dict(cfg["geometry"], table_z_mm=start.blue[2]-kin.cube_edge_mm)
-    layout = Layout((*start.blue[:2], start.yaw_deg), source=None, target=None)
+    green = {} if start.contact_green is None else {"green": start.contact_green}
+    layout = Layout((*start.blue[:2], start.yaw_deg), source=None, target=None, **green)
     model, data = load_scene(dict(cfg, geometry=geometry), kin, "848x530", layout)
     monitor = ContactLog(model, dt)
     states = simulate(model, data, CANDIDATE, ref, monitor=monitor)
@@ -276,7 +292,8 @@ def attach_sim(root: Path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("logs", type=Path, nargs="+", help="run 目录或 motion.jsonl")
+    parser.add_argument("logs", type=Path, nargs="*", help="run 目录或 motion.jsonl")
+    parser.add_argument("--near-grid", action="store_true", help="改用 48 个近中区合成起点，接触评分时绿块远离抓取区")
     parser.add_argument("--sim-root", required=True, type=Path, help="可信的 codex/task2-sim 工作树根目录")
     parser.add_argument("--missing-yaw-deg", type=float, help="仅为缺偏航的旧日志显式指定角度")
     parser.add_argument("--linked", action="store_true", help="使用联动策略，仍停在 M2.1 抬升结束")
@@ -287,13 +304,15 @@ def main(argv=None):
     parser.add_argument("--close-s", nargs="+", type=float, default=[], help="另做 P2 评分，例 0.8 0.85")
     parser.add_argument("--jobs", type=int, default=1)
     args = parser.parse_args(argv)
+    if args.near_grid == bool(args.logs):
+        parser.error("specify either recorded runs or --near-grid")
     if args.green_pose is not None and (not args.linked or not np.isfinite(args.green_pose).all()):
         parser.error("--green-pose needs --linked and a finite pose")
     if args.jobs < 1 or any(not .6 <= s <= 1.8 or abs(40*s-round(40*s)) > 1e-8 for s in args.close_s):
         parser.error("jobs must be positive, close-s must be 0.6..1.8 in 0.025 s steps")
     response = args.sim_root / "task2_visual_servoing/sim/data/encoder_response_20261220.json"
     try:
-        starts = [read_start(log, args.missing_yaw_deg) for log in args.logs]
+        starts = list(near_grid()) if args.near_grid else [read_start(log, args.missing_yaw_deg) for log in args.logs]
         model = json.loads(response.read_text(encoding="utf-8"))["model"]
     except (ValueError, KeyError, OSError) as exc:
         parser.error(str(exc))
@@ -308,7 +327,7 @@ def main(argv=None):
               for i, s in enumerate(args.close_s)}
     transit = None if args.green_pose is None else sum(r["transit"]["planned"] for r in rows if r["done"])
     print(json.dumps(dict(linked=args.linked, profiles=["Hz", "delay_ms", "jitter_px"], seed=42,
-                          response_keys=RESPONSE_KEYS,
+                          response_keys=RESPONSE_KEYS, near_grid=args.near_grid, contact_green=starts[0].contact_green,
                           done=done, total=len(rows), contact_pass=counts, green_pose=args.green_pose,
                           transit_planned=transit, results=rows),
                      ensure_ascii=False, allow_nan=False, indent=2))

@@ -514,7 +514,8 @@ class WristBlueTracker:
         plane = self._plane_contour(contour[:, 0, :], camera, z_top_mm)
         if plane is None:
             return None, "invalid_geometry"
-        base_yaw = float(cv2.minAreaRect(plane)[2])
+        rect_center, sides, plane_yaw = cv2.minAreaRect(plane)
+        base_yaw = float(plane_yaw)
         moments = cv2.moments(plane)
         min_ratio = self.cfg["min_rectified_area_ratio"]
         if touches_gripper:
@@ -522,8 +523,14 @@ class WristBlueTracker:
         rectified_area_ratio = moments["m00"] / self.cfg["cube_edge_mm"] ** 2
         partial |= rectified_area_ratio < min_ratio
         if not partial:
-            # 用完整顶面的平面质心代替图像质心，消除斜视导致的质心偏差。
-            center[:2] = np.array([moments["m10"], moments["m01"]]) / moments["m00"]
+            # 固定夹指掩膜可能只切去顶面一角，剩余面积的质心会向外偏。
+            # 两个跨度都与实物边长相符时沿用求偏航的外接矩形中心。每侧
+            # 允许约一个像素的栅格误差，其他完整观测仍用顶面平面质心。
+            span_tol_mm = 2. * z_cam * 1000. / min(self.kin.focal)
+            if touches_gripper and max(abs(s - self.cfg["cube_edge_mm"]) for s in sides) <= span_tol_mm:
+                center[:2] = rect_center
+            else:
+                center[:2] = np.array([moments["m10"], moments["m01"]]) / moments["m00"]
         shape = _WristShape(center, theta, base_yaw, area, area_ratio, touches_gripper,
                             rectified_area_ratio, partial)
         return shape, "occluded" if partial else None

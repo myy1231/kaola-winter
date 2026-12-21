@@ -6,7 +6,7 @@
 >
 > **当前入口**　空爪先到[观察位 1](#observation-1)，每轮[实测桌面](#pick-table)。[低位单肩起身](#low-start)和[末段反馈](#plunge-feedback)只通过离线回归，须独立受监护验收。
 >
-> **静止蓝块（12 月 21 日）**　[末段采集时效与单抓选角](#plunge-feedback)、[按起升方向分轴预紧与远伸抬升](#static-lift)仅离线验证，待受监护复测。默认从[悬停通过后](#static-descent)要求蓝块保持静止，缓降不做推块测速复核。物块可能移动时设置 `check_plunge_shift=true`。
+> **静止蓝块（12 月 21 日）**　[夹指遮角定位](#pick-view)、[末段采集时效与单抓选角](#plunge-feedback)、[按起升方向分轴预紧与远伸抬升](#static-lift)仅离线验证，待受监护复测。默认从[悬停通过后](#static-descent)要求蓝块保持静止，缓降不做推块测速复核。物块可能移动时设置 `check_plunge_shift=true`。
 >
 > **单次对照**　[单抓悬停对中 2.5 mm](#hover-xy-trial)须显式指定，预抓仍为 2 mm。22:42 实机已通过预抓，[肩肘反向下探](#plunge-feedback)第 12 步偏高冻结。途中高度暂停线改为 3.5 mm，自遮挡上限改为 4.0 s，仅离线通过。
 >
@@ -30,7 +30,7 @@
   - [双 RGB 取流、移位与联动切换验收](#pick-rgb-status) · [WSLg 窗口自检](#wslg-show) · [从臂串口](#wsl-serial)
 - [第 1 章（详讲）：M2.1 腕部 IBVS 闭环伺服与调参实战](#第-1-章详讲m21-腕部-ibvs-闭环伺服与调参实战)
 - [第 2 章（详讲）：状态机门限、遮挡判定与盲区下探抓取](#第-2-章详讲状态机门限遮挡判定与盲区下探抓取)
-  - [悬停后静止与动态模式](#static-descent) · [闭爪、分轴预紧和回收核对](#static-lift) · [静止块缺测与下探视野](#pick-view) · [采集时效、单抓选角、肩肘反向、移位开关与闭爪门限](#plunge-feedback)
+  - [悬停后静止与动态模式](#static-descent) · [闭爪、分轴预紧和回收核对](#static-lift) · [静止块缺测、夹指遮角与下探视野](#pick-view) · [采集时效、单抓选角、肩肘反向、移位开关与闭爪门限](#plunge-feedback)
 - [第 3 章（详讲）：Gemini 305 被动双目与腕部 RGB 实机避坑](#第-3-章详讲gemini-305-被动双目与腕部-rgb-实机避坑)（含独立裸桌自检与启动窗口重放 [`#table-only`](#table-only)）
 - [第 4 章（详讲）：SO-ARM101 机械特性、舵机总线与 6 道安全护栏](#第-4-章详讲so-arm101-机械特性舵机总线与-6-道安全护栏)
 - [第 5 章（详讲）：M2.2 绿块 40×40 四边对齐叠放（PBVS）与全流程联调](#第-5-章详讲m22-绿块-4040-四边对齐叠放pbvs与全流程联调)
@@ -329,6 +329,8 @@ scripts/task2-so101-save observe 360 --compare-frames
 这里用滞回避免小扰动导致反复起落。进入缓降要求对准误差不超过 `2 mm`、偏航不超过 `3°`、速度不超过 `10 mm/s`，缓降时对准误差超过 `5 mm` 或偏航超过 `6°` 会中断，速度超过 `25 mm/s` 则先暂停复核。
 
 <a id="pick-view"></a>
+
+**贴近夹指时的对中**　若 `wrist_touches_gripper=true`，查看同步腕部原图及 `wrist_rectified_area_ratio`。仅在轮廓仍完整且两条顶面跨度与 40 mm 边长相符时，改用顶面外接矩形中心。严重遮挡仍退出或补检。蓝块周围给张开的夹指留空，先在无遮挡处单抓。若固定指在闭爪前擦块，保留原图、`pick_plunge` 和末段反馈。见[近中区复现](Task2视觉伺服与深度感知规划.md#wrist-corner)。
 
 **静止块缺测与下探视野**　`Descent interrupted` 表示某项保护未通过。若原因是 `Gemini estimate missing, stale or invalid`，先看本次 `gemini_mm`、`gemini_age_s`、`confidence`，再检查 `pick_stream.veto`。有腕部中心不表示外置测高仍有效。受监护短时复现可用 `scripts/task2-so101-save pick --sync-frames`，会实际运动，保留双路原图与遮罩。把 `gemini_npz` 中的已校正深度直接传给检测器并指定 `fit_contour=True`，不要重复视差校正。详见[实录对照](Task2视觉伺服与深度感知规划.md#pick-contour)。
 

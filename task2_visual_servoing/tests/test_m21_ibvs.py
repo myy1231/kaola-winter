@@ -815,6 +815,30 @@ class M21Test(unittest.TestCase):
         self.assertFalse(back.velocity_valid)
         self.assertTrue(self.observe(q, point, t=.14, tracker=tracker).velocity_valid)
 
+    def test_masked_corner_uses_rectified_square_only_when_both_spans_match(self):
+        # 夹指掩膜恰好切去约 7% 顶面。未修正的剩余轮廓质心偏约 1.5 mm。
+        point = np.array([300., 135., 38.8])
+        q = np.array([-34.96046, 2.53994, 16.29099, 53.10025, -29.30602])
+        image = render_top(self.kin, q, point, self.cfg["image_size"])
+        mask = (image[:, :, 0] > 180).astype(np.uint8) * 255
+        tracker = WristBlueTracker(self.cfg, self.kin, yolo_gate=lambda _: [(.99, mask)])
+        image[tracker.allowed == 0] = (220, 63, 18)
+        obs = tracker.observe(image, .1, q, np.zeros(5), point[2])
+        self.assertTrue(obs.touches_gripper)
+        self.assertFalse(obs.partial_occlusion)
+        self.assertLess(obs.rectified_area_ratio, .94)
+        np.testing.assert_allclose(obs.center_base_mm, point, atol=.1)
+
+        # 一侧过长时不能强套标准正方形，保留已通过面积检查的平面质心。
+        plane = np.array([[-20., -20.], [22., -20.], [22., 10.], [12., 20.], [-20., 20.]], np.float32)
+        plane += point[:2]
+        moments = cv2.moments(plane)
+        centroid = np.array([moments["m10"], moments["m01"]]) / moments["m00"]
+        with patch.object(tracker, "_plane_contour", return_value=plane):
+            obs = tracker.observe(image, .14, q, np.zeros(5), point[2])
+        self.assertFalse(obs.partial_occlusion)
+        np.testing.assert_allclose(obs.center_base_mm[:2], centroid, atol=.01)
+
     def test_blue_finger_contact_partial_occlusion_and_fallback_loss(self):
         # 003119 第四次缓降的实测姿态。合成不同位置的顶面、同色张爪和 YOLO 掩膜。
         q = np.array([-40.92, 7.34, 6.24, 58.15, -107.21])
