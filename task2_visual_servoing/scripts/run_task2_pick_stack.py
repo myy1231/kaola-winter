@@ -65,7 +65,7 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--save-plane", type=Path, metavar="NPZ", help="Save sparse startup samples before fitting")
     parser.add_argument("--wrist-frames", type=Path, metavar="NEW_DIR",
                         help="Save raw M2.1 frames asynchronously as PNG alongside --motion-log timestamps")
-    parser.add_argument("--sync-frames", action="store_true",
+    parser.add_argument("--sync-frames", "--save-frames", action="store_true",
                         help="Save M2.1 wrist BMP and Gemini BGR/FK mask (depth_mm only for RGB-D) beside --motion-log")
     parser.add_argument("--compare-frames", action="store_true",
                         help="Read only. Record both cameras in the middle half of N samples (off/on/on/off)")

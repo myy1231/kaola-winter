@@ -196,6 +196,14 @@ class RecordingTests(unittest.TestCase):
             with self.subTest(flags=flags), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 runner._arguments(["--pick-only", "--compare-frames", "--motion-log", str(self.log), *flags])
 
+    def test_save_frames_alias_matches_sync_frames(self):
+        import io
+        from contextlib import redirect_stderr
+        args = runner._arguments(["--pick-only", "--save-frames", "--motion-log", str(self.log)])
+        self.assertTrue(args.sync_frames)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            runner._arguments(["--pick-only", "--save-frames"])
+
     def test_save_failure_does_not_block_and_is_reported(self):
         import io
         from contextlib import redirect_stderr
