@@ -406,6 +406,41 @@ class PreTiltPlungeTest(unittest.TestCase):
         rep_tip = verify_post_lift_grasp_rgbd(tip_frames, q_lift, *cam_args, self.kin, self.base_cfg, **kwargs)
         self.assertFalse(rep_tip.passed)
 
+    def test_220826_post_lift_rejects_tilt_beyond_the_old_fit_boundary(self):
+        # 仅使用 22:08:26 实录关节角，图像按已知的正常和斜咬姿态独立合成。
+        grasp = np.array([-37.406593, 35.472527, -21.890110, 78.989011, -57.890110])
+        lift = np.array([-36.62, 18.42, -26.20, 89.63, -58.24])
+        ctrl = StackedPBVSController(self.base_cfg, self.kin, grasp_q_deg=grasp, grasp_yaw_deg=152.3905)
+        nominal = held_cube(self.kin, lift, ctrl, np.zeros(3), -5., 40., 0.)
+        for angle in (0., 19., -19.):
+            with self.subTest(angle=angle):
+                cam = GeminiRenderer(self.base_cfg, seed=17)
+                rotation = Rotation.from_euler("y", angle, degrees=True).as_matrix() @ nominal.rotation_base_cube
+                top = nominal.center_xyz_base_mm + 20.*(rotation[:, 2]-nominal.rotation_base_cube[:, 2])
+                cube = replace(nominal, center_xyz_base_mm=top, rotation_base_cube=rotation)
+                frames = [cam.render(self.green, cube, kin=self.kin, q=lift, stamp=1.+.04*i) for i in range(3)]
+                report = verify_post_lift_grasp_rgbd(
+                    frames, lift, cam.K, cam.dist, cam.T_base_ext, cam.roi, self.kin, self.base_cfg,
+                    table_z_mm=cam.table_z, expected_tilt_R=ctrl.model_tilt_rotation(lift),
+                    bottom_offset_tool_mm=ctrl.nominal_bottom_offset_tool_mm)
+                self.assertEqual(report.passed, angle == 0., report)
+                if angle:
+                    self.assertGreater(report.median_tilt_diff_deg, 15.)
+
+    def test_handoff_logs_position_and_raw_load_without_masking_a_failed_reading(self):
+        arm = Mock(cfg=self.base_cfg)
+        events = []
+        live = runner._LiveArm(arm, self.kin.bounds, runner._arguments(["--pick-only"]), events.append)
+        for tick, raw, position_ok, load_ok in (
+            (1817, 112, True, True), (1817, -12, True, False), (1797, 1024+80, False, True)
+        ):
+            arm.bus.read.side_effect = [tick, raw]
+            self.assertEqual(live.holding_ok(stage="restore_rgbd"), position_ok and load_ok)
+            self.assertEqual(events[-1], dict(event="holding_sample", stage="restore_rgbd",
+                                              tick=tick, raw_load=raw, load=servo_bus.load_magnitude(raw),
+                                              position_ok=position_ok, load_ok=load_ok))
+        arm.bus.write.assert_not_called()
+
     def test_verify_post_lift_grasp_runner_wrapper_collects_frames_and_checks_holding(self):
         q_lift = self.kin.topdown_ik(np.array([250.0, 10.0, 102.6]), 10.0, 15.0,
                                      seed=np.array(self.base_cfg["home_deg"]))
@@ -422,19 +457,32 @@ class PreTiltPlungeTest(unittest.TestCase):
         arm = Mock()
         arm.motor_snapshot.return_value = (np.r_[q_lift, 23.0], {"gripper": 1817})
         live = SimpleNamespace(
-            arm=arm, bounds=self.kin.bounds, poll=lambda: False, holding_ok=lambda: True,
+            arm=arm, bounds=self.kin.bounds, poll=lambda: False, holding_ok=Mock(return_value=True),
             pick_table_z_mm=self.cam.table_z,
         )
+        records = []
+        live.motion_log = records.append
+        live.gemini_frames = Mock()
+        live.gemini_frames.submit.side_effect = ["first.npz", "second.npz", None]
         pick = SimpleNamespace(last_grasp_q_deg=q_lift.copy(), last_grasp_yaw_deg=15.0)
         with patch.object(runner, "time", self._clock()):
             report = runner._verify_post_lift_grasp(self.base_cfg, self.kin, live, gemini, pick)
         self.assertIsInstance(report, PostLiftVerifyReport)
         self.assertTrue(report.passed, report)
         self.assertEqual(report.captured_frames, 3)
+        self.assertEqual([r["gemini_npz"] for r in records], ["first.npz", "second.npz", None])
+        self.assertTrue(records[-1]["gemini_queue_full"])
+        self.assertEqual(records[0]["joint_deg"], q_lift.tolist())
+        saved = live.gemini_frames.submit.call_args_list[0].args[0]
+        self.assertEqual(saved.timestamp_s, records[0]["gemini_frame_s"])
+        self.assertEqual(saved.depth_mm.shape, saved.robot_mask.shape)
+        # 三次取帧、读关节前、三次拟合前和最终返回前均检查持物。
+        self.assertEqual(live.holding_ok.call_count, 8)
+        live.holding_ok.assert_called_with(stage="post_lift_verify")
 
         # 核验途中掉块（holding_ok=False）立即抛 MotionCanceled。
         live_lost = SimpleNamespace(
-            arm=arm, bounds=self.kin.bounds, poll=lambda: False, holding_ok=lambda: False,
+            arm=arm, bounds=self.kin.bounds, poll=lambda: False, holding_ok=Mock(return_value=False),
             pick_table_z_mm=self.cam.table_z,
         )
         with patch.object(runner, "time", self._clock()), self.assertRaises(servo_bus.MotionCanceled):

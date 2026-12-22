@@ -41,7 +41,7 @@ from ..perception.cube_model_rgbd import (
     project_cube_silhouette, project_fk_exclusion_mask, verify_post_lift_grasp_rgbd, verify_stacked_cubes_rgbd,
 )
 from ..perception.gemini305_rgbd import (
-    Gemini305Stream, PlaneCheck, build_workspace_roi_mask, color_mask, guarded_shift_mm, measured_table_z_mm,
+    DetectionFrame, Gemini305Stream, PlaneCheck, build_workspace_roi_mask, color_mask, guarded_shift_mm, measured_table_z_mm,
 )
 from ..perception.wrist_tracker import WristBlueTracker, YoloBlueGate
 from .run_m21_ibvs_pick import _annotated_overlay, _preflight_highgui, _save_overlay
@@ -356,14 +356,21 @@ class _LiveArm:
             self.last_health = now
         return False
 
-    def holding_ok(self, tick: int | None = None) -> bool:
+    def holding_ok(self, tick: int | None = None, *, stage: str | None = None) -> bool:
         cfg = self.arm.cfg["gripper_ticks"]
         bus = self.arm.bus
         if tick is None:
             tick = int(bus.read("Present_Position", "gripper", normalize=False))
-        load = load_magnitude(bus.read("Present_Load", "gripper", normalize=False))
+        raw = int(bus.read("Present_Load", "gripper", normalize=False))
+        load = load_magnitude(raw)
         low, high = cfg["holding_tick_range"]
-        return low <= tick <= high and load >= cfg["min_holding_load"]
+        position_ok = low <= tick <= high
+        load_ok = load >= cfg["min_holding_load"]
+        if self.motion_log is not None and (stage or not position_ok or not load_ok):
+            self.motion_log({"event": "holding_sample", "stage": stage, "tick": int(tick),
+                             "raw_load": raw, "load": load, "position_ok": bool(position_ok),
+                             "load_ok": load_ok})
+        return position_ok and load_ok
 
     def overlay(self, canvas: np.ndarray | Callable[[], np.ndarray], window: str) -> None:
         if self.args.show:
@@ -1840,22 +1847,35 @@ def _verify_post_lift_grasp(
     frames: list[tuple[np.ndarray, np.ndarray, float]] = []
     last_stamp = float("-inf")
     deadline = time.monotonic() + timeout_s
-    while len(frames) < target_frames and time.monotonic() < deadline:
+
+    def check_holding() -> None:
         live.poll()
-        if not live.holding_ok():
+        if not live.holding_ok(stage="post_lift_verify"):
             raise MotionCanceled("Lost grasp during post-lift visual verification")
+
+    while len(frames) < target_frames and time.monotonic() < deadline:
+        check_holding()
         frame = gemini.get_latest_frame(max_age_s=max_age_s)
         if frame is not None and frame[1] is not None and frame[2] > last_stamp:
             frames.append(frame)
             last_stamp = float(frame[2])
             continue
         time.sleep(0.015)
-    live.poll()
-    if not live.holding_ok():
-        raise MotionCanceled("Lost grasp during post-lift visual verification")
+    check_holding()
     q_now = live.arm.motor_snapshot()[0][:5].copy()
     control = _stack_controller(cfg, kin, live.bounds, pick)
-    return verify_post_lift_grasp_rgbd(
+    log = getattr(live, "motion_log", None)
+    writer = getattr(live, "gemini_frames", None)
+    if log is not None:
+        mask = (project_fk_exclusion_mask(gemini.roi.shape, gemini.K, gemini.dist,
+                                          gemini.T_base_ext, kin, q_now, dilate_px=3)
+                if writer is not None else None)
+        for rgb, depth, stamp in frames:
+            path = writer.submit(DetectionFrame(rgb, depth, mask, stamp)) if writer is not None else None
+            log({"event": "pick_post_lift_frame", "gemini_frame_s": float(stamp),
+                 "joint_deg": q_now.tolist(), "gemini_npz": path,
+                 "gemini_queue_full": writer is not None and path is None})
+    report = verify_post_lift_grasp_rgbd(
         frames,
         q_now,
         gemini.K,
@@ -1867,7 +1887,10 @@ def _verify_post_lift_grasp(
         table_z_mm=live.pick_table_z_mm,
         expected_tilt_R=control.model_tilt_rotation(q_now),
         bottom_offset_tool_mm=control.nominal_bottom_offset_tool_mm,
+        poll=check_holding,
     )
+    check_holding()
+    return report
 
 
 def _check_observation_pose(cfg: dict, actual: np.ndarray) -> None:
@@ -2048,9 +2071,10 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
         if pick_rgb and (not args.pick_only or run_post_lift):
             def check_handoff() -> None:
                 live.poll()
-                if not live.holding_ok():
+                if not live.holding_ok(stage="restore_rgbd"):
                     raise MotionCanceled("Lost grasp while restoring Gemini RGB-D")
 
+            check_handoff()
             stamp = gemini.resume_rgbd(check_handoff)
             if motion_log is not None:
                 motion_log({"event": "stack_rgbd_ready", "frame_s": stamp})

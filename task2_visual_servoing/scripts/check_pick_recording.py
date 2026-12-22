@@ -42,7 +42,7 @@ def _check_images(r, meta, saving, files, issues):
     wrist_key = "raw_bmp" if meta.get("wrist_format") == "bmp" else "raw_png"
     for source, key, stamp, full in (("wrist", wrist_key, "frame_seq", "queue_full"),
                                      ("gemini", "gemini_npz", "gemini_frame_s", "gemini_queue_full")):
-        if source == "wrist" and r["event"] == "pick_plunge_guard":
+        if source == "wrist" and r["event"] in ("pick_plunge_guard", "pick_post_lift_frame"):
             continue
         if r[full]:
             issues[full] += 1
@@ -92,6 +92,10 @@ def audit(path: Path) -> dict:
     if not samples or (count is not None and len(samples) != count):
         issues["sample_count"] += 1
     files = {"wrist": {}, "gemini": {}}
+    for frame in (r for r in rows if r["event"] == "pick_post_lift_frame"):
+        # 追抓可用纯 RGB，抬升复核始终要求同步深度。
+        stats["post_lift_frames"] += 1
+        _check_images(frame, {**meta, "gemini_mode": "rgbd"}, True, files, issues)
     for guard in (r for r in rows if r["event"] == "pick_plunge_guard"):
         stats["plunge_guards"] += 1
         if guard["gemini_s"] is not None and guard["gemini_s"] != guard["gemini_frame_s"]:

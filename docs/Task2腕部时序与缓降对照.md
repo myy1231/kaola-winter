@@ -2,6 +2,8 @@
 
 ## 当前摘要与记录导航
 
+- **12 月 22 日 [抬升复核记录](#post-lift-check)**　新增持物读数与逐帧索引，双路保存时校验抬升 RGB-D。历史记录无触发读数或复核原图，待近中区实测。
+
 - **12 月 22 日 [初始悬停对照](#hover-prealign)**　新增 `pick_decision.hover_prealign` 与配对回放。8 个起点六档对照均更早进入缓降，闭爪前 XY 误差有增加，待同摆位实测。
 
 - **12 月 22 日 [下探微调](#plunge-trim)**　`M2.1 plunge` 的 `smooth_done.trim_plateau` 记录是否提前停调。已见实机触发，待同摆位对照闭爪和抬升。
@@ -28,6 +30,7 @@
 
 | 锚点 / 章节 | 涵盖内容 |
 | --- | --- |
+| [抬升复核记录](#post-lift-check) | F6、复核原图、关节角与深度检查 |
 | [初始悬停对照](#hover-prealign) | 选角状态、采样口径与两版复现 |
 | [下探微调](#plunge-trim) | 停调标志、微调次数和停稳耗时 |
 | [Gemini 遮挡定位](#partial-edges) | 原图时间、常规与遮挡坐标、移动目标回放 |
@@ -54,6 +57,14 @@
 | [`#p0-review`](#p0-review) / [`#p0-fixes`](#p0-fixes) | `452a3df` 默认启用复核、冻结双层防护与三项边界修复回归 |
 
 ---
+
+<a id="post-lift-check"></a>
+
+## 2026-12-22 持物交接和抬升复核日志
+
+- `holding_sample.stage` 为 `restore_rgbd` 或 `post_lift_verify`，记录恢复前、恢复期间及复核采集和计算时的巡检。其他阶段仅在持物检查失败时记，阶段可为空。`tick` 是 F6 位置，`raw_load` 是总线返回值，`load` 是解码幅值，`position_ok/load_ok` 为判据。日志 t 为相对启动时间，位置与负载顺序读取。
+- `pick_post_lift_frame.gemini_frame_s` 为 Gemini 单调帧时刻，`joint_deg` 是采完这组图后共同用于拟合的五轴快照，单位度。启用 `--save-frames` 或 `--sync-frames` 后，`gemini_npz` 指向包含 BGR、已校正 `depth_mm`、FK 遮罩和时间戳的文件。不可再次校正深度。未启用时路径为空，队满看 `gemini_queue_full`，异步写失败看 `gemini_frames_closed.failed`。
+- `check_pick_recording` 单独按 RGB-D 校验抬升帧，即使追抓头记录为 rgb。帧数见 `stats.post_lift_frames`，不并入腕部周期。复核汇总仍看 `pick_post_lift_verify`，旧日志无新增事件仍兼容。参见[实机排查](Task2实机调试与协作学习手册.md#post-lift-check)。
 
 <a id="hover-prealign"></a>
 

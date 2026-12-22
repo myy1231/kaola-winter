@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import product
@@ -214,7 +215,7 @@ def _fit_patch(mask: np.ndarray, ignored: np.ndarray, origin: np.ndarray, seed: 
                refine_z: bool, reference_yaw_deg: float | None,
                tracking_hint: CubePoseEstimate | None, depth_points: np.ndarray,
                estimate_tilt: bool, independent_z: bool = False, *,
-               pick_mode: bool = False) -> tuple | None:
+               pick_mode: bool = False, post_lift: bool = False) -> tuple | None:
     """用可见边界的双向距离和深度锚点拟合局部位姿。"""
     known = ~ignored
     dist_type = cv2.DIST_L2
@@ -290,7 +291,7 @@ def _fit_patch(mask: np.ndarray, ignored: np.ndarray, origin: np.ndarray, seed: 
         shift = params[:2] - seed[:2]
         measuring_tilt = len(params) == 6
         if (np.max(abs(shift)) > half+12 or (refine_z and abs(params[3]) > (8. if measuring_tilt else z_range))
-                or (measuring_tilt and max(abs(params[4:])) > 15.)):
+                or (measuring_tilt and max(abs(params[4:])) > (25. if post_lift else 15.))):
             return 1e4 + float(params @ params)
         poly, top, R = geometry(params)
         direct, fraction = forward(poly)
@@ -303,8 +304,8 @@ def _fit_patch(mask: np.ndarray, ignored: np.ndarray, origin: np.ndarray, seed: 
             # 按已知的平放或 FK 法向，校核深度点到立方体表面的残差。
             signed = _surface_residual(samples, top, R, half)
             weight = _HELD_DEPTH_WEIGHT if refine_z else 1.05
-            if independent_z:
-                # 顶面遮挡且独立估高时用 C1 Huber 尾项，避免沿视线滑入 2.5 mm 截断零梯度平台。
+            if independent_z or post_lift:
+                # 独立估高与抬升复核用 Huber 尾项，避免大倾角的表面残差在 2.5 mm 外失去梯度。
                 abs_signed = abs(signed)
                 depth_penalty = np.where(abs_signed <= 2.5, signed**2, 6.25 + 5.0 * (abs_signed - 2.5))
                 cost += weight * float(np.mean(depth_penalty))
@@ -394,6 +395,18 @@ def _fit_patch(mask: np.ndarray, ignored: np.ndarray, origin: np.ndarray, seed: 
             candidates.append(zero)
         if loss(seed_wide) < min(loss(c) for c in candidates)+1.6:
             candidates.append(seed_wide)
+        if post_lift:
+            # 遮挡时固定俯角的初解会把倾斜误差吸收到中心和偏航中。另从夹持中心
+            # 与预期偏航独立起步，允许真实倾角越过 15° 验收线，按同一轮廓和深度代价择优。
+            closing = cube_rotation(reference_yaw_deg, tilt_R)[:, 0]
+            fk_centers = []
+            for shift in (0., -5., 5.):
+                xyz = prior + shift * closing
+                for yaw in (reference_yaw_deg, reference_yaw_deg-6., reference_yaw_deg+6.):
+                    fk_centers.append(np.r_[xyz[:2], yaw, np.clip(xyz[2]-seed[2], -7., 7.)])
+            for angle in (9., 18.):
+                seeds = (np.r_[center, angle*d] for center in fk_centers for d in _TILT_SEARCH_DIRECTIONS)
+                candidates.append(min(seeds, key=loss))
         best_cost = float("inf")
         for candidate in candidates:
             simplex = np.vstack((candidate, candidate + np.diag([1., 1., 1.5, 1., 3., 3.])))
@@ -642,12 +655,14 @@ def fit_cube_pose_rgbd(rgb_bgr: np.ndarray, depth_corr_mm: np.ndarray, K: np.nda
                        reference_yaw_deg: float | None = None,
                        tracking_hint: CubePoseEstimate | None = None,
                        allow_occluded_top: bool = False,
-                       estimate_tilt: bool = False) -> CubePoseEstimate | None:
+                       estimate_tilt: bool = False, post_lift: bool = False) -> CubePoseEstimate | None:
     """用校正深度定位局部区域，再用标定轮廓估计 XY 和偏航。"""
     if rgb_bgr.shape[:2] != depth_corr_mm.shape or roi_mask.shape != depth_corr_mm.shape:
         raise ValueError("RGB-D and ROI shapes disagree")
     if estimate_tilt and (not refine_z or expected_tilt_R is None):
         raise ValueError("Measured tilt requires a held-cube depth model and FK orientation prior")
+    if post_lift and (not estimate_tilt or prior_xyz_mm is None or reference_yaw_deg is None):
+        raise ValueError("Post-lift fit requires measured tilt, FK position and yaw")
     independent_z = allow_occluded_top and refine_z and fixed_top_z_mm is None and ignore_mask is not None
     height, width = depth_corr_mm.shape
     x0, y0, x1, y1 = 0, 0, width, height
@@ -735,7 +750,7 @@ def fit_cube_pose_rgbd(rgb_bgr: np.ndarray, depth_corr_mm: np.ndarray, K: np.nda
         seed[2] = top_z
         fit = _fit_patch(component, ignored, origin, seed, K, dist, T_base_ext, cube_edge_mm,
                          expected_tilt_R, prior_xyz_mm, refine_z, reference_yaw_deg, tracking_hint, base,
-                         estimate_tilt, independent_z=independent_z)
+                         estimate_tilt, independent_z=independent_z, post_lift=post_lift)
         if fit is None:
             continue
         xyz, yaw, iou, rmse, visible, rotation, surface_median = fit
@@ -782,7 +797,7 @@ def fit_cube_pose_rgbd(rgb_bgr: np.ndarray, depth_corr_mm: np.ndarray, K: np.nda
             prior_xyz_mm=prior_xyz_mm, search_radius_mm=search_radius_mm, fixed_top_z_mm=fixed_top_z_mm,
             top_z_tol_mm=top_z_tol_mm, expected_tilt_R=expected_tilt_R, timestamp_s=timestamp_s,
             refine_z=refine_z, reference_yaw_deg=reference_yaw_deg, allow_occluded_top=allow_occluded_top,
-            estimate_tilt=estimate_tilt)
+            estimate_tilt=estimate_tilt, post_lift=post_lift)
     return best
 
 
@@ -966,6 +981,7 @@ def verify_post_lift_grasp_rgbd(
     expected_tilt_R: np.ndarray | None = None,
     bottom_offset_tool_mm: np.ndarray | None = None,
     held_roi_mask: np.ndarray | None = None,
+    poll: Callable[[], None] | None = None,
 ) -> PostLiftVerifyReport:
     """抬升后用同步 RGB-D 复核蓝块确实已离桌并处于预期持物位置与姿态，拦截空抓、撞翻与严重斜咬。"""
     from .gemini305_rgbd import build_workspace_roi_mask
@@ -1008,6 +1024,8 @@ def verify_post_lift_grasp_rgbd(
     held_metrics: list[tuple[float, float, float, float, float]] = []
     last_stamp = float("-inf")
     for rgb, depth, stamp in frames:
+        if poll is not None:
+            poll()
         if not np.isfinite(stamp) or stamp <= last_stamp:
             continue
         last_stamp = float(stamp)
@@ -1028,7 +1046,7 @@ def verify_post_lift_grasp_rgbd(
             cube_edge_mm=edge, grasp_depth_mm=grasp_depth, expected_tilt_R=expected_tilt_R,
             bottom_offset_tool_mm=bottom_offset_tool_mm,
             max_visual_offset_mm=max(max_offset_mm, 18.0),
-            ignore_mask=robot, estimate_tilt=True, workspace_xy_mm=workspace,
+            ignore_mask=robot, estimate_tilt=True, post_lift=True, workspace_xy_mm=workspace,
             erode_px=gem["erode_px"], min_z_mm=table_z + 3.0, timestamp_s=stamp,
         )
         if held is not None and held.confidence >= min_conf:

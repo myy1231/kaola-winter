@@ -136,6 +136,19 @@ class RecordingTests(unittest.TestCase):
         self.save(rows)
         self.assertEqual(audit(self.log)["issues"], {"gemini_mismatch": 1})
 
+    def test_post_lift_frames_need_depth_even_after_rgb_tracking(self):
+        rows = self.observe()
+        path = self.root / "gemini" / "lift.npz"
+        rows.append(dict(event="pick_post_lift_frame", gemini_frame_s=13., gemini_npz=str(path),
+                         gemini_queue_full=False))
+        self.save(rows)
+        for depth in (None, np.full((4, 6), 335., np.float32)):
+            runner._GeminiFrames.save(path, DetectionFrame(np.ones((4, 6, 3), np.uint8), depth,
+                                                          np.ones((4, 6), np.uint8), 13.))
+            report = audit(self.log)
+            self.assertEqual(report["stats"]["post_lift_frames"], 1)
+            self.assertEqual(report["issues"], {"gemini_bad_file": 1} if depth is None else {})
+
     def test_compare_checks_only_enabled_cycles_and_excludes_boundaries(self):
         rows = self.observe(compare=True)
         samples = [row for row in rows if row["event"] == "pick_sample"]

@@ -4,6 +4,8 @@
 > **编写原则**：与即将开展的真机调试、参数微调、异常排障强相关的内容**结合当前代码逐层讲透**；纯数学推导和外围理论**只讲工程直觉并附优质外部链接**。  
 > **适用代码基线**：独立目录 [task2_visual_servoing/](../task2_visual_servoing/)（不改动 Task 1 的 `src/` 与 `config/local.json`）及 2026-12-11 重固机位封板标定 [gemini305_calibration.json](../task2_visual_servoing/config/gemini305_calibration.json)。
 >
+> **12 月 22 日 [抬升后排查](#post-lift-check)**　恢复相机时记录 F6，抬升拟合已更新，保持原限值。历史两次异常原因未定，近中区复测请加 `--save-frames`。
+>
 > **12 月 22 日 [悬停预对准](#hover-prealign)**　四次锁点通过，默认尝试并行转腕。可用 `--no-hover-prealign` 回原路径。抬升仍需验证。
 >
 
@@ -48,6 +50,7 @@
 ## 目录
 
 - [第 0 章：全局地图与四步渐进式真机开跑](#第-0-章全局地图与四步渐进式真机开跑)
+  - [持物保护与抬升视觉复核排查](#post-lift-check)
   - [初始悬停默认预对准与回退](#hover-prealign)
   - [闭爪前微调与停稳复测](#plunge-trim)
   - [斜放蓝块与同中心复测](#local-pan-check)
@@ -107,11 +110,20 @@ flowchart TD
 
 先验证桌面蓝块单抓，再联动叠放。**所有实机联调统一使用已加固的主入口 [run_task2_pick_stack.py](../task2_visual_servoing/scripts/run_task2_pick_stack.py)**（内含启动模式校验门控、写前观测时效保护、目标驱动平滑轨迹断流取消与量化限速）；原独立脚本 [run_m21_ibvs_pick.py](../task2_visual_servoing/scripts/run_m21_ibvs_pick.py) 冻结保留作历史 M2.1 归档基线，不再用于实机联调（其 `--no-gemini --fixed-top-z-mm` 仅作离线/归档对照）。
 
+<a id="post-lift-check"></a>
+
+### 12 月 22 日持物保护与抬升视觉复核排查
+
+本轮只在近中区、机位与标定不变、空爪起步且受监护的条件下复测。先完成自检与跟踪，再用 `scripts/task2-so101-save pick --save-frames` 留下复核原图。保持同一摆位，分别测试默认和附加 `--no-hover-prealign`，核对日志是否实际采用预对准。操作员不要在动作或复核期间伸手。异常中止先确认现场和持物状态，避免直接重跑空爪初始化。
+
+1. `Lost grasp while restoring Gemini RGB-D` 先查 [holding_sample](Task2腕部时序与缓降对照.md#post-lift-check) 的位置和负载。F6 须在 1804–1830 tick 且负载幅值 ≥35，单次不合格仍中止。22:06 旧日志缺该读数，无法唯一归因。
+2. `post-lift visual verification failed` 查 `pick_post_lift_verify` 和对应三帧。保持至少 2 帧有效、桌面无蓝块、离桌 ≥20 mm、偏移 ≤15 mm、相对倾角与偏航差均 ≤15°。记录肉眼斜夹、滑动、遮挡和复核时长，若再现 22:08 的倾角超限，保留整目录核对真实姿态和估计，勿放宽阈值。详见[离线对照](Task2视觉伺服与深度感知规划.md#post-lift-check)。
+
 <a id="hover-prealign"></a>
 
 ### 12 月 22 日初始悬停预对准对照
 
-单抓和联动默认开启，旧参数 `--hover-prealign` 仍可用。先确认本轮标定和裸桌自检，在空爪、周围无人伸手、现场可立即中止的条件下使用 `scripts/task2-so101-save pick --track-only`，再同摆位加 `--no-hover-prealign` 回原路径。两次均会执行初始化。先测中区，再测远伸，保持蓝块不动，覆盖小角度、明显偏航和接近换边的角度。用[日志](Task2腕部时序与缓降对照.md#hover-prealign)确认实际启用或回退，检查外置是否失锁、腕部能否接管及稳定后的 XY、偏航。仅跟踪不会切入缓降。
+单抓和联动默认开启，旧参数 `--hover-prealign` 仍可用。先确认本轮标定和裸桌自检，在空爪、周围无人伸手、现场可立即中止的条件下使用 `scripts/task2-so101-save pick --track-only`，再同摆位加 `--no-hover-prealign` 回原路径。两次均会执行初始化。本轮只测近中区，保持蓝块不动，覆盖小角度、明显偏航和接近换边的角度。用[日志](Task2腕部时序与缓降对照.md#hover-prealign)确认实际启用或回退，检查外置是否失锁、腕部能否接管及稳定后的 XY、偏航。仅跟踪不会切入缓降。
 
 跟踪稳定后，受监护用相同两组参数去掉 `--track-only`，每个摆位交替重复。保持悬停 2 mm / 3° 和双机 2.5 mm 原门限。对比从初始决策到缓降和下探停稳的总耗时、闭爪前相对计划点的水平和高度误差、两指净空、持物及抬升视觉复核。出现新增失锁、拦截、碰块或持物失败先停止该组并查日志。若无法同时维持净空、误差与成功率，用 `--no-hover-prealign` 回退并保留日志。见[离线结果](Task2视觉伺服与深度感知规划.md#hover-prealign)。
 

@@ -535,6 +535,8 @@ class TestM22(unittest.TestCase):
                                                           "target_tick": 2150}
 
         def pick(*_args):
+            devices.arm.cfg = cfg
+            devices.arm.bus.read.side_effect = [1817, 112]
             self.assertAlmostEqual(_args[2].pick_table_z_mm, -1.1)
             self.assertAlmostEqual(self.kin.clearance_z_mm, -1.1 + cfg["geometry"]["table_clearance_mm"])
             devices.arm.set_pose_listener.assert_called_once_with(devices.gemini.update_robot_pose)
@@ -584,6 +586,7 @@ class TestM22(unittest.TestCase):
         self.assertLess(max(i for i, name in enumerate(calls) if name == "arm.move_joints_unrestricted"),
                         calls.index("gemini.start"))
         self.assertLess(calls.index("gemini.start"), calls.index("arm.set_pose_listener"))
+        self.assertLess(calls.index("arm.bus.read"), calls.index("gemini.resume_rgbd"))
 
     def test_observation_rejects_held_cube_and_low_sweep(self):
         with self.assertRaisesRegex(RuntimeError, "empty open gripper"):
