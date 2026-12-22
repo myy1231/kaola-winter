@@ -31,7 +31,7 @@ from ..perception.cube_model_rgbd import CubePoseEstimate
 from ..perception.gemini305_rgbd import ExternalCubeEstimate
 from . import run_task2_pick_stack as runner
 from .test_ibvs_sim_offline import render_top
-from .test_task2_pbvs_sim_offline import EncoderBus
+from .test_task2_pbvs_sim_offline import EncoderBus, GeminiRenderer
 
 # Hz、相机时延 ms、像素高斯抖动标准差。独立重复，避免作业调度顺序改变样本。
 PROFILES = ((30, 56, 0.), (25, 56, .3), (20, 48, .3), (25, 65, .55), (15, 56, 0.), (30, 70, .2))
@@ -186,7 +186,8 @@ class _ResponseBus(PickEncoder):
                 self.plant.command(self.clock.now, q)
 
 
-def run_control(cfg, kin, start, plant, profile, linked):
+def run_control(cfg, kin, start, plant, profile, linked, *, acquire_yaw_deg=None,
+                hover_prealign=False, trace=None):
     """调用实际单抓入口。保留发送、时效、持物和路径检查，仅替代外设、时钟和初态。"""
     if not start.from_plunge and cfg.get("wrist_tracker", {}).get("fit_3d_cube", False):
         # render_top 仅绘制顶面 2D 薄片（不含 40 mm 立方体立面），合成回放须关闭 3D 立面轮廓拟合。
@@ -201,7 +202,7 @@ def run_control(cfg, kin, start, plant, profile, linked):
         bus.goal["gripper"] = bus.position["gripper"] = 2146
         arm._last_sent_q = arm._decode(bus.goal)[:5]
         arm._last_sent_gripper = arm.motor_snapshot()[0][-1]
-    else:
+    elif acquire_yaw_deg is None:
         arm._last_settled_goal = (start.sent.copy(), start.q.copy())
     events = []
     seq, last = 0, 0.
@@ -209,6 +210,8 @@ def run_control(cfg, kin, start, plant, profile, linked):
 
     def from_record(*args, **kwargs):
         machine = original(*args, **kwargs)
+        if acquire_yaw_deg is not None:
+            return machine
         if not start.from_plunge:
             machine.state = State.IBVS_TRACK
             return machine
@@ -253,9 +256,15 @@ def run_control(cfg, kin, start, plant, profile, linked):
     def estimate():
         if start.external is None:
             return None
+        if acquire_yaw_deg is not None:
+            # 平滑移动期间外置仍在更新，合成固定目标，无腕部帧也须刷新时间戳。
+            return ExternalCubeEstimate(start.external, start.blue[2], 1700., None, .98,
+                                        (320, 240, 45, 45), clock.now, acquire_yaw_deg, 1.8)
         return ExternalCubeEstimate(start.external, start.blue[2], 1700., .98, .98, (320, 240, 45, 45), last)
 
     def log(event):
+        if trace is not None:
+            trace(clock.now, event)
         if start.from_plunge and event["event"] == "pick_stream":
             raise RuntimeError("Unexpected stream command in pregrasp replay")
         if event["event"] == "pick_decision" and event["action"] != "EXECUTE_GRASP":
@@ -265,8 +274,11 @@ def run_control(cfg, kin, start, plant, profile, linked):
             events.append({"t_sim": clock.now, **event})
 
     arm._motion_logger = log
-    gemini = SimpleNamespace(get_latest_cube=estimate, get_capture_timestamp_s=lambda: clock.now-.03)
-    args = runner._arguments([] if linked else ["--pick-only"])
+    gemini = GeminiRenderer(cfg) if acquire_yaw_deg is not None else SimpleNamespace()
+    gemini.get_latest_cube = estimate
+    gemini.get_capture_timestamp_s = lambda: clock.now-.03
+    flags = [] if linked else ["--pick-only"]
+    args = runner._arguments(flags + (["--hover-prealign"] if hover_prealign else []))
     live = runner._LiveArm(arm, kin.bounds, args, log)
     live.pick_table_z_mm = start.blue[2]-kin.cube_edge_mm
     with (patch.object(runner, "time", clock), patch.object(servo_bus, "time", clock),

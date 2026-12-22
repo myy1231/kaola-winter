@@ -2,6 +2,8 @@
 
 ## 当前摘要与记录导航
 
+- **12 月 22 日 [初始悬停对照](#hover-prealign)**　新增 `pick_decision.hover_prealign` 与配对回放。8 个起点六档对照均更早进入缓降，闭爪前 XY 误差有增加，待同摆位实测。
+
 - **12 月 22 日 [下探微调](#plunge-trim)**　`M2.1 plunge` 的 `smooth_done.trim_plateau` 记录是否提前停调。已见实机触发，待同摆位对照闭爪和抬升。
 
 - **12 月 22 日 [双机缓降回放](#dual-replay)**　新增离线 `--dual-camera`，5 段 453 帧均生成计划。记录原图与 Gemini 同周期估计，实机日志格式不变。待同中心分角度实机复测。
@@ -26,6 +28,7 @@
 
 | 锚点 / 章节 | 涵盖内容 |
 | --- | --- |
+| [初始悬停对照](#hover-prealign) | 选角状态、采样口径与两版复现 |
 | [下探微调](#plunge-trim) | 停调标志、微调次数和停稳耗时 |
 | [Gemini 遮挡定位](#partial-edges) | 原图时间、常规与遮挡坐标、移动目标回放 |
 | [两段预调角、F6 停稳与抬升复核日志](#pre-tilt-plunge-v2) | `pick_pre_tilt_done`、`grip_sample` 停稳字段与 `pick_post_lift_verify` 报告字段 |
@@ -51,6 +54,24 @@
 | [`#p0-review`](#p0-review) / [`#p0-fixes`](#p0-fixes) | `452a3df` 默认启用复核、冻结双层防护与三项边界修复回归 |
 
 ---
+
+<a id="hover-prealign"></a>
+
+## 2026-12-22 初始悬停日志与预对准回放
+
+仅 `reason="Initial hover"` 的 `pick_decision` 新增可选字符串 `hover_prealign`。历史缺省。启用为 `applied`，未开启或无可见性接口为 `off`。回退原因包括 `no_yaw`、`small_or_ambiguous`、`pitch_margin`、`roll_or_span`、`unsafe_ik`、`wrist_view` 和 `clearance_or_view`。对应 `pick_sample.gemini_yaw_deg` 为基座系偏航，F5 实际目标见 `smooth_start.target[4]`。原始耗时从本次成功移动的 `pick_decision.t` 到首个 `IBVS_DESCENT` 决策或 `M2.1 plunge` 的 `smooth_done.t`，单位秒。
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+compare_hover() {
+  .venv-arm/bin/python -B -m task2_visual_servoing.scripts.compare_hover_prealign \
+    --sim-root ../kaola-winter-task2-sim --jobs 10 "$@"
+}
+compare_hover outputs/task2-so101-runs/run-2026122[012]-*/motion.jsonl
+compare_hover --sweep outputs/task2-so101-runs/run-20261222-{175539,184122,192911,210303,212636,212845,212953,213116}-*
+```
+
+`baseline` 与 `prealign` 使用相同的初始实录关节角、Gemini 坐标与偏航。实录接管首个腕部定位作为合成静止块的 XY 和朝向参考，Z 取当轮外置高度。外置固定在线，腕部仅渲染顶面，关闭立面拟合。旧相机估计有偏，不能充当独立真值。使用本树配置和控制器，六档为 `replay_static_pick.PROFILES`（Hz、ms、像素标准差）。`handoff / descent / pregrasp` 按虚拟时钟下的响应模型位姿评分，`preclose` 取闭合前编码器读位，时间截至下探停稳。偏航按腕部投影最近边，`xy_mm` 相对块心，`target_error_mm` 相对含让位的计划点，`gap_mm` 取开爪 CAD 两指中较小净空。先统计失败与跳过，再对共同到达该阶段的样本作差。见[对照结论](Task2视觉伺服与深度感知规划.md#hover-prealign)。
 
 <a id="plunge-trim"></a>
 

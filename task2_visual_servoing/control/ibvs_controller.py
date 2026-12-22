@@ -52,7 +52,11 @@ class StackedIBVSController:
 
     def roll_error(self, q_deg: np.ndarray, obs: WristObservation) -> float:
         """用已校正透视的顶面边求偏航误差（deg），供抓取门限判断。"""
-        return self._yaw_edge(self.kin.forward_tool(q_deg)[:3, :3], obs.base_yaw_deg)[0]
+        return self.roll_error_for_yaw(q_deg, obs.base_yaw_deg)
+
+    def roll_error_for_yaw(self, q_deg: np.ndarray, base_yaw_deg: float) -> float:
+        """给定基座系方块偏航，返回投影到工具平面的最近边误差（deg）。"""
+        return self._yaw_edge(self.kin.forward_tool(q_deg)[:3, :3], base_yaw_deg)[0]
 
     def yaw_error_and_jacobian(self, q_deg: np.ndarray, obs: WristObservation) -> tuple[float, np.ndarray]:
         """返回偏航误差（deg）和五轴导数（误差 rad / 电机 rad）。"""

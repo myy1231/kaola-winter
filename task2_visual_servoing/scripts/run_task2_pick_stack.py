@@ -57,6 +57,7 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
     for key, help_text in (
         ("dry-run", "Offline IK and clearance preflight"),
         ("track-only", "Track at hover without initiating grasp or release"),
+        ("hover-prealign", "Use Gemini yaw to prealign the wrist during initial hover"),
         ("relax-hover-xy", "Pick only: allow an extra 0.5 mm XY error to start descent for this run"),
         ("disable-hand-guard", "Disable RGB-D hand intrusion detection (only with --dry-run or --pick-only)"),
         ("no-yolo-gate", "Disable wrist YOLO-Seg semantic gate and fall back to HSV + polygon + workspace filtering"),
@@ -84,6 +85,8 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
         or args.compare_frames or args.show
     ):
         parser.error("--init-only cannot be combined with dry-run, camera/frame recording, observe or tracking flags")
+    if args.hover_prealign and (args.init_only or args.m22_only or args.observe_samples is not None or args.dry_run):
+        parser.error("--hover-prealign requires a live M2.1 run")
     if args.relax_hover_xy and (not args.pick_only or args.track_only or args.observe_samples is not None
                                 or args.dry_run):
         parser.error("--relax-hover-xy requires a live --pick-only grasp")
@@ -479,15 +482,19 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
     relax_hover_xy = getattr(live.args, "relax_hover_xy", False)
     machine = _pick_machine(cfg, kin, live.bounds, live.args.track_only, poll_planning, table_z, relax_hover_xy,
                             getattr(live.args, "pick_only", False))
-    if machine.check_plunge_shift and isinstance(getattr(gemini, "roi", None), np.ndarray):
+    prealign = getattr(live.args, "hover_prealign", False)
+    if (prealign or machine.check_plunge_shift) and isinstance(getattr(gemini, "roi", None), np.ndarray):
         camera = cfg["gemini305"]
         dilation = camera["robot_mask_dilate_px"]
         vis_kwargs = dict(
             kin=kin, K=gemini.K, dist=gemini.dist, T=gemini.T_base_ext, roi=gemini.roi,
             edge_mm=camera["cube_edge_mm"],
             dilate_px=max(1, round(dilation * gemini.width / 848)) if dilation else 0)
-        machine.target_self_occluded = partial(pick_target_self_occluded, **vis_kwargs)
-        if getattr(live.args, "pick_only", False):
+        if prealign:
+            machine.hover_visible = partial(pick_target_visible, **vis_kwargs)
+        if machine.check_plunge_shift:
+            machine.target_self_occluded = partial(pick_target_self_occluded, **vis_kwargs)
+        if machine.check_plunge_shift and getattr(live.args, "pick_only", False):
             # 单独夹取优先从候选俯角中选择全程可见路径，联动叠放仍优先竖直并由末段自遮挡守卫衔接。
             machine.plunge_visible = partial(pick_target_visible, **vis_kwargs)
     tracker = WristBlueTracker(cfg, kin) if yolo_gate is None else WristBlueTracker(cfg, kin, yolo_gate=yolo_gate)
@@ -684,6 +691,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             log({"event": "pick_decision", "phase": "M2.1", "sample_id": sample_id,
                  "decision_s": time.monotonic(), "state": machine.state.name,
                  "action": action.kind.name, "reason": action.reason,
+                 **({"hover_prealign": action.hover_prealign} if action.reason == "Initial hover" else {}),
                  "static_descent": static_descent, "settle_blocker": machine.settle_blocker,
                  "hover_trend_mm_s": machine.hover_trend_mm_s,
                  "dual_camera_xy_diff_mm": None if dual_diff is None else round(dual_diff, 3),

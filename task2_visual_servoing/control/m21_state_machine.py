@@ -10,6 +10,7 @@ import numpy as np
 
 from ..core.kinematics import JawTarget, SO101Kinematics
 from ..core.servo_bus import ARM_STEP_CEILING_DEG
+from ..perception.cube_model_rgbd import project_cube_silhouette
 from ..perception.gemini305_rgbd import ExternalCubeEstimate, guarded_shift_mm
 from ..perception.wrist_tracker import WristObservation
 from .descent_speed import SpeedReview, SpeedReviewResult
@@ -70,6 +71,7 @@ class StateAction:
     grasp_yaw_deg: float | None = None
     plunge_final_z_mm: float | None = None
     cube_xy_mm: np.ndarray | None = None
+    hover_prealign: str | None = None
 
 
 class M21StateMachine:
@@ -85,6 +87,7 @@ class M21StateMachine:
                  poll_fn: Callable[[], None] | None = None):
         """绑定运动学与控制器，可指定 base 顶面 Z（mm）或仅跟踪模式。"""
         self.cfg = cfg["state_machine"]
+        self._image_size = np.asarray(cfg["image_size"])
         self._fine_settle_deg = cfg["motion"]["fine_settle_deg"]
         self._fine_step_deg = cfg["motion"]["fine_step_deg"]
         # 仅悬停切入缓降可做单轮对照，预抓到位始终读取原 settle_xy_mm。
@@ -144,6 +147,7 @@ class M21StateMachine:
         self._lift_path: tuple[np.ndarray, ...] = ()
         self.lift_inset_mm = 0.
         self.poll_fn = poll_fn
+        self.hover_visible: Callable[[np.ndarray, np.ndarray, float], bool] | None = None
         self.plunge_visible: Callable[[np.ndarray, np.ndarray, float], bool] | None = None
         self.target_self_occluded: Callable[[np.ndarray, np.ndarray, float], bool] | None = None
 
@@ -246,6 +250,51 @@ class M21StateMachine:
     def _ik(self, xyz: np.ndarray, q: np.ndarray) -> np.ndarray:
         return self.kin.topdown_ik(xyz, self.cfg["tilt_deg"], None,
                                   bounds=self.controller.bounds, seed=q)
+
+    def _initial_hover(self, target: np.ndarray, q: np.ndarray,
+                       ext: ExternalCubeEstimate | None) -> tuple[np.ndarray, str]:
+        """先保留原悬停解，只有可见且不需明显延长移动时才并行转腕。"""
+        base = self._ik(target, q)
+        if self.hover_visible is None:
+            return base, "off"
+        if ext is None or ext.timestamp_s is None or ext.yaw_deg is None or not np.isfinite(ext.yaw_deg):
+            return base, "no_yaw"
+        yaw = float(ext.yaw_deg)
+        # 在原悬停姿态选边，按 IBVS 的斜投影误差判断。保留小角度及换边附近的原路径。
+        error = self.controller.roll_error_for_yaw(base, yaw)
+        if not 12. <= abs(error) <= 40.:
+            return base, "small_or_ambiguous"
+        bounds = self.controller.bounds
+        self._poll()
+        try:
+            goal = self.kin.topdown_ik(target, self.cfg["tilt_deg"], yaw, bounds=bounds,
+                                       seed=base, single_roll_branch=True)
+            # 远伸时 F4 接近上限，下垂后可能无法再补偿。原解和候选均须保留上抬余量。
+            if bounds[1][3] - max(base[3], goal[3]) < 10.:
+                return base, "pitch_margin"
+            # F5 沿最近的方块对称解转动，给腕部闭环保留双向制动余量。
+            room = min(goal[4] - bounds[0][4], bounds[1][4] - goal[4])
+            # 最大关节行程决定轨迹时长。最多额外花约 0.64 s（40 Hz、0.75°、最小加加速度）。
+            extra_span = min(9., abs(error) * .25)
+            if (abs(goal[4] - base[4] + error) > 3. or room < self.controller.cfg["roll_brake_deg"]
+                    or np.max(abs(goal - q)) > np.max(abs(base - q)) + extra_span):
+                return base, "roll_or_span"
+            self.kin.check_step_safety(q, goal, bounds=bounds, max_step_deg=float(np.max(abs(goal - q))))
+        except (ValueError, np.linalg.LinAlgError):
+            return base, "unsafe_ik"
+        top = np.r_[target[:2], self.z_top_mm]
+        # 途中靠外置监视，接管时腕部须能容纳完整顶面及边缘余量。
+        camera = self.kin.forward_camera(goal)
+        _, face = project_cube_silhouette(top, yaw, self.kin.K, self.kin.dist, camera,
+                                          cube_edge_mm=self.kin.cube_edge_mm)
+        if not np.all((face >= 8) & (face < self._image_size - 8)):
+            return base, "wrist_view"
+        for sample in np.linspace(q, goal, 9):
+            self._poll()
+            if (self.kin.minimum_envelope_z_mm(sample) < self.z_top_mm + 10.
+                    or not self.hover_visible(sample, top, yaw)):
+                return base, "clearance_or_view"
+        return goal, "applied"
 
     def _retreat_to_hover(self, tcp: np.ndarray, q: np.ndarray, reason: str) -> StateAction:
         """在实测 XY 原位回抬，禁止低位继续流式追踪或依赖已丢失的腕部目标。"""
@@ -823,12 +872,13 @@ class M21StateMachine:
             else:
                 return StateAction(ActionType.HOLD)
             try:
-                goal = self._ik(target, q)
+                goal, prealign = self._initial_hover(target, q, ext)
             except ValueError:
                 if not self.track_only:
                     raise
                 return StateAction(ActionType.HOLD, reason="Waiting for a reachable hover target")
             return self._issue(StateAction(ActionType.SMOOTH_MOVE, goal, reason="Initial hover",
+                                           hover_prealign=prealign,
                                            target_source=source, target_xy_mm=target[:2].copy()))
 
         tcp = self.kin.forward_tcp(q)[:3, 3]
