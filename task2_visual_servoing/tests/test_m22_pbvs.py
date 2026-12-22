@@ -266,9 +266,14 @@ class TestM22(unittest.TestCase):
             ctrl.observe_blue(self.q, replace(visual, timestamp_s=i*.1), .1)
         self.assertAlmostEqual(np.linalg.norm(ctrl._grasp_offset_tool_mm), ctrl.cfg["max_visual_offset_mm"],
                                delta=.001)
-        self.assertAlmostEqual(abs(ctrl.yaw_offset_deg), ctrl.cfg["max_visual_yaw_offset_deg"], delta=.001)
+        self.assertAlmostEqual(abs(ctrl.yaw_offset_deg), 20., delta=.05)
+        # 偏航不再设 15° 拒帧或截断，位置合法时全范围 [-45°, +45°] 偏航仍被接受。
+        large_yaw = observation(blue.xyz_mm+[2., 0., 40.], blue.yaw_deg+35., 1.6)
+        ctrl.observe_blue(self.q, large_yaw, .1)
+        self.assertTrue(ctrl.visual_available)
+        self.assertAlmostEqual(ctrl._live_yaw_offset, 35., delta=.05)
         previous = ctrl._grasp_offset_tool_mm.copy()
-        outlier = observation(blue.xyz_mm+[28., 0., 40.], blue.yaw_deg+25., 1.6)
+        outlier = observation(blue.xyz_mm+[28., 0., 40.], blue.yaw_deg+25., 1.7)
         ctrl.observe_blue(self.q, outlier, .1)
         np.testing.assert_array_equal(ctrl._grasp_offset_tool_mm, previous)
         self.assertFalse(ctrl.visual_available)

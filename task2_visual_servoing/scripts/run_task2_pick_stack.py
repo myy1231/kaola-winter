@@ -2154,7 +2154,8 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
             pose_cleanup.close()
         post_lift_enabled = bool(cfg["state_machine"]["post_lift_verify"]["enabled"])
         pick_done = pick is not None and getattr(pick, "state", None) == PickState.DONE
-        run_post_lift = pick_done and post_lift_enabled and not args.track_only
+        # 完整流程跳过 M2.1 抬升视觉复核，直接切回 RGB-D 由 M2.2 接管；仅 --pick-only 保留可选复核。
+        run_post_lift = args.pick_only and pick_done and post_lift_enabled and not args.track_only
         if args.pick_only and not run_post_lift:
             live.completed = True
             return 0

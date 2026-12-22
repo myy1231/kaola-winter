@@ -701,7 +701,7 @@ STS3215 是位置控制舵机，没有力矩前馈环，靠自身 PID 扛重力�
 | **Step B：绿块桌面只读体检** | `task2-so101-save check` | 橙框内静止铅笔涂痕绿块（及蓝块）的掩膜、3D 线框与顶高（**不动机械臂**） | 绿块线框四边贴合、顶高 `≈ 37.6 mm`、深度有效率与置信度稳定 |
 | **Step C：M2.2 悬停跟踪（不放块）** | `task2-so101-save stack --track-only --show` | 先手动或用 `pick` 稳稳夹起蓝块后，仅测转运悬停、Look-at-Both 对齐与遮挡守卫（**不下降放块**） | 蓝/绿双线框贴合，灰色 FK 遮罩扣住蓝爪；`dXY < 2 mm`、`dYaw < 1.5°`；用**长柄惰性替代物（如纸板/泡沫棒，严禁通电时直接伸手入区）**切入工作区上方时，HUD 显示 `HAND` 并停住 |
 | **Step D：M2.2 独立叠放与回 Home** | `task2-so101-save stack --save-frames` | 完整下半场：锁定绿块 → 悬停收敛 → 受保护缓降竖直 → 确认开爪 → 垂直抽离 → 回 `home_deg` → 验收（同时落盘 `gemini/*.npz`） | 叠放四边平行对齐，机械臂平稳回 `home_deg`，`report.json` 报告 `passed: true`、`xy_error_mm ≤ 3.0`、`yaw_error_deg ≤ 2.0` |
-| **Step E：Task 2 全自动追抓叠放** | `task2-so101-save`（或 `task2-so101-save full --show --save-frames`） | 自动初始化 → M2.1 追抓蓝块 → 释放腕部/YOLO 并切回同步 RGB-D → 抬升视觉复核 → M2.2 四边对齐叠放绿块 → 回 Home → 同帧验收全闭环 | 一次通过抓→复核→叠→撤→回 Home→验收全流程，`report.json` 同时包含 `m21_post_lift` 与叠放验收结果 |
+| **Step E：Task 2 全自动追抓叠放** | `task2-so101-save`（或 `task2-so101-save full --show --save-frames`） | 自动初始化 → M2.1 追抓蓝块 → 释放腕部/YOLO 并切回同步 RGB-D → M2.2 四边对齐叠放绿块 → 回 Home → 同帧验收全闭环（完整流程跳过 M2.1 抬升视觉复核） | 一次通过抓→叠→撤→回 Home→验收全流程，`report.json` 输出叠放验收结果 |
 
 > **看懂 M2.2 Overlay 画面**：**绿色 3D 线框** = 拟合的目标绿块；**青色 3D 线框** = 拟合的爪内蓝块；**灰色细轮廓** = FK 投影剔除的蓝色夹爪/连杆区域；左上角 HUD 实时显示当前状态、`dXY`、`dYaw`、`dZ` 以及 `HAND` / `DEPTH UNKNOWN` 守卫告警。
 

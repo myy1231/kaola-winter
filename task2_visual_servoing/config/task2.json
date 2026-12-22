@@ -510,7 +510,7 @@
     "preferred_fixed_gap_mm": 5.5,
     "grasp_tilt_deg": null,
     "post_lift_verify": {
-      "enabled": true,
+      "enabled": false,
       "frames": 3,
       "min_valid_frames": 2,
       "timeout_s": 1.2,

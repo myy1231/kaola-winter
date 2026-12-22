@@ -256,6 +256,14 @@ class PickStackHandoffTests(unittest.TestCase):
                 "--save-overlay", str(overlay_path),
             ])
             buf = io.StringIO()
+            verify_mock = Mock(return_value=post_lift)
+            cfg_with_verify_on = {
+                **cfg,
+                "state_machine": {
+                    **cfg["state_machine"],
+                    "post_lift_verify": {**cfg["state_machine"]["post_lift_verify"], "enabled": True},
+                },
+            }
             with (
                 redirect_stdout(buf),
                 patch.multiple(
@@ -267,35 +275,35 @@ class PickStackHandoffTests(unittest.TestCase):
                     SO101ServoBus=FakeArm,
                     initialize_observation_start=fake_init,
                     _run_pick=fake_run_pick,
-                    _verify_post_lift_grasp=lambda *_a, **_kw: (events.append("post_lift_verify"), post_lift)[1],
+                    _verify_post_lift_grasp=verify_mock,
                     _StackVision=FakeVision,
                     verify_stacked_cubes_rgbd=lambda *_a, **_kw: (events.append("stack_verify"), stack_report)[1],
                 ),
             ):
-                code = runner._run_live(cfg, kin, args)
+                code = runner._run_live(cfg_with_verify_on, kin, args)
             self.assertEqual(code, 0)
-            # 确认执行顺序：初始化 -> 裸桌/单RGB -> M2.1 -> 释放腕部与YOLO -> 切回RGB-D -> 抬升复核 -> M2.2验收
+            # 完整流程跳过 M2.1 抬升视觉复核：初始化 -> 裸桌/单RGB -> M2.1 -> 释放腕部与YOLO -> 切回RGB-D -> M2.2验收
+            verify_mock.assert_not_called()
             self.assertLess(events.index("init_obs1"), events.index("gemini_start:pick_rgb=True"))
             self.assertLess(events.index("m21_pick"), events.index("yolo_close"))
             self.assertLess(events.index("wrist_close"), events.index("gemini_resume_rgbd"))
-            self.assertLess(events.index("gemini_resume_rgbd"), events.index("post_lift_verify"))
-            self.assertLess(events.index("post_lift_verify"), events.index("stack_verify"))
+            self.assertLess(events.index("gemini_resume_rgbd"), events.index("stack_verify"))
 
             report = json.loads(report_path.read_text(encoding="utf-8"))
             self.assertTrue(report["passed"])
             self.assertEqual(report["captured_frames"], cfg["m22_stack"]["state_machine"]["verify_frames"])
-            self.assertTrue(report["m21_post_lift"]["passed"])
-            self.assertAlmostEqual(report["m21_post_lift"]["median_lift_height_mm"], 66.0)
+            self.assertNotIn("m21_post_lift", report)
             self.assertTrue(overlay_path.exists())
 
             records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
             names = [rec["event"] for rec in records]
-            for expected in ("stack_rgbd_ready", "pick_post_lift_verify", "stack_start",
+            self.assertNotIn("pick_post_lift_verify", names)
+            for expected in ("stack_rgbd_ready", "stack_start",
                              "stack_sample", "stack_verify_frame", "stack_verify"):
                 self.assertIn(expected, names)
             start_rec = next(rec for rec in records if rec["event"] == "stack_start")
             self.assertTrue(start_rec["from_m21"])
-            self.assertTrue(start_rec["post_lift_passed"])
+            self.assertIsNone(start_rec["post_lift_passed"])
             self.assertEqual(start_rec["grasp_tilt_deg"], 0.0)
             done_samples = [rec for rec in records if rec["event"] == "stack_sample" and rec["state"] == "DONE"]
             self.assertTrue(done_samples)
@@ -312,7 +320,44 @@ class PickStackHandoffTests(unittest.TestCase):
                     self.assertAlmostEqual(float(saved["timestamp_s"]), rec["gemini_frame_s"], places=6)
             self.assertIn("M2.1 → M2.2 交接", buf.getvalue())
 
-    def test_post_lift_verify_failure_blocks_m22_stack(self):
+    def test_post_lift_verify_disabled_by_default_and_yaw_gate_removed(self):
+        from ..perception import cube_model_rgbd as cube_mod
+
+        self.assertFalse(self.cfg["state_machine"]["post_lift_verify"]["enabled"])
+        rgb = np.zeros((64, 80, 3), np.uint8)
+        depth = np.full((64, 80), 550.0, np.float32)
+        roi = np.ones((64, 80), np.uint8)
+        tcp = self.kin.forward_tcp(self.lift_q, self.kin.tcp_offset_mm)
+        expected_yaw = float(np.rad2deg(np.arctan2(tcp[1, 0], tcp[0, 0])))
+        expected_tilt_R = tcp[:3, :3] @ np.diag([1.0, -1.0, -1.0]) @ cube_mod.rotation_z(-expected_yaw)
+        edge = float(self.cfg["gemini305"]["cube_edge_mm"])
+        bottom_off = np.array([0.0, 0.0, edge - float(self.cfg["state_machine"]["grasp_depth_mm"])])
+        expected_prior = tcp[:3, 3] + tcp[:3, :3] @ bottom_off + edge * expected_tilt_R[:, 2]
+        # 构造相对工具偏航差 32°（远超原 15° 限制），验证抬升视觉复核不再按偏航拦截。
+        held_yaw_shifted = CubePoseEstimate(
+            expected_prior.copy(),
+            expected_yaw + 32.0,
+            0.92,
+            0.5,
+            0.95,
+            rotation_base_cube=expected_tilt_R @ cube_mod.rotation_z(expected_yaw + 32.0),
+            tilt_measured=True,
+            timestamp_s=1.0,
+        )
+        frames = [(rgb, depth, 1.0 + 0.05 * i) for i in range(3)]
+        with (
+            patch.object(cube_mod, "project_fk_exclusion_mask", return_value=np.zeros((64, 80), np.uint8)),
+            patch.object(cube_mod, "fit_cube_pose_rgbd", return_value=None),
+            patch.object(cube_mod, "detect_held_blue_cube_rgbd", return_value=held_yaw_shifted),
+        ):
+            report = cube_mod.verify_post_lift_grasp_rgbd(
+                frames, self.lift_q, np.eye(3), np.zeros(5), np.eye(4), roi, self.kin, self.cfg,
+                expected_tilt_R=expected_tilt_R, bottom_offset_tool_mm=bottom_off, held_roi_mask=roi,
+            )
+        self.assertTrue(report.passed, report)
+        self.assertAlmostEqual(report.median_yaw_diff_deg, 32.0, places=2)
+
+    def test_pick_only_skips_post_lift_verify_when_disabled_and_runs_when_enabled(self):
         cfg, kin = self.cfg, self.kin
         clock = self._clock()
         failed_report = PostLiftVerifyReport(
@@ -327,7 +372,6 @@ class PickStackHandoffTests(unittest.TestCase):
             median_yaw_diff_deg=None,
             median_confidence=None,
         )
-        stack_called = Mock()
         hold_tick = int(np.mean(cfg["gripper_ticks"]["holding_tick_range"]))
 
         class FakeGemini:
@@ -367,11 +411,34 @@ class PickStackHandoffTests(unittest.TestCase):
 
             connect = disconnect = set_pose_listener = check_servo_health = soft_brake = lambda self, *a, **k: None
             read_joint_bounds = lambda self: kin.bounds
-            motor_snapshot = lambda self: (np.r_[self.kin.home_deg if hasattr(self.kin, "home_deg") else cfg["home_deg"], 45.0], {"gripper": hold_tick})
+            motor_snapshot = lambda self: (np.r_[cfg["home_deg"], 45.0], {"gripper": hold_tick})
 
             def hold_current_pose(self, *_a, **_kw):
                 self.held = True
 
+        # 1) 默认关闭时，--pick-only 直接退出，不调用 _verify_post_lift_grasp
+        verify_disabled = Mock(return_value=failed_report)
+        with (
+            redirect_stdout(io.StringIO()),
+            patch.multiple(
+                runner,
+                time=clock,
+                Gemini305Stream=FakeGemini,
+                WristCameraStream=FakeWrist,
+                YoloBlueGate=FakeYolo,
+                SO101ServoBus=FakeArm,
+                initialize_observation_start=lambda *_a, on_before_motion=None, **_kw: (
+                    on_before_motion() if on_before_motion else None,
+                    {"actual_deg": self.home.copy(), "gripper_tick": 2150, "moved": False, "gripper_moved": False},
+                )[1],
+                _run_pick=lambda *_a, **_kw: Mock(state=PickState.DONE, last_grasp_q_deg=self.grasp_q.copy(), last_grasp_yaw_deg=8.0),
+                _verify_post_lift_grasp=verify_disabled,
+            ),
+        ):
+            self.assertEqual(runner._run_live(cfg, kin, runner._arguments(["--pick-only"])), 0)
+        verify_disabled.assert_not_called()
+
+        # 2) 显式启用时，--pick-only 复核失败仍保力矩冻结中止
         arm_holder: list[FakeArm] = []
 
         def make_arm(c, k, **kw):
@@ -379,6 +446,13 @@ class PickStackHandoffTests(unittest.TestCase):
             arm_holder.append(inst)
             return inst
 
+        cfg_on = {
+            **cfg,
+            "state_machine": {
+                **cfg["state_machine"],
+                "post_lift_verify": {**cfg["state_machine"]["post_lift_verify"], "enabled": True},
+            },
+        }
         with (
             redirect_stdout(io.StringIO()),
             patch.multiple(
@@ -394,12 +468,10 @@ class PickStackHandoffTests(unittest.TestCase):
                 )[1],
                 _run_pick=lambda *_a, **_kw: Mock(state=PickState.DONE, last_grasp_q_deg=self.grasp_q.copy(), last_grasp_yaw_deg=8.0),
                 _verify_post_lift_grasp=lambda *_a, **_kw: failed_report,
-                _run_stack=stack_called,
             ),
             self.assertRaisesRegex(RuntimeError, "post-lift visual verification failed"),
         ):
-            runner._run_live(cfg, kin, runner._arguments([]))
-        stack_called.assert_not_called()
+            runner._run_live(cfg_on, kin, runner._arguments(["--pick-only"]))
         self.assertTrue(arm_holder[0].held)
 
     def test_m22_only_allows_save_frames_but_rejects_wrist_frames(self):

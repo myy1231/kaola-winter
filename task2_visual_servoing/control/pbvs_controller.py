@@ -83,11 +83,10 @@ class LookAtBothPBVSController:
         delta = offset - self.nominal_bottom_offset_tool_mm
         yaw = wrap_angle_90(blue_obs.yaw_deg - self._tool_yaw(q_deg))
         maximum = cfg["max_visual_offset_mm"]
-        if np.linalg.norm(delta) > maximum * 1.5 or abs(yaw) > cfg["max_visual_yaw_offset_deg"] * 1.5:
+        if np.linalg.norm(delta) > maximum * 1.5:
             return
         self._live_offset = delta * min(1., maximum / max(1e-9, np.linalg.norm(delta)))
-        self._live_yaw_offset = float(np.clip(yaw, -cfg["max_visual_yaw_offset_deg"],
-                                              cfg["max_visual_yaw_offset_deg"]))
+        self._live_yaw_offset = float(yaw)
         if blue_obs.timestamp_s is None or blue_obs.timestamp_s != self._last_visual_stamp:
             if self._last_visual_stamp is not None and blue_obs.timestamp_s is not None:
                 dt = np.clip(blue_obs.timestamp_s - self._last_visual_stamp, 0., .25)

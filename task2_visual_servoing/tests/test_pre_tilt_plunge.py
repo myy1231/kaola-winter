@@ -62,7 +62,7 @@ class PreTiltPlungeTest(unittest.TestCase):
         self.assertEqual(sm["pre_tilt_tilt_policy"], "min")
         self.assertFalse(sm["pre_tilt_wrist_recheck"])
         self.assertEqual(sm["preferred_fixed_gap_mm"], 5.5)
-        self.assertTrue(sm["post_lift_verify"]["enabled"])
+        self.assertFalse(sm["post_lift_verify"]["enabled"])
         self.assertEqual(self.base_cfg["gripper_ticks"]["holding_max_tick_delta"], 1)
         self.assertAlmostEqual(self.base_cfg["gripper_ticks"]["holding_settle_s"], 0.15)
 
@@ -516,6 +516,14 @@ class PreTiltPlungeTest(unittest.TestCase):
                     median_yaw_diff_deg=1.0 if verify_ok else None,
                     median_confidence=0.88 if verify_ok else None,
                 )
+                cfg_enabled = {
+                    **self.base_cfg,
+                    "state_machine": {
+                        **self.base_cfg["state_machine"],
+                        "post_lift_verify": {**self.base_cfg["state_machine"]["post_lift_verify"], "enabled": True},
+                    },
+                }
+                arm.cfg = cfg_enabled
                 args = runner._arguments(["--pick-only", "--no-yolo-gate"])
                 with (patch.object(runner, "Gemini305Stream", return_value=gemini),
                       patch.object(runner, "WristCameraStream", return_value=wrist),
@@ -526,12 +534,12 @@ class PreTiltPlungeTest(unittest.TestCase):
                       patch.object(runner, "_verify_post_lift_grasp", return_value=report) as verify_mock,
                       redirect_stdout(io.StringIO())):
                     if verify_ok:
-                        rc = runner._run_live(self.base_cfg, self.kin, args)
+                        rc = runner._run_live(cfg_enabled, self.kin, args)
                         self.assertEqual(rc, 0)
                         arm.hold_current_pose.assert_not_called()
                     else:
                         with self.assertRaisesRegex(RuntimeError, "post-lift visual verification failed"):
-                            runner._run_live(self.base_cfg, self.kin, args)
+                            runner._run_live(cfg_enabled, self.kin, args)
                         # 视觉复核失败时，清理必须保夹爪目标冻结原地（不松爪防掉落）。
                         arm.hold_current_pose.assert_called_once_with(self.kin.bounds, preserve_gripper_goal=True)
                 gemini.resume_rgbd.assert_called_once()

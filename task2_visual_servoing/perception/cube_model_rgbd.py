@@ -991,7 +991,6 @@ def verify_post_lift_grasp_rgbd(
     min_lift_mm = float(limits.get("min_lift_height_mm", 20.0))
     max_offset_mm = float(limits.get("max_offset_mm", 15.0))
     max_tilt_deg = float(limits.get("max_tilt_diff_deg", 15.0))
-    max_yaw_deg = float(limits.get("max_yaw_diff_deg", 15.0))
     min_conf = float(limits.get("min_confidence", 0.35))
 
     gem = cfg["gemini305"]
@@ -1082,8 +1081,6 @@ def verify_post_lift_grasp_rgbd(
             reasons.append(f"carried offset {med_offset:.1f} mm > {max_offset_mm:g} mm")
         if med_tilt > max_tilt_deg:
             reasons.append(f"carried tilt diff {med_tilt:.1f} deg > {max_tilt_deg:g} deg")
-        if med_yaw > max_yaw_deg:
-            reasons.append(f"carried yaw diff {med_yaw:.1f} deg > {max_yaw_deg:g} deg")
 
     return PostLiftVerifyReport(
         passed=not reasons,
