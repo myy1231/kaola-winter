@@ -6,7 +6,7 @@ import numpy as np
 
 from ..config.loader import load_config
 from ..perception.cube_model_rgbd import detect_blue_cube_from_rgb, project_cube_silhouette
-from ..perception.gemini305_rgbd import build_workspace_roi_mask, guarded_shift_mm
+from ..perception.gemini305_rgbd import PartialCubeObservation, build_workspace_roi_mask, guarded_shift_mm
 
 
 class PickRGBGuardTest(unittest.TestCase):
@@ -31,10 +31,42 @@ class PickRGBGuardTest(unittest.TestCase):
         cv2.fillConvexPoly(bgr, np.rint(poly).astype(np.int32), (255, 0, 0))
         return bgr
 
-    def detect(self, bgr, mask=None):
+    def detect(self, bgr, mask=None, *, report_partial=False):
         return detect_blue_cube_from_rgb(
             bgr, self.K, self.dist, self.T, self.roi, self.hsv, self.table,
-            workspace_xy_mm=self.workspace, ignore_mask=mask)
+            workspace_xy_mm=self.workspace, ignore_mask=mask, report_partial=report_partial)
+
+    def test_partial_edge_observations_are_not_motion_estimates(self):
+        errors = []
+        for x, y in ((318., 140.5), (251., -20.), (285., 48.)):
+            xyz = np.array([x, y, self.table + 40.])
+            for yaw in range(0, 90, 15):
+                full = self.image(xyz, yaw)
+                a, b, w, h = cv2.boundingRect(full[:, :, 0])
+                contour = cv2.findContours(full[:, :, 0], cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0][0][:, 0]
+                for u, v in ((.25, 0), (.75, 0), (1, .25), (1, .75), (.25, 1), (.75, 1), (0, .25), (0, .75)):
+                    frame = full.copy()
+                    center = contour[np.argmin(np.linalg.norm(contour - [a+w*u, b+h*v], axis=1))]
+                    cv2.circle(frame, tuple(center), 12, (0, 0, 0), -1)
+                    result = self.detect(frame, report_partial=True)
+                    if isinstance(result, PartialCubeObservation):
+                        self.assertIsNone(self.detect(frame))
+                        self.assertLessEqual(result.edge_rmse_px, 2.)
+                        errors.append(np.linalg.norm(result.center_xyz_base_mm - xyz))
+        self.assertGreaterEqual(len(errors), 135)
+        self.assertLess(max(errors), 1.)
+
+    def test_partial_cannot_override_ambiguous_or_missing_support(self):
+        frame = self.image(self.xyz, 0.)
+        x, y, w, h = cv2.boundingRect(frame[:, :, 0])
+        cv2.circle(frame, (x+w, y+h//3), 12, (0, 0, 0), -1)
+        self.assertIsInstance(self.detect(frame, report_partial=True), PartialCubeObservation)
+        other = self.image(np.array([318., -30., self.xyz[2]]))
+        self.assertIsNone(self.detect(frame | other, report_partial=True))
+        self.assertIsNone(self.detect(frame, np.full_like(self.roi, 255), report_partial=True))
+        self.assertIsNone(self.detect(frame * 0, report_partial=True))
+        frame[y:y+3*h//4, x:x+w] = 0
+        self.assertIsNone(self.detect(frame, report_partial=True))
 
     def test_fixed_height_missing_depth_and_asymmetric_occlusion(self):
         bgr = self.image(self.xyz)

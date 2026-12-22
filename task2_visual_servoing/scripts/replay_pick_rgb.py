@@ -12,7 +12,8 @@ import numpy as np
 
 from ..config.loader import load_config
 from ..perception.cube_model_rgbd import detect_blue_cube_from_rgb, project_cube_silhouette
-from ..perception.gemini305_rgbd import build_workspace_roi_mask, detect_blue_cube_from_rgbd, guarded_shift_mm
+from ..perception.gemini305_rgbd import (PartialCubeObservation, build_workspace_roi_mask,
+                                         detect_blue_cube_from_rgbd, guarded_shift_mm)
 from .replay_bare_table import _archive
 
 
@@ -70,7 +71,41 @@ def _sweep(xy, masks, detect, camera, shape, top, edge, limit):
     return dict(xy_mm=xy, shifts=results)
 
 
-def replay(run: Path, *, compare_depth=False, mask_indices=(), positions=()) -> dict:
+def _observations(run: Path, detect) -> dict:
+    """跨悬停、跟踪和缓降按原图去重。移动目标不套用静止位移验收。"""
+    seen = set()
+    logged = full = recovered = 0
+    partial = []
+    with (run / "motion.jsonl").open() as source:
+        for row in map(json.loads, source):
+            if row["event"] not in ("pick_sample", "descent") or not row.get("gemini_npz"):
+                continue
+            path = run / "gemini" / Path(row["gemini_npz"]).name
+            if path in seen:
+                continue
+            seen.add(path)
+            with np.load(path, allow_pickle=False) as f:
+                stamp = float(f["timestamp_s"])
+                if stamp != row["gemini_frame_s"] or round(stamp * 1e9) != int(path.stem):
+                    raise ValueError(f"Frame timestamp mismatch in {path}")
+                cube = detect(f["bgr"], ignore_mask=f["robot_mask"], report_partial=True)
+            had_estimate = row.get("gemini_mm") is not None
+            logged += had_estimate
+            if isinstance(cube, PartialCubeObservation):
+                recovered += not had_estimate
+                partial.append(dict(sample_id=row["sample_id"], logged_full=had_estimate,
+                                    xyz_mm=cube.center_xyz_base_mm.round(3).tolist(),
+                                    edge_rmse_px=round(cube.edge_rmse_px, 3)))
+            elif cube is not None:
+                full += 1
+    if not seen:
+        raise ValueError(f"No recorded pick samples in {run}")
+    return dict(run=str(run), frames=len(seen), logged_full=logged, replay_full=full,
+                replay_partial=len(partial), partial_on_logged_misses=recovered,
+                replay_missing=len(seen)-full-len(partial), partial_observations=partial)
+
+
+def replay(run: Path, *, compare_depth=False, mask_indices=(), positions=(), observations=False) -> dict:
     cfg = load_config()
     gem = cfg["gemini305"]
     cal = gem["calibration"]
@@ -89,6 +124,10 @@ def replay(run: Path, *, compare_depth=False, mask_indices=(), positions=()) -> 
     common = dict(K=camera[0], dist=camera[1], T_base_ext=camera[2], roi_mask=roi, blue_hsv=gem["blue_hsv"],
                   workspace_xy_mm=cal["workspace_xy_mm"], cube_edge_mm=edge)
     detect = partial(detect_blue_cube_from_rgb, **common, table_z_mm=table)
+    if observations:
+        if compare_depth or mask_indices or positions:
+            raise ValueError("Observation replay cannot be combined with depth or static shift tests")
+        return _observations(run, detect)
     files = _frames(run)
     if any(i < 0 or i >= len(files) for i in mask_indices):
         raise ValueError(f"Mask index outside [0, {len(files) - 1}]")
@@ -126,6 +165,7 @@ def replay(run: Path, *, compare_depth=False, mask_indices=(), positions=()) -> 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
+    parser.add_argument("--observations", action="store_true", help="按原图对比全程常规定位与仅供观察的遮挡定位")
     parser.add_argument("--compare-depth", action="store_true", help="另行复算已校正的历史 RGB-D")
     parser.add_argument("--mask-indices", nargs="+", type=int, default=[], help="按去重帧索引选遮罩，开启合成对照")
     parser.add_argument("--xy", nargs=2, type=float, action="append", help="合成锚点，base 系 mm，可重复指定")
@@ -133,8 +173,13 @@ def main(argv=None):
     if args.xy and not args.mask_indices:
         parser.error("--xy requires --mask-indices")
     cv2.setNumThreads(1)
-    report = replay(args.run, compare_depth=args.compare_depth, mask_indices=args.mask_indices, positions=args.xy)
+    if args.observations and (args.compare_depth or args.mask_indices):
+        parser.error("--observations cannot be combined with depth or static shift tests")
+    report = replay(args.run, compare_depth=args.compare_depth, mask_indices=args.mask_indices, positions=args.xy,
+                    observations=args.observations)
     print(json.dumps(report, ensure_ascii=False, allow_nan=False, indent=2))
+    if args.observations:
+        return 0
     failed = report["static_within_limit"] != report["frames"]
     for sweep in report.get("sweeps", []):
         for row in sweep["shifts"]:

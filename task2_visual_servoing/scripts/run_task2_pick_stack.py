@@ -505,6 +505,8 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
     timing = {}
     frames = getattr(live, "wrist_frames", None)
     external_frames = getattr(live, "gemini_frames", None)
+    # 即使不存原图也取同帧的遮挡诊断。兼容仅提供 get_latest_cube 的离线输入。
+    paired_detection = external_frames is not None or hasattr(type(gemini), "get_latest_detection")
     observe_samples = getattr(live.args, "observe_samples", None)
     compare = getattr(live.args, "compare_frames", False)
     log = getattr(live, "motion_log", None)
@@ -535,10 +537,11 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
         _, qdot = _sample_q(history, now)
         recording = frames is not None and (not compare or observe_samples // 4 < sample_id <= 3 * observe_samples // 4)
         detection = None
-        if external_frames is not None:
+        if paired_detection:
             ext, detection = gemini.get_latest_detection()
         else:
             ext = gemini.get_latest_cube()
+        partial_cube = getattr(detection, "partial_cube", None)
         top = machine.z_top_mm if machine.z_top_mm is not None else (
             ext.top_z_base_mm if ext is not None else None)
         gate_ms = None
@@ -577,11 +580,16 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 stamp = frame.timestamp_s - cfg["wrist_tracker"]["capture_latency_s"]
                 q_image, dq_image = _sample_q(history, stamp)
             raw = frames.submit(frame) if recording and frame is not None else None
-            paired = external_frames.submit(detection) if recording and detection is not None else None
+            paired = (external_frames.submit(detection)
+                      if recording and external_frames is not None and detection is not None else None)
             timing = {
                 "tracking_top_z_mm": top,
                 "gemini_frame_s": None if detection is None else detection.timestamp_s,
-                "gemini_npz": paired, "gemini_queue_full": recording and detection is not None and paired is None,
+                "gemini_npz": paired, "gemini_queue_full": (recording and external_frames is not None
+                                                            and detection is not None and paired is None),
+                "gemini_partial_mm": (None if partial_cube is None else
+                                      partial_cube.center_xyz_base_mm.round(3).tolist()),
+                "gemini_partial_rmse_px": None if partial_cube is None else round(partial_cube.edge_rmse_px, 3),
                 "sample_id": sample_id, "read_start_s": before, "read_end_s": now,
                 "joint_s": history[-1][0], "joint_deg": pose[:5].tolist(),
                 "history_start_s": history[0][0], "frame_seq": getattr(frame, "seq", None),
@@ -598,8 +606,12 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 log({"event": "pick_guard", "phase": "M2.1", **timing})
         overlay_start = perf_counter()
         if show and frame is not None and (live.args.show or live.args.save_overlay):
+            label = machine.state.name
+            if partial_cube is not None:
+                x, y = partial_cube.center_xyz_base_mm[:2]
+                label += f"  Gemini partial XY=({x:.1f},{y:.1f}) mm"
             render = partial(_annotated_overlay, frame.bgr, frame.fps, kin, pose[:5].copy(), top, obs,
-                             machine.state.name)
+                             label)
             live.overlay(render() if live.args.show else render, "M2.1 Wrist")
         if log is not None and show:
             timing["stage_ms"] = {

@@ -49,6 +49,16 @@ def guarded_shift_mm(cube: ExternalCubeEstimate, anchor: np.ndarray) -> float:
 
 
 @dataclass(frozen=True)
+class PartialCubeObservation:
+    """单帧遮挡定位，仅供诊断。与可用于运动的 ExternalCubeEstimate 分离。"""
+
+    center_xyz_base_mm: np.ndarray
+    yaw_deg: float
+    edge_rmse_px: float
+    visible_edge_fraction: float
+
+
+@dataclass(frozen=True)
 class DetectionFrame:
     """M2.1 检测实际使用的不可改写数组引用。未检出时也保留原帧。"""
 
@@ -56,6 +66,7 @@ class DetectionFrame:
     depth_mm: np.ndarray | None
     robot_mask: np.ndarray
     timestamp_s: float
+    partial_cube: PartialCubeObservation | None = None
 
 
 @dataclass(frozen=True)
@@ -1048,6 +1059,7 @@ class Gemini305Stream:
                         if generation == self._exclusion_generation:
                             self._latest = self._detection_frame = None
                     continue
+                partial_cube = None
                 if self._rgb_table_z_mm is not None:
                     # 起动和退订期间没有张爪遮罩，禁止无掩膜检测或沿用历史帧。
                     if robot_mask is None:
@@ -1056,7 +1068,9 @@ class Gemini305Stream:
                     cube = detect_blue_cube_from_rgb(
                         rgb, self.K, self.dist, self.T_base_ext, self.roi, self.cfg["blue_hsv"],
                         self._rgb_table_z_mm, workspace_xy_mm=self.calibration["workspace_xy_mm"],
-                        ignore_mask=robot_mask, cube_edge_mm=self.cfg["cube_edge_mm"])
+                        ignore_mask=robot_mask, cube_edge_mm=self.cfg["cube_edge_mm"], report_partial=True)
+                    if isinstance(cube, PartialCubeObservation):
+                        partial_cube, cube = cube, None
                 else:
                     cube = detect_blue_cube_from_rgbd(
                         rgb, depth, self.K, self.dist, self.T_base_ext, self.roi,
@@ -1072,7 +1086,7 @@ class Gemini305Stream:
                     if generation != self._exclusion_generation or timestamp < self._pose_epoch_s:
                         continue
                     if robot_mask is not None:
-                        self._detection_frame = DetectionFrame(rgb, depth, robot_mask, timestamp)
+                        self._detection_frame = DetectionFrame(rgb, depth, robot_mask, timestamp, partial_cube)
                     if cube is not None:
                         self._latest = replace(cube, timestamp_s=timestamp)
                     elif self._exclusion_kin is not None:

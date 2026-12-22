@@ -2,6 +2,8 @@
 
 ## 当前摘要与记录导航
 
+- **12 月 22 日 [Gemini 遮挡定位](#partial-edges)**　新增仅供观察的坐标与边缘误差，19:30 实录按原图去重共 1 张常规、26 张遮挡。离线通过，待实机核对显示与停等。
+
 - **12 月 22 日两段预调角、F6 停稳与抬升视觉复核日志**　[新增事件与字段](#pre-tilt-plunge-v2)。`pick_plunge` 新增 `plunge_mode` 与 `pre_tilt_z_mm`；新增 `pick_pre_tilt_done`、`pick_pre_tilt_recheck` 与 `pick_post_lift_verify` 事件；`grip_sample` 新增 `tick_delta`、`settled`、`post_goal_s`（旧日志可缺省）。`T_tool_cam` 重标暂缓为重点待修对象，保持暂停实抓。
 - **12 月 21 日晚双相机诊断与 3D 拟合**　[3D 拟合耗时与双机一致性日志](#wrist-calib-3dfit)。`WristBlueTracker` 开启 `fit_3d_cube=true`，6 份实录流式耗时中位 `1.27 ms`（P95 `2.11 ms`）；`pick_decision` 与 `pick_plunge` 新增 `dual_camera_xy_diff_mm`、`dual_camera_delta_xy_mm`、`dual_camera_tool_delta_xy_mm`，超 `2.5 mm` 拒绝进入下探。
 - **19:12 接触停机**　[只读、悬停、俯角与下探实录](#field-1221)。固定指碰块，疑似顶棱。实机采用预抓下限 20°，指定 18° 后仅作离线验证。下探越界新增停止事件与冻结回读标志。[静止入爪日志](#static-entry)区分计划让位和实测跟随误差。
@@ -20,6 +22,7 @@
 
 | 锚点 / 章节 | 涵盖内容 |
 | --- | --- |
+| [Gemini 遮挡定位](#partial-edges) | 原图时间、常规与遮挡坐标、移动目标回放 |
 | [两段预调角、F6 停稳与抬升复核日志](#pre-tilt-plunge-v2) | `pick_pre_tilt_done`、`grip_sample` 停稳字段与 `pick_post_lift_verify` 报告字段 |
 | [3D 拟合与双机一致日志](#wrist-calib-3dfit) | 腕部 3D 轮廓拟合耗时、H1 回归与 `dual_camera_*` 新增日志字段 |
 | [静止入爪日志](#static-entry) | 估算指尖余量、实测俯角、横移与持物起升对照 |
@@ -43,6 +46,14 @@
 | [`#p0-review`](#p0-review) / [`#p0-fixes`](#p0-fixes) | `452a3df` 默认启用复核、冻结双层防护与三项边界修复回归 |
 
 ---
+
+<a id="partial-edges"></a>
+
+## 2026-12-22 Gemini 遮挡定位与原图去重
+
+`pick_sample`、`descent` 和 `pick_guard` 的 `gemini_partial_mm` 表示同拍遮挡定位的基座系顶面 XYZ（mm），`gemini_partial_rmse_px` 是可见边缘拟合误差（px）。时间沿用 `gemini_frame_s`（单调时钟秒），不存图也可记录。没有遮挡定位时两字段为空，旧日志可缺省。只有遮挡定位时 `gemini_mm`、`gemini_s` 为空，不得将其补成常规观测或续期。缺帧时不保留遮挡位置。
+
+用 `python -m task2_visual_servoing.scripts.replay_pick_rgb <运行目录> --observations` 对保存原图的 `pick_sample`、`descent` 去重，比较日志常规定位与当前常规、遮挡及缺失数。无静止移位验收，不能和深度或移位扫描选项同用。[19:30 实录与限制](Task2视觉伺服与深度感知规划.md#partial-edges)。
 
 <a id="hover-xy-trial"></a>
 

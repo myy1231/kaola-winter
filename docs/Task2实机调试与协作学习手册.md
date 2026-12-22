@@ -4,7 +4,7 @@
 > **编写原则**：与即将开展的真机调试、参数微调、异常排障强相关的内容**结合当前代码逐层讲透**；纯数学推导和外围理论**只讲工程直觉并附优质外部链接**。  
 > **适用代码基线**：独立目录 [task2_visual_servoing/](../task2_visual_servoing/)（不改动 Task 1 的 `src/` 与 `config/local.json`）及 2026-12-11 重固机位封板标定 [gemini305_calibration.json](../task2_visual_servoing/config/gemini305_calibration.json)。
 >
-> **12 月 22 日 [初始悬停等待](#acquire-wait)**　首次缺测后原地等，重获清零，连续缺测 7 s 中止。19:30 离线回放通过，待受监护复测。
+> **12 月 22 日 [初始悬停等待](#acquire-wait)**　遮挡坐标仅作观察，常规定位连续缺测 7 s 中止，重获清零。19:30 离线回放通过，待受监护复测。
 >
 > **12 月 22 日晚统一无限制初始化与首抓实测**　新多源外参首抓 `run-20261222-175539-gVWZyi` 一次通过（固定指净空 `6.80/6.22 mm`，F6 停稳 `1816 / load=108`，抬升视觉复核 `3/3` 通过；极端 `F5=-68.5°` 双机差 `2.482 mm`、抬升倾角差 `12.77°` 待多角度复测）。现已在全部 Task 2 真机入口统一落地无限制初始化（见[`#observation-1`](#observation-1)）：非持物流程（`pick`、完整流程、手眼/时延标定）启动时默认先原地平滑张开夹爪至 `open_tick=2150`，再平滑回观察位 1 `home_deg`，不再报 `Observation 1 requires an empty open gripper`，并新增独立命令 `scripts/task2-so101 init` / `scripts/task2-so101-save init`（以及 `--save-frames` 作为 `--sync-frames` 别名）；持物 `stack` 与只读 `check`/`observe` 跳过初始化。
 >
@@ -41,7 +41,7 @@
 ## 目录
 
 - [第 0 章：全局地图与四步渐进式真机开跑](#第-0-章全局地图与四步渐进式真机开跑)
-  - [初始悬停连续缺测与复测](#acquire-wait)
+  - [初始悬停、遮挡定位与连续缺测复测](#acquire-wait)
   - [两段式预调角直插（变体 2）、F6 停稳防空抓与抬升视觉复核](#pre-tilt-plunge-v2)
   - [多源手眼重标落地与任务导向验收](Task2视觉伺服与深度感知规划.md#handeye-multisource-apply) · [手眼验收决策与四组对照](Task2视觉伺服与深度感知规划.md#handeye-task-criteria)
   - [低位 338 交接](Task2低位手眼补采交接.md) · [小棋盘](low338-10mm-A4.pdf) · [补采结果](Task2视觉伺服与深度感知规划.md#low338-combined) · [独立复核](Task2视觉伺服与深度感知规划.md#low338-review) · [双指实测](Task2视觉伺服与深度感知规划.md#jaw-opening)
@@ -102,6 +102,8 @@ flowchart TD
 ### 12 月 22 日初始悬停连续缺测
 
 正常抓取的 `ACQUIRE_HOVER` 只累计连续缺少有效 Gemini 定位的时间。短缺测先 HOLD，恢复后重新规划，达到 7 s 中止。运动时长仍计入 75 s 整轮限时。单帧最长 250 ms。受监护复测须清空机械臂运动范围，人员远离夹爪，用远端遮片短时遮挡外置视野。确认缺测停住、恢复后重规划，另测持续遮挡 7 s 中止。详见[实录与离线对照](Task2视觉伺服与深度感知规划.md#hover-hand-193056)。
+
+画面出现 `Gemini partial XY` 时仅表示根据剩余可见边估出了位置。[遮挡定位](Task2腕部时序与缓降对照.md#partial-edges)不会重置初始悬停等待。先在只读 `observe` 用遮片核对局部缺口、撤走遮片后的常规定位及全遮挡无定位。凹口检测不能用作人手保护，尤其静止缓降和下探允许外置只检查取流。不得用手在运动路径中测试。
 
 <a id="pre-tilt-plunge-v2"></a>
 

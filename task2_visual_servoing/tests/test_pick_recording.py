@@ -11,7 +11,8 @@ import numpy as np
 from ..scripts import run_task2_pick_stack as runner
 from ..scripts.check_pick_recording import audit
 from ..core.wrist_stream import WristFrame
-from ..perception.gemini305_rgbd import DetectionFrame, Gemini305Stream
+from ..perception.gemini305_rgbd import DetectionFrame, Gemini305Stream, PartialCubeObservation
+from ..scripts.replay_pick_rgb import _observations
 
 
 class RecordingTests(unittest.TestCase):
@@ -23,7 +24,7 @@ class RecordingTests(unittest.TestCase):
         self.root = Path(folder.name)
         self.log = self.root / "motion.jsonl"
 
-    def observe(self, failure=False, compare=False):
+    def observe(self, failure=False, compare=False, partial=None):
         args = runner._arguments(["--pick-only", "--observe-samples", "8" if compare else "2", "--no-yolo-gate",
                                   "--compare-frames" if compare else "--sync-frames", "--motion-log", str(self.log)])
         arm = Mock()
@@ -40,7 +41,7 @@ class RecordingTests(unittest.TestCase):
                                              [WristFrame(bgr, now - 0.01 + i * 0.001, i, 30.) for i in range(8)])
         gemini = Mock()
         gemini.plane_report = Mock(passed=True, offset_error_mm=.9)
-        frame = DetectionFrame(bgr, None, bgr[:, :, 0], now)
+        frame = DetectionFrame(bgr, None, bgr[:, :, 0], now, partial)
         gemini.get_latest_detection.return_value = (None, frame)
         with (patch.object(runner, "Gemini305Stream", return_value=gemini),
               patch.object(runner, "WristCameraStream", return_value=wrist),
@@ -96,6 +97,20 @@ class RecordingTests(unittest.TestCase):
         rows[0]["gemini_mode"] = "rgb"
         self.save(rows)
         self.assertFalse(audit(self.root)["paired"])
+
+    def test_partial_observation_is_recorded_and_replayed_once(self):
+        partial = PartialCubeObservation(np.array([230., 0., 36.7]), 5., .8, .75)
+        rows = self.observe(partial=partial)
+        for row in (r for r in rows if r["event"] == "pick_sample"):
+            self.assertIsNone(row["gemini_mm"])
+            self.assertIsNone(row["gemini_s"])
+            self.assertEqual(row["gemini_partial_mm"], [230., 0., 36.7])
+            self.assertEqual(row["gemini_partial_rmse_px"], .8)
+        report = _observations(self.root, Mock(return_value=partial))
+        self.assertEqual(report["frames"], 1)
+        self.assertEqual(report["partial_on_logged_misses"], 1)
+        self.assertEqual(report["replay_full"], 0)
+        self.assertTrue(audit(self.root)["paired"])
 
     def test_observe_failure_never_brakes_or_commands(self):
         self.assertEqual(self.observe(True)[-1]["event"], "error")

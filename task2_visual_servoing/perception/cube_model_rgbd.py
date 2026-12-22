@@ -13,7 +13,8 @@ from scipy.optimize import minimize
 from scipy.spatial.transform import Rotation
 
 from ..core.kinematics import SO101Kinematics, wrap_angle_90
-from .gemini305_rgbd import ExternalCubeEstimate, _backproject, color_mask, project_robot_exclusion_mask
+from .gemini305_rgbd import (ExternalCubeEstimate, PartialCubeObservation, _backproject,
+                             color_mask, project_robot_exclusion_mask)
 
 
 @dataclass(frozen=True)
@@ -484,12 +485,50 @@ def fit_pick_patch(component: np.ndarray, unknown: np.ndarray, bbox: tuple[int, 
                             rotation_base_cube=rotation, surface_residual_median_mm=residual)
 
 
+def _occluded_edge(contour: np.ndarray, mask: np.ndarray, unknown: np.ndarray,
+                   bbox: tuple[int, int, int, int]) -> np.ndarray | None:
+    """立方体投影应为凸形。只屏蔽单个明显凹口及其朝外的缺色区域，保留所有实测蓝色。"""
+    if len(contour) < 4:
+        return None
+    hull = cv2.convexHull(contour, returnPoints=False)
+    # 自接触的像素轮廓可能使凸包索引非单调，不能交给 convexityDefects。
+    if np.count_nonzero(np.diff(hull[:, 0], append=hull[0, 0]) > 0) not in (1, len(hull)-1):
+        return None
+    defects = cv2.convexityDefects(contour, hull)
+    if defects is None:
+        return None
+    _, _, w, h = bbox
+    # OpenCV 深度以 1/256 px 表示。排除锯齿和机器人/ROI 已解释的裁边。
+    deep = defects[:, 0][defects[:, 0, 3] >= 256 * max(3., .05 * min(w, h))]
+    if len(deep) != 1:
+        return None
+    start, end, far, _ = deep[0]
+    arc = contour[start:end+1] if start < end else np.concatenate((contour[start:], contour[:end+1]))
+    if cv2.contourArea(arc) < .015 * cv2.contourArea(contour):
+        return None  # 低照度下侧面漏色的细缝不足以判定为外来遮挡。
+    x, y = contour[far, 0]
+    if unknown[max(0, y-2):y+3, max(0, x-2):x+3].any():
+        return None
+    p, q = contour[[start, end], 0]
+    dx, dy = q - p
+    normal = np.array([dy, -dx], dtype=float)
+    if normal @ (contour[far, 0] - p) > 0:
+        normal = -normal
+    normal *= max(w, h) / np.linalg.norm(normal)
+    polygon = np.vstack((arc[:, 0], np.rint([q + normal, p + normal]).astype(np.int32)))
+    hidden = np.zeros_like(mask)
+    cv2.fillPoly(hidden, [polygon], 1)
+    hidden = cv2.dilate(hidden, np.ones((7, 7), np.uint8))
+    return unknown | ((hidden != 0) & (mask == 0))
+
+
 def detect_blue_cube_from_rgb(rgb_bgr: np.ndarray, K: np.ndarray, dist: np.ndarray,
                               T_base_ext: np.ndarray, roi_mask: np.ndarray, blue_hsv: list,
                               table_z_mm: float, *, workspace_xy_mm: np.ndarray | None = None,
                               ignore_mask: np.ndarray | None = None,
-                              cube_edge_mm: float = 40.) -> ExternalCubeEstimate | None:
-    """M2.1 单帧平放蓝块。Z 来自启动桌面，XY 与偏航只由本帧未遮挡轮廓确定。"""
+                              cube_edge_mm: float = 40., report_partial: bool = False,
+                              ) -> ExternalCubeEstimate | PartialCubeObservation | None:
+    """M2.1 单帧平放蓝块。局部凹口仅在显式请求时返回独立的遮挡观测，禁止用于运动。"""
     if (rgb_bgr.shape != (*roi_mask.shape, 3) or roi_mask.ndim != 2
             or (ignore_mask is not None and ignore_mask.shape != roi_mask.shape)):
         raise ValueError("Gemini RGB, workspace and robot mask sizes disagree")
@@ -535,7 +574,11 @@ def detect_blue_cube_from_rgb(rgb_bgr: np.ndarray, K: np.ndarray, dist: np.ndarr
             continue
         seed = origin + distance * ray
         seed[2] = table_z_mm + cube_edge_mm
-        fit = fit_pick_patch(component, unknown, bbox, seed, None, K, dist, T_base_ext, cube_edge_mm)
+        occluded = _occluded_edge(contour, mask, unknown, bbox)
+        if occluded is not None and (not report_partial or len(candidates) != 1):
+            return None
+        ignored = unknown if occluded is None else occluded
+        fit = fit_pick_patch(component, ignored, bbox, seed, None, K, dist, T_base_ext, cube_edge_mm)
         if fit is None or not _in_workspace(fit.center_xyz_base_mm[None, :2], workspace_xy_mm)[0]:
             if not touches_robot:
                 unattached_non_cube_areas.append(area)
@@ -554,10 +597,16 @@ def detect_blue_cube_from_rgb(rgb_bgr: np.ndarray, K: np.ndarray, dist: np.ndarr
                 unattached_non_cube_areas.append(area)
             continue
         cv2.fillConvexPoly(face, np.rint(poly).astype(np.int32), 1)
-        if np.count_nonzero(face & mask) < .76 * max(1, np.count_nonzero(face & ~unknown)):
+        if np.count_nonzero(face & mask) < .76 * max(1, np.count_nonzero(face & ~ignored)):
             if not touches_robot:
                 unattached_non_cube_areas.append(area)
             continue
+        if occluded is not None:
+            # 观察缺口不能成为任意删边的理由。另按完整投影面积和周长检查支持度。
+            if (fit.visible_edge_fraction < .55 or fit.iou < .85
+                    or np.count_nonzero(face & mask) < .65 * np.count_nonzero(face)):
+                return None
+            return PartialCubeObservation(xyz, fit.yaw_deg, fit.edge_rmse_px, fit.visible_edge_fraction)
         # 锚点、当前帧各预留横纵半像素的量化误差。用局部投影最不敏感方向换算为
         # mm，交给守卫加在位移上。此余量不涵盖标定偏差、误分割或物块离桌。
         center = xyz - np.array([0., 0., cube_edge_mm/2])
