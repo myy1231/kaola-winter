@@ -798,11 +798,14 @@ class M21StateMachine:
             self.z_top_mm = (ext.top_z_base_mm if self.z_top_mm is None
                              else self.z_top_mm + min(1.0, dt / 0.15) * (ext.top_z_base_mm - self.z_top_mm))
         if self.state == State.ACQUIRE_HOVER:
-            # 固定桌面高度不能触发无外置观测的搜索运动。
+            # 平滑运动阻塞 step。只从首个缺测决策计时，重获有效目标后清零。
             if self.z_top_mm is None or (self.fixed_z is not None and self.require_external and ext is None):
-                if not self.track_only and now - self._entered > cfg["recovery_timeout_s"]:
+                if self._lost_since is None:
+                    self._lost_since = now
+                if not self.track_only and now - self._lost_since >= cfg["recovery_timeout_s"]:
                     return self._abort(now, "No fresh Gemini cube estimate for acquisition")
                 return StateAction(ActionType.HOLD, reason="Waiting for Gemini cube")
+            self._lost_since = None
             if ext is not None or obs is not None:
                 center = ext.center_xyz_base_mm if ext is not None else obs.center_base_mm
                 source = "external" if ext is not None else "wrist"

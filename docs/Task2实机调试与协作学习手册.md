@@ -4,6 +4,8 @@
 > **编写原则**：与即将开展的真机调试、参数微调、异常排障强相关的内容**结合当前代码逐层讲透**；纯数学推导和外围理论**只讲工程直觉并附优质外部链接**。  
 > **适用代码基线**：独立目录 [task2_visual_servoing/](../task2_visual_servoing/)（不改动 Task 1 的 `src/` 与 `config/local.json`）及 2026-12-11 重固机位封板标定 [gemini305_calibration.json](../task2_visual_servoing/config/gemini305_calibration.json)。
 >
+> **12 月 22 日 [初始悬停等待](#acquire-wait)**　首次缺测后原地等，重获清零，连续缺测 7 s 中止。19:30 离线回放通过，待受监护复测。
+>
 > **12 月 22 日晚统一无限制初始化与首抓实测**　新多源外参首抓 `run-20261222-175539-gVWZyi` 一次通过（固定指净空 `6.80/6.22 mm`，F6 停稳 `1816 / load=108`，抬升视觉复核 `3/3` 通过；极端 `F5=-68.5°` 双机差 `2.482 mm`、抬升倾角差 `12.77°` 待多角度复测）。现已在全部 Task 2 真机入口统一落地无限制初始化（见[`#observation-1`](#observation-1)）：非持物流程（`pick`、完整流程、手眼/时延标定）启动时默认先原地平滑张开夹爪至 `open_tick=2150`，再平滑回观察位 1 `home_deg`，不再报 `Observation 1 requires an empty open gripper`，并新增独立命令 `scripts/task2-so101 init` / `scripts/task2-so101-save init`（以及 `--save-frames` 作为 `--sync-frames` 别名）；持物 `stack` 与只读 `check`/`observe` 跳过初始化。
 >
 > **12 月 22 日多源手眼重标落地（离线全过，待受监护实测）**　已完成[多源联合手眼重标与任务导向验收升级](Task2视觉伺服与深度感知规划.md#handeye-multisource-apply)（`solve-multisource` 融合 16:46 零 FK 双指原始网格 + 高/低位 45 姿棋盘，不强制 PCB X；`verify` 升级为 `task_oriented_v2`，8 组跨 `F5` `74.8°` 蓝块最大中位 `1.99 mm`、最大单帧 `2.13 mm`、固定指法向 `[-1.79, +0.38] mm`，PCB X 与旧凸包照片降为诊断），三门全过并已原子写回 Task 2 `wrist_camera.json`（`t=[-10.530, 70.016, -95.992] mm`，旧配置已备份，Task 1 与 `task2.json` 护栏不变）。离线 378/378 单测、两种 `--dry-run`、IBVS `4/4`、P2 近中区 `48/48` 及 6 组实录对抗回放 `6/6` 零碰块全通，并经 1 轮 Codex（`gpt-6.3-astra high`）独立审查修复边界漏洞。保持 `pre_tilt_wrist_recheck=false` 与 `2.5 mm` 双机门卫，可按 `check → pick --track-only → pick --pick-only` 顺序进入受监护实测。
@@ -39,6 +41,7 @@
 ## 目录
 
 - [第 0 章：全局地图与四步渐进式真机开跑](#第-0-章全局地图与四步渐进式真机开跑)
+  - [初始悬停连续缺测与复测](#acquire-wait)
   - [两段式预调角直插（变体 2）、F6 停稳防空抓与抬升视觉复核](#pre-tilt-plunge-v2)
   - [多源手眼重标落地与任务导向验收](Task2视觉伺服与深度感知规划.md#handeye-multisource-apply) · [手眼验收决策与四组对照](Task2视觉伺服与深度感知规划.md#handeye-task-criteria)
   - [低位 338 交接](Task2低位手眼补采交接.md) · [小棋盘](low338-10mm-A4.pdf) · [补采结果](Task2视觉伺服与深度感知规划.md#low338-combined) · [独立复核](Task2视觉伺服与深度感知规划.md#low338-review) · [双指实测](Task2视觉伺服与深度感知规划.md#jaw-opening)
@@ -93,6 +96,12 @@ flowchart TD
 ### 0.2 四步渐进式真机开跑（强烈建议按顺序过关）
 
 先验证桌面蓝块单抓，再联动叠放。**所有实机联调统一使用已加固的主入口 [run_task2_pick_stack.py](../task2_visual_servoing/scripts/run_task2_pick_stack.py)**（内含启动模式校验门控、写前观测时效保护、目标驱动平滑轨迹断流取消与量化限速）；原独立脚本 [run_m21_ibvs_pick.py](../task2_visual_servoing/scripts/run_m21_ibvs_pick.py) 冻结保留作历史 M2.1 归档基线，不再用于实机联调（其 `--no-gemini --fixed-top-z-mm` 仅作离线/归档对照）。
+
+<a id="acquire-wait"></a>
+
+### 12 月 22 日初始悬停连续缺测
+
+正常抓取的 `ACQUIRE_HOVER` 只累计连续缺少有效 Gemini 定位的时间。短缺测先 HOLD，恢复后重新规划，达到 7 s 中止。运动时长仍计入 75 s 整轮限时。单帧最长 250 ms。受监护复测须清空机械臂运动范围，人员远离夹爪，用远端遮片短时遮挡外置视野。确认缺测停住、恢复后重规划，另测持续遮挡 7 s 中止。详见[实录与离线对照](Task2视觉伺服与深度感知规划.md#hover-hand-193056)。
 
 <a id="pre-tilt-plunge-v2"></a>
 
@@ -655,7 +664,7 @@ STS3215 是位置控制舵机，没有力矩前馈环，靠自身 PID 扛重力�
 | 6 | **绿黄重合，但下探闭爪总偏固定指/活动指一侧** | 侧前方手机慢动作视频 | ① 下探前就偏：`open_tcp_offset_delta_mm` 或 `T_tool_cam`；② 闭爪后被推偏：夹爪推距正常但初始偏置不够 | 微调 `open_tcp_offset_delta_mm[0]`（1 mm 步进） |
 | 7 | **下探浅了/深了（差 3–8 mm）** | 核对本轮 `pick_table` 与实际桌面、边长 | ① Gemini 深度塌陷（查纹理/曝光）；② `grasp_depth_mm` 需微调；③ `F2/F3` 下行重力静差 | 先跑只读工具 `check_green_cube_rgbd --save ...` 对比测高与卡尺实测值，立刻分清是深度问题还是机械问题 |
 | 8 | **启动就报 `bare-table self-check failed`** | 终端打印的 `normal_error_deg` / `offset_error_mm` | ① 桌面上放了大物体挡住采样点；② 支架碰歪了；③ 桌面反光严重 | 清空工作区后用 [`task2-so101-save check --plane-only`](#table-only) 复测。若持续超限，停止运动测试，用棋盘格复核机位，必要时重标 |
-| 9 | **Gemini 报 `No fresh Gemini cube estimate` 或 `Initial hover` 反复取消** | 确认蓝块在 `workspace_xy_mm` 内且未被夹爪完全遮埋 | 冷光灯偏暗、`S >= 165` 切太狠、无纹理导致深度有效率 `< 30%`，或张爪下探/悬停时遮挡过重触发歧义保护/位姿超时 | 拍一帧 Gemini RGB+Depth 诊断图看掩膜和有效深度率；若在 `Initial hover` 阶段发生，检查 `robot_mask_dilate_px`（默认 `4`）与 `max_cube_top_z_mm`（默认 `115 mm`） |
+| 9 | **Gemini 报 `No fresh Gemini cube estimate` 或 `Initial hover` 反复取消** | 核对[初始悬停等待](#acquire-wait)与目标可见度 | 移块遮角、目标偏移、光照或外置缺帧 | 运动期为单 RGB。比对 `gemini_frame_s`、`gemini_mm` 与同拍原图，分清无帧和有帧无定位，检查工作区及机器人遮罩 |
 | 10 | **抓起后报 `holding False` 或抬升中途停下** | 终端 `Gripper tick ..., load ...` | `tick` 掉出 `[1804, 1830]`（滑脱/偏夹咬边角）或 `load < 35` | 核对实测读数：若抓稳了但 tick 略偏，微调 `holding_tick_range` |
 | 11 | **M2.2 一直卡在 `LOCK_GREEN_TARGET` 或绿块线框飘** | 跑 `check_green_cube_rgbd` 看掩膜与高度 | 绿块反光/曝光偏暗、`green_hsv` 边缘偏青或无铅笔纹理导致深度空洞 | 先复查表面铅笔涂痕与室内冷光；根据 `check_green_cube_rgbd` 实测 HSV 微调 `green_hsv` / `green_min_saturation` |
 | 12 | **M2.2 画面无人却频繁报 `HAND` 或 `DEPTH UNKNOWN` 暂停/回抬** | M2.2 Overlay 灰色 FK 掩膜与 HUD 文字 | ① `DEPTH UNKNOWN`：工作区某处桌面/反光造成大片 0 深度空洞；② `HAND`：夹爪/手臂投影略超出 FK 掩膜边缘 | 核对工作区是否清洁无反光物、检查裸桌机位有无平移；使用 `check_green_cube_rgbd --save ...` 检查深度有效率与 ROI（实机所有 M2.2 运动模式均强制开启深度防侵入守卫，禁止关闭） |

@@ -1054,6 +1054,36 @@ class M21Test(unittest.TestCase):
             self.assertEqual(action.kind, ActionType.STREAM_JOINTS)
         self.assertEqual(machine.state, State.IBVS_TRACK)
 
+    def test_initial_hover_times_only_consecutive_missing_estimates(self):
+        machine = M21StateMachine(self.cfg, self.kin, StackedIBVSController(self.cfg, self.kin),
+                                  fixed_top_z_mm=40., require_external=True)
+        q = self.pose()
+        cube = ExternalCubeEstimate(np.array([230., -20., 40.]), 40., 1500, None, .95,
+                                    (0, 0, 40, 40), yaw_deg=0., shift_margin_mm=1.)
+
+        def step(now, ext=None):
+            return machine.step(now, q, np.zeros(5), None, ext)
+
+        # 19:30 实录相对决策时刻。两次平滑运动中断都不能耗尽下一次等待预算。
+        self.assertEqual(step(0.).kind, ActionType.HOLD)
+        for start, stop, missing in ((.03, 5.20, 5.27), (6.30, 8.89, 8.91)):
+            move = step(start, replace(cube, timestamp_s=start))
+            self.assertEqual(move.kind, ActionType.SMOOTH_MOVE)
+            machine.complete_action(stop, move, False, interrupted=True)
+            self.assertEqual(step(missing).kind, ActionType.HOLD)
+        self.assertEqual(step(15.8, replace(cube, timestamp_s=8.9)).kind, ActionType.HOLD)
+        self.assertEqual(step(15.9, replace(cube, timestamp_s=15.9, confidence=.1)).kind, ActionType.HOLD)
+        self.assertEqual(step(15.92).kind, ActionType.ABORT)
+        self.assertIn("No fresh Gemini", machine._abort_reason)
+
+    def test_initial_hover_still_has_overall_timeout(self):
+        machine = M21StateMachine(self.cfg, self.kin, StackedIBVSController(self.cfg, self.kin),
+                                  fixed_top_z_mm=40., require_external=True)
+        q = self.pose()
+        self.assertEqual(machine.step(0., q, np.zeros(5), None, None).kind, ActionType.HOLD)
+        action = machine.step(machine.cfg["timeout_s"] + .1, q, np.zeros(5), None, None)
+        self.assertEqual(action.reason, "M2.1 timed out")
+
     def test_descent_rejects_invalid_velocity_even_with_zero_speed(self):
         controller = StackedIBVSController(self.cfg, self.kin)
         machine = M21StateMachine(self.cfg, self.kin, controller)
