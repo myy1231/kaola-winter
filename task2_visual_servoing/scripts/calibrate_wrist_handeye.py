@@ -746,6 +746,86 @@ def _warmup_wrist(stream: WristCameraStream, frames: int = 5) -> np.ndarray:
     return latest.bgr
 
 
+# 只复现 191214 第 338 帧预抓及其邻域，无下探。按录制目标顺序，禁止贪心重排。
+LOW338_Q = np.array([-35.824175824, 24.043956044, -17.494505495, 69.230769231, -49.538461538])
+LOW338_XY = (341., 180.)
+LOW338_YAW = -24.
+LOW338_STEPS = (
+    ("bridge", (0, -12, 0, 9, 0)),
+    ("shoulder_minus8", (0, -8, 0, 0, 0)),
+    ("shoulder_minus4", (0, -4, 0, 0, 0)),
+    ("reference", (0, 0, 0, 0, 0)),
+    ("pan_minus3", (-3, 0, 0, 0, 0)),
+    ("from_negative", (0, 0, 0, 0, 0)),
+    ("pan_plus3", (3, 0, 0, 0, 0)),
+    ("from_positive", (0, 0, 0, 0, 0)),
+    ("elbow_minus4", (0, 0, -4, 0, 0)),
+    ("elbow_minus2", (0, 0, -2, 0, 0)),
+    ("pitch_minus3", (0, 0, 0, -3, 0)),
+    ("roll_minus15", (0, 0, 0, 0, -15)),
+    ("roll_plus15", (0, 0, 0, 0, 15)),
+    ("shoulder_elbow", (0, -10, 8, 2, 0)),
+    ("exit", (0, -12, 0, 9, 0)),
+)
+
+
+def plan_low338(cfg, kin, spec, T_world_board, *, bounds=None, min_margin_px=30.,
+                exclude_buffer_px=10, **_):
+    """低位固定目标序列，现场板位只参与可见性核验，不改变关节目标。"""
+    if (spec.board_type != "checkerboard" or spec.corners != (8, 5)
+            or not 9.8 <= spec.square_mm <= 10.2 or not 0 <= spec.thickness_mm <= 3):
+        raise ValueError("low338 requires a 9x6 checkerboard, 10 mm squares, thickness <=3 mm")
+    bounds = kin.bounds if bounds is None else bounds
+    home = np.asarray(cfg["home_deg"], dtype=float)
+    previous = home
+    poses, transitions = [], []
+    _, mask = _build_exclude_mask(cfg, max(10, exclude_buffer_px))
+    R, center = T_world_board[:3, :3], T_world_board[:3, 3]
+    yaw = np.degrees(np.arctan2(R[1, 0], R[0, 0]))
+    yaw_error = (yaw - LOW338_YAW + 90) % 180 - 90
+    print(f"[low338] center={center.round(2)} mm, yaw error={yaw_error:+.2f} deg")
+    table = cfg["geometry"]["table_z_mm"]
+    if (not np.isfinite(T_world_board).all() or np.linalg.norm(center[:2] - LOW338_XY) > 12
+            or abs(yaw_error) > 6 or abs(center[2] - table - spec.thickness_mm) > 5
+            or abs(R[2, 2]) < np.cos(np.deg2rad(6))):
+        raise ValueError("low338: check board center, yaw, scale and flatness")
+    points = spec.object_points_mm() @ R.T + center
+    # 采样整个棋盘外边（含径向畸变），保证最外排黑白格也不被夹指遮挡。
+    corners = np.array([[-4.5, -3, 0], [4.5, -3, 0], [4.5, 3, 0], [-4.5, 3, 0]]) * spec.square_mm
+    border = np.linspace(corners, np.roll(corners, 1, axis=0), 21).reshape(-1, 3) @ R.T + center
+    for index, (role, delta) in enumerate((*LOW338_STEPS, ("home", None)), 1):
+        goal = home if delta is None else LOW338_Q + delta
+        span = float(np.max(abs(previous - goal)))
+        kin.check_step_safety(previous, goal, bounds=bounds, max_step_deg=max(1., span))
+        check_observation_clearance(cfg, kin, previous, goal)
+        pid = "home" if delta is None else f"pose_{index:02d}"
+        transitions.append({"from_label": poses[-1]["pose_id"] if poses else "home",
+                            "to_label": pid, "safe": True, "via_home": False, "max_joint_delta_deg": span})
+        if delta is None:
+            break
+        previous = goal
+        tool = kin.forward_tool(goal)
+        cam = tool @ kin.T_tool_cam
+        uv, _ = _project_points(points, cam, kin.K, kin.dist)
+        outline, depth = _project_points(border, cam, kin.K, kin.dist)
+        margin = corner_margin_px(uv, cfg["image_size"])
+        outer = corner_margin_px(outline, cfg["image_size"])
+        if (np.min(depth) <= 55 or not np.isfinite(outline).all()
+                or outer < 30 or margin < max(30, min_margin_px)):
+            raise ValueError(f"{pid} {role}: low338 board out of view (outer margin {outer:.1f}px)")
+        region = np.zeros_like(mask)
+        cv2.fillConvexPoly(region, cv2.convexHull(np.rint(outline).astype(np.int32)), 255)
+        if np.any(region & mask):
+            raise ValueError(f"{pid} {role}: low338 board intersects buffered gripper mask")
+        poses.append({"pose_id": pid, "role": role, "height_tier": "low", "q_deg": goal,
+                      "via_home": False, "f5_deg": float(goal[4]), "z_cam_mm": cam[2, 3],
+                      "cam_xyz_mm": cam[:3, 3], "tcp_xyz_mm": kin.forward_tcp(goal)[:3, 3],
+                      "tilt_deg": np.degrees(np.arccos(np.clip(-tool[2, 2], -1, 1))),
+                      "min_margin_px": margin, "outer_margin_px": outer,
+                      "min_envelope_z_mm": kin.minimum_envelope_z_mm(goal)})
+    return poses, transitions
+
+
 def run_capture(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     kin = SO101Kinematics(cfg)
@@ -756,6 +836,14 @@ def run_capture(args: argparse.Namespace) -> int:
         thickness_mm=float(args.board_thickness_mm),
     )
     spec.validate()
+    if args.board_only and (not args.low338 or args.dry_run):
+        raise ValueError("--board-only requires --low338 without --dry-run")
+    if args.low338 and (args.no_gemini or args.no_return_home or args.num_poses != 15
+                        or args.check_bare_table or not .45 <= args.settle_s <= 5
+                        or not 0 < args.max_stationary_deg <= .35):
+        raise ValueError("low338 requires Gemini, auto-return and standard stability limits")
+    planner = plan_low338 if args.low338 else plan_calibration_poses
+    guard = partial(check_observation_clearance, cfg, kin) if args.low338 else None
 
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     out_dir = (
@@ -763,6 +851,25 @@ def run_capture(args: argparse.Namespace) -> int:
         if args.out_dir is None else args.out_dir.expanduser().resolve()
     )
     f5_targets = tuple(float(v) for v in args.f5_targets)
+
+    if args.low338:
+        if out_dir.exists() and any(out_dir.iterdir()):
+            raise ValueError("Use a fresh low338 session directory")
+        # 先用标称机位预检，错误的格宽、配置或路径不应触发硬件连接。
+        nominal = make_nominal_board_pose(LOW338_XY, cfg["geometry"]["table_z_mm"],
+                                          spec.thickness_mm, LOW338_YAW)
+        if not args.dry_run:
+            planner(cfg, kin, spec, nominal)
+    if args.board_only:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        info = _detect_board_with_gemini_live(cfg, spec, out_dir, skip_plane_check=True)
+        if not 0 <= info["pnp_rmse_px"] <= 0.6:
+            raise ValueError("Gemini board RMSE exceeds 0.6 px")
+        board = np.asarray(info["T_world_board"])
+        poses, transitions = planner(cfg, kin, spec, board)
+        _print_plan_table(poses, transitions, _summarize_plan(poses, transitions, spec, board), dry_run=True)
+        print("[BOARD-ONLY] Gemini only, no arm connection. Plan accepted.")
+        return 0
 
     # ---- 纯离线 dry-run 规划与安全校核 ----
     if args.dry_run:
@@ -772,7 +879,7 @@ def run_capture(args: argparse.Namespace) -> int:
             spec.thickness_mm,
             board_yaw_deg=float(args.board_yaw_deg),
         )
-        poses, transitions = plan_calibration_poses(
+        poses, transitions = planner(
             cfg, kin, spec, T_world_board,
             num_poses=int(args.num_poses),
             f5_targets_deg=f5_targets,
@@ -806,6 +913,10 @@ def run_capture(args: argparse.Namespace) -> int:
         actual, ticks = arm.motor_snapshot()
         kin.check_step_safety(actual[:5], actual[:5], bounds=bounds)
 
+        if args.low338:
+            if (np.max(abs(actual[:5] - home_q)) > cfg["motion"]["fine_settle_deg"]
+                    or abs(ticks["gripper"] - cfg["gripper_ticks"]["open_tick"]) > 10):
+                raise RuntimeError("low338 requires an already open, empty gripper at home")
         # 严格复用 observation_start 安全归位路径（低位先单肩抬升再多轴回 home_deg），绝不低位直飞或边移臂边开爪
         prior = before_write = None
         if kin.minimum_envelope_z_mm(actual[:5]) < LOW_START_MM:
@@ -828,6 +939,8 @@ def run_capture(args: argparse.Namespace) -> int:
 
         # 仅在 home_deg 静止到位后原地张开夹爪至 open_tick（避免边移臂边开爪）
         open_grip = arm.open_gripper_percent()
+        if args.low338 and abs(ticks["gripper"] - cfg["gripper_ticks"]["open_tick"]) > 10:
+            raise RuntimeError("low338: gripper drift at home")
         if abs(int(ticks["gripper"]) - int(cfg["gripper_ticks"]["open_tick"])) > 10:
             arm.move_smooth_to(actual[:5], open_grip, bounds, fine=True, z_dir=None, label="handeye_open_at_home")
         time.sleep(0.3)
@@ -841,6 +954,8 @@ def run_capture(args: argparse.Namespace) -> int:
                 cfg, spec, out_dir, skip_plane_check=not bool(args.check_bare_table),
             )
             T_world_board = np.asarray(gemini_info["T_world_board"], dtype=float)
+            if args.low338 and not 0 <= gemini_info["pnp_rmse_px"] <= 0.6:
+                raise ValueError("Gemini board RMSE exceeds 0.6 px")
             board_source = "gemini_1280x800"
             bc = T_world_board[:3, 3]
             print(f"[CAPTURE] Gemini 锚定棋盘格中心 = ({bc[0]:.1f}, {bc[1]:.1f}, {bc[2]:.1f}) mm "
@@ -868,7 +983,7 @@ def run_capture(args: argparse.Namespace) -> int:
                 )
                 print(f"[CAPTURE] 回退至手工标称棋盘位置 board_xy={args.board_xy}, yaw={args.board_yaw_deg}°")
 
-        poses, transitions = plan_calibration_poses(
+        poses, transitions = planner(
             cfg, kin, spec, T_world_board,
             bounds=bounds,
             num_poses=int(args.num_poses),
@@ -890,7 +1005,7 @@ def run_capture(args: argparse.Namespace) -> int:
             # 夹爪已在 home_deg 保持全开，标定移动期传 gripper_opening=None 不再同步驱动夹爪
             arm.move_smooth_to(
                 pose["q_deg"], None, bounds,
-                fine=True, z_dir="auto", via_deg=via, label=f"handeye_{pid}",
+                fine=True, z_dir="auto", via_deg=via, step_guard=guard, label=f"handeye_{pid}",
             )
             time.sleep(float(args.settle_s))
 
@@ -904,6 +1019,11 @@ def run_capture(args: argparse.Namespace) -> int:
                 raise RuntimeError(f"{pid} 采样前后关节漂移 {drift_deg:.3f}° > {args.max_stationary_deg}°")
             q_mid = 0.5 * (q_before[:5] + q_after[:5])
 
+            if args.low338:
+                guard(q_before[:5], q_after[:5])
+                if (np.max(abs(q_mid - pose["q_deg"])) > cfg["motion"]["fine_settle_deg"]
+                        or abs(ticks_after["gripper"] - cfg["gripper_ticks"]["open_tick"]) > 10):
+                    raise RuntimeError(f"{pid}: low338 feedback mismatch")
             pdir = out_dir / pid
             pdir.mkdir(parents=True, exist_ok=True)
             cv2.imwrite(str(pdir / "wrist.png"), frame.bgr)
@@ -958,10 +1078,11 @@ def run_capture(args: argparse.Namespace) -> int:
 
         if not args.no_return_home:
             print("[CAPTURE] 全部姿态采集完成，平滑回第一观察位 home_deg ...")
-            arm.move_smooth_to(home_q, None, bounds, fine=True, z_dir="auto", label="handeye_home_end")
+            arm.move_smooth_to(home_q, None, bounds, fine=True, z_dir="auto", step_guard=guard, label="handeye_home_end")
 
         meta = {
             "session_id": out_dir.name,
+            "profile": "low338" if args.low338 else "default",
             "captured_at": datetime.now().isoformat(timespec="seconds"),
             "board": spec.to_dict(),
             "board_pose_source": board_source,
@@ -988,7 +1109,7 @@ def run_capture(args: argparse.Namespace) -> int:
         (out_dir / "meta.json").write_text(json.dumps(_to_json_ready(meta), indent=2), encoding="utf-8")
         n_ok = sum(1 for r in captured_records if r["detected"])
         print(f"[CAPTURE] 会话已保存: {out_dir}（有效角点姿态 {n_ok}/{len(captured_records)}）")
-        return 0 if n_ok >= 6 else 2
+        return 0 if n_ok >= (len(poses) if args.low338 else 6) else 2
     except BaseException as exc:
         if arm.robot is not None:
             try:
@@ -1268,14 +1389,15 @@ def solve_handeye_from_samples(
             "pcb_center_x_mm": float(pcb_gem[0]),
         }
 
-    # 3. 留一法交叉验证（LOO-CV）：每次留出 1 姿，用其余 N-1 姿拟合后在留出姿上算重投影误差
+    # 重复到达同一目标时整组留出，避免相同目标同时进入训练与验证。
     loo_per_pose: dict[str, float] = {}
     loo_all_sq: list[np.ndarray] = []
     if run_loo and len(samples) >= 5:
+        groups = [sample.get("loo_group", i) for i, sample in enumerate(samples)]
         for hold_idx in range(len(samples)):
-            train_tools = [pose_tools[j] for j in range(len(samples)) if j != hold_idx]
-            train_objs = [pose_obj_pts[j] for j in range(len(samples)) if j != hold_idx]
-            train_uvs = [pose_obs_uv[j] for j in range(len(samples)) if j != hold_idx]
+            train_tools = [pose_tools[j] for j in range(len(samples)) if groups[j] != groups[hold_idx]]
+            train_objs = [pose_obj_pts[j] for j in range(len(samples)) if groups[j] != groups[hold_idx]]
+            train_uvs = [pose_obs_uv[j] for j in range(len(samples)) if groups[j] != groups[hold_idx]]
             T_tc_k, T_wb_k, _ = _optimize_handeye_core(
                 train_tools, train_objs, train_uvs, kin.K, kin.dist,
                 T_tc_free, T_wb_free, fix_world_board=False,
@@ -1357,6 +1479,31 @@ def _load_session_samples(session_dir: Path, spec: BoardSpec, *, redetect: bool 
     return samples, gemini_T_wb
 
 
+def _low338_metrics(kin, spec, samples, solution):
+    """同一终态的原始角点差及扣除编码器微小差异后的差值，仅用于离线比较。"""
+    board = np.asarray(solution["T_world_board"])
+    camera = np.asarray(solution["tool_from_camera"])
+    obj = spec.object_points_mm() @ board[:3, :3].T + board[:3, 3]
+    uv, residual, rows = [], [], []
+    for sample in samples:
+        q = np.asarray(sample["joints_deg"])
+        pred, _ = _project_points(obj, kin.forward_tool(q) @ camera, kin.K, kin.dist)
+        obs = np.asarray(sample["corners_uv"]).reshape(-1, 2)
+        uv.append(obs)
+        residual.append(pred - obs)
+        rows.append({"pose_id": sample["pose_id"], "role": sample["planned"]["role"],
+                     "joints_deg": q.tolist(), "mean_residual_px": residual[-1].mean(0).tolist(),
+                     "min_margin_px": corner_margin_px(obs, (1280, 720)),
+                     "drift_deg": sample["stationary_drift_deg"]})
+    pairs = []
+    for i, j in [(5, 7), (3, 5), (3, 7), (0, 14)]:
+        pairs.append({"poses": [rows[i]["pose_id"], rows[j]["pose_id"]],
+                      "raw_rms_px": float(np.sqrt(np.mean(np.sum((uv[i] - uv[j])**2, axis=1)))),
+                      "residual_rms_px": float(np.sqrt(np.mean(np.sum((residual[i] - residual[j])**2, axis=1)))),
+                      "delta_deg": (np.array(rows[j]["joints_deg"]) - rows[i]["joints_deg"]).tolist()})
+    return {"rows": rows, "pairs": pairs, "loo_target_groups": len({r["loo_group"] for r in samples})}
+
+
 def run_solve(args: argparse.Namespace) -> int:
     session_dir = args.session_dir.expanduser().resolve()
     cfg = load_config(args.config)
@@ -1377,7 +1524,20 @@ def run_solve(args: argparse.Namespace) -> int:
     samples, gemini_T_wb = _load_session_samples(session_dir, spec, redetect=bool(args.redetect))
     if args.ignore_gemini:
         gemini_T_wb = None
+    diagnostic = meta.get("profile") == "low338"
+    if diagnostic:
+        if len(samples) != len(LOW338_STEPS) or gemini_T_wb is None:
+            raise ValueError("low338 needs 15 complete poses and Gemini anchor; retain incomplete session")
+        for idx, (row, (role, delta)) in enumerate(zip(samples, LOW338_STEPS), 1):
+            if (row["pose_id"] != f"pose_{idx:02d}" or row["planned"]["role"] != role
+                    or not np.allclose(row["q_target_deg"], LOW338_Q + delta)
+                    or len(row["corner_ids"]) != 40):
+                raise ValueError(f"Inconsistent low338 data at pose {idx}")
+            row["loo_group"] = tuple(delta)
     solution = solve_handeye_from_samples(kin, samples, spec, gemini_T_world_board=gemini_T_wb, run_loo=True)
+    if diagnostic:
+        solution["diagnostic_only"] = True
+        solution["low338"] = _low338_metrics(kin, spec, samples, solution)
     solution["session_dir"] = str(session_dir)
 
     out_path = session_dir / "solution.json" if args.out is None else args.out.expanduser().resolve()
@@ -2078,6 +2238,8 @@ def apply_calibration_to_wrist_config(
         )
 
     sol_data = json.loads(solution_path.read_text(encoding="utf-8"))
+    if sol_data.get("diagnostic_only"):
+        raise ValueError("Diagnostic low338 results cannot be applied")
     if use_gemini_anchored:
         T_new = np.asarray(sol_data["gemini_anchored"]["tool_from_camera"], dtype=float)
     else:
@@ -2179,8 +2341,8 @@ def _add_board_args(parser: argparse.ArgumentParser, *, optional_type: bool = Fa
         help="单格实测边长 mm（checkerboard 默认 24.86，charuco 默认 18.7）",
     )
     parser.add_argument(
-        "--board-thickness-mm", type=float, default=DEFAULT_BOARD_THICKNESS_MM,
-        help="标定板厚度 mm（默认 2.65）",
+        "--board-thickness-mm", type=float, default=None,
+        help="标定板厚度 mm（默认 2.65，low338 默认 0.1）",
     )
 
 
@@ -2200,6 +2362,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_cap = sub.add_parser("capture", help="受监护多姿态采集（支持 --dry-run 纯离线姿态规划与安全校核）")
     p_cap.add_argument("--config", type=Path, default=None, help="Task 2 配置文件路径（默认 task2.json）")
     _add_board_args(p_cap)
+    p_cap.add_argument("--low338", action="store_true", help="专项 338 低位固定路线，仅诊断，需 10 mm 小格板")
+    p_cap.add_argument("--board-only", action="store_true", help="仅 Gemini 锚定检查低位视野，不连臂")
     p_cap.add_argument("--board-xy", type=float, nargs=2, metavar=("X", "Y"), default=list(DEFAULT_BOARD_XY_MM),
                        help="标定板大致中心 base XY（mm，默认 260 0；实机优先自动检测）")
     p_cap.add_argument("--board-yaw-deg", type=float, default=DEFAULT_BOARD_YAW_DEG,
@@ -2255,7 +2419,14 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.cmd == "capture" and args.low338:
+        args.board_xy = LOW338_XY
+        args.board_yaw_deg = LOW338_YAW
+        if args.square_mm is None:
+            args.square_mm = 10.
     if args.cmd in ("capture", "solve"):
+        if args.board_thickness_mm is None:
+            args.board_thickness_mm = 0.1 if getattr(args, "low338", False) else DEFAULT_BOARD_THICKNESS_MM
         _fill_board_defaults(args)
     if args.cmd == "capture":
         return run_capture(args)

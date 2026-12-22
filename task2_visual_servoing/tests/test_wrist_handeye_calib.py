@@ -111,6 +111,66 @@ class WristHandEyeCalibTest(unittest.TestCase):
             Rotation.from_rotvec(np.deg2rad([0.85, -0.65, 1.15])).as_matrix() @ cls.kin.T_tool_cam[:3, :3]
         )
 
+    def test_low338_board_only_no_bus_and_refusals(self):
+        spec = BoardSpec(square_mm=10., thickness_mm=.1)
+        board = make_nominal_board_pose(calib_mod.LOW338_XY, -2.4, .1, -24.)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(calib_mod, "SO101ServoBus") as bus, \
+                mock.patch.object(calib_mod, "_detect_board_with_gemini_live", return_value={
+                    "T_world_board": board.tolist(), "pnp_rmse_px": .1}) as anchor:
+            cmd = ["capture", "--low338", "--out-dir", tmp]
+            self.assertEqual(calib_main(cmd + ["--board-only"]), 0)
+            anchor.assert_called_once()
+            with self.assertRaises(ValueError):
+                calib_main(cmd + ["--no-gemini"])
+            with self.assertRaises(ValueError):
+                calib_main(cmd + ["--square-mm", "24.86"])
+            bus.assert_not_called()
+        shifted = board.copy()
+        shifted[1, 3] += 20
+        with self.assertRaises(ValueError):
+            calib_mod.plan_low338(self.cfg, self.kin, spec, shifted)
+        with self.assertRaises(ValueError):
+            calib_mod.plan_low338(self.cfg, self.kin, spec, board,
+                                  bounds=(self.kin.bounds[0], np.array([90., 22., 85., 90., -25.])))
+
+    def test_low338_capture_solve_no_apply(self):
+        spec = BoardSpec(square_mm=10., thickness_mm=.1)
+        board = make_nominal_board_pose(calib_mod.LOW338_XY, -2.4, .1, -24.)
+        poses, transitions = calib_mod.plan_low338(self.cfg, self.kin, spec, board)
+        self.assertEqual(len(transitions), 16)
+        self.assertGreater(min(p["min_envelope_z_mm"] for p in poses), 43.6)
+        self.assertGreater(min(p["outer_margin_px"] for p in poses), 30.)
+        for idx in (3, 5, 7):
+            np.testing.assert_allclose(poses[idx]["q_deg"], calib_mod.LOW338_Q)
+        samples = _synthesize_samples(self.kin, poses, spec, self.kin.T_tool_cam, board)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(calib_mod, "SO101ServoBus") as bus, \
+                mock.patch.object(calib_mod, "WristCameraStream") as camera, \
+                mock.patch.object(calib_mod, "_detect_board_with_gemini_live", return_value={
+                    "T_world_board": board.tolist(), "pnp_rmse_px": .1}), \
+                mock.patch.object(calib_mod.time, "sleep"), mock.patch.object(
+                    calib_mod, "detect_board_corners", side_effect=[
+                        (np.arange(40), np.array(r["corners_uv"]), 100.) for r in samples]):
+            arm = bus.return_value
+            arm.read_joint_bounds.return_value = self.kin.bounds
+            state = np.asarray(self.cfg["home_deg"], float)
+            arm.motor_snapshot.side_effect = lambda: (state.copy(), {"gripper": 2150})
+            def move(q, gripper, bounds, **kwargs):
+                self.assertIsNone(gripper)
+                kwargs["step_guard"](state, q)
+                state[:] = q
+            arm.move_smooth_to.side_effect = move
+            camera.return_value.read_latest.return_value = mock.Mock(
+                bgr=np.zeros((720, 1280, 3), np.uint8), timestamp_s=1.)
+            self.assertEqual(calib_main(["capture", "--low338", "--out-dir", tmp]), 0)
+            self.assertEqual(arm.move_smooth_to.call_count, 16)
+            self.assertEqual(calib_main(["solve", tmp]), 0)
+            sol = json.loads((Path(tmp) / "solution.json").read_text())
+            self.assertTrue(sol["diagnostic_only"])
+            self.assertEqual(sol["low338"]["loo_target_groups"], 12)
+            self.assertLess(sol["loo_rmse_px"], 1e-4)
+            with self.assertRaisesRegex(ValueError, "Diagnostic"):
+                calib_main(["apply", tmp, "--target", str(Path(tmp) / "never.json"), "--force"])
+
     def test_board_detection_checkerboard_180_symmetry_and_charuco(self) -> None:
         """验证 8×5 棋盘格 180° 翻转方向一致性及 ChArUco 7×5 检测。"""
         img = _render_synthetic_checkerboard((8, 5))
