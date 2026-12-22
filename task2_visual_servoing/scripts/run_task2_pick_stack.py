@@ -1472,11 +1472,14 @@ class _StackVision:
             self.blue_hint, self.blue_hint_q = blue, q_image.copy()
         hand = None
         if self.hand_roi is not None:
-            guard = robot
+            # 蓝块分割继续使用瘦版 robot 保留可见蓝面；深度人手守卫改用宽连杆包络并外扩，
+            # 避免把从臂自身肘/腕舵机外壳、相机板与线束误判为工作区入侵。
+            guard_dilate = max(6, round(8 * rgb.shape[1] / 848))
             prediction = blue
-            if prediction is None and not self.released:
-                guard = project_fk_exclusion_mask(rgb.shape, self.K, self.dist, self.T, self.kin, q_image,
-                                                  include_cube_region=True, cube_edge_mm=self.edge)
+            guard = robot | project_fk_exclusion_mask(
+                rgb.shape, self.K, self.dist, self.T, self.kin, q_image,
+                include_cube_region=prediction is None and not self.released,
+                dilate_px=guard_dilate, cube_edge_mm=self.edge, open_gripper=True)
             if self.released and locked is not None:
                 prediction = replace(locked, center_xyz_base_mm=locked.center_xyz_base_mm+[0., 0., self.edge])
             if prediction is not None:

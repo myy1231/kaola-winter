@@ -588,6 +588,43 @@ class PickStackHandoffTests(unittest.TestCase):
                 else:
                     self.assertIn("task2-so101-save full", proc.stdout)
 
+    def test_stack_vision_separates_slim_robot_mask_and_widened_hand_guard_mask(self):
+        from ..control.m22_state_machine import M22StateMachine
+        from ..control.pbvs_controller import LookAtBothPBVSController
+
+        cfg, kin = self.cfg, self.kin
+        cam = cfg["gemini305"]["offline_camera_models"]["848x530"]
+        K, dist = np.asarray(cam["K"], float), np.asarray(cam["dist"], float)
+        T = np.asarray(
+            json.loads((REPO_ROOT / "task2_visual_servoing/config/gemini305_calibration.json").read_text())["T_base_ext"],
+            float,
+        )
+        rgb = np.zeros((530, 848, 3), np.uint8)
+        depth = np.full((530, 848), 550.0, np.float32)
+        roi = np.ones((530, 848), np.uint8)
+        gemini = Mock(K=K, dist=dist, T_base_ext=T, roi=roi)
+        gemini.get_latest_frame.return_value = (rgb, depth, 10.0)
+        ctrl = LookAtBothPBVSController(cfg, kin)
+        machine = M22StateMachine(cfg, kin, ctrl)
+        vision = runner._StackVision(cfg, kin, gemini, machine, clock=lambda: 10.01)
+        captured_guard: list[np.ndarray] = []
+
+        def fake_hand(*args, **kwargs):
+            captured_guard.append(args[7].copy())
+            return Mock(status="clear")
+
+        with (
+            patch.object(runner, "detect_held_blue_cube_rgbd", return_value=None),
+            patch.object(runner, "fit_cube_pose_rgbd", return_value=None),
+            patch.object(runner, "detect_hand_intrusion_rgbd", side_effect=fake_hand),
+        ):
+            frame = vision.observe(10.0, np.array([-40.4, 1.8, -6.1, 85.9, -113.5]))
+        self.assertIsNotNone(frame)
+        self.assertEqual(len(captured_guard), 1)
+        # 人手守卫遮罩必须严格包含且明显宽于蓝块分割用的瘦版 robot_mask。
+        self.assertTrue(np.all(captured_guard[0][frame.robot_mask > 0] > 0))
+        self.assertGreater(int((captured_guard[0] > 0).sum()), int((frame.robot_mask > 0).sum()) + 5000)
+
 
 if __name__ == "__main__":
     unittest.main()
