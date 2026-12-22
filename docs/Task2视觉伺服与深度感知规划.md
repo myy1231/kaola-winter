@@ -1,6 +1,8 @@
 # Task 2：双流派视觉伺服与 RGB-D 深度感知规划
 
-## 共享进度 · 实机与 P0（2026-12-22）
+## 共享进度 · 实机与 P0（2026-12-23）
+
+- **12 月 23 日 [裸桌自检与薄框边缘](#table-edges)**　双块和橙框在场时，精修降低高反差边缘及邻点权重。历史启动重放 80 → 84/84，当前摆位独立开流 5/5 通过，同窗旧版 0/5。保留 1°、3 mm、40% 和标定。待清空工作区及换摆位复核，未启臂，仿真树无需改动。
 
 - **12 月 22 日 23:33 [WSL 从臂串口恢复](#wsl-serial)**　Windows 显示已挂载，Ubuntu 未枚举 USB 总线。加载 USB/IP 驱动并重新挂载从臂与 Gemini 后，裸桌自检、8 周期实机只读采样与双路原图保存均通过。抓取留待现场监护复测。
 
@@ -73,6 +75,7 @@
 | [四、两阶段里程碑与模块设计](#四两阶段里程碑与模块设计) | M2.1 追抓与 M2.2 叠放流水线、7 态状态机、3 态深度人手守卫与实机入口 |
 | [五、独立代码基线与 Task 1 迁移规范](#五独立代码基线与-task-1-迁移规范) | `task2_visual_servoing/` 隔离边界与只读复用资产 |
 | [六、前置依赖与已封板标定基线](#六前置依赖与已封板标定基线) | 2026-12-11 封板指标、2026-12-19 实机事故排查（掉高/误锁/自检/自臂遮挡） |
+| [裸桌自检与薄框边缘](#table-edges) | 12 月 23 日法向超限复现、边缘距离加权、历史窗口与现场独立开流 |
 | [`#table-replay`](#table-replay) | 2026-12-20 裸桌自检实录复查、质量加权精修与跨日期重放 |
 | [`#contact-338`](#contact-338) | 19:12 碰块的外参、投影与轨迹余量复核 |
 | [抬升后持物与倾角复核](#post-lift-check) | 22:06 和 22:08 排查、倾角拟合与合成对照 |
@@ -261,6 +264,23 @@ Task 2 旨在将系统从 Task 1 的 **“静态开环规划 + 悬停精修（Lo
       2. **线程安全位姿反馈、防缓存复活与 3D/遮挡守卫**：[servo_bus.py](../task2_visual_servoing/core/servo_bus.py) 新增 `set_pose_listener` 在每次 `motor_snapshot()` 上报读写中点时刻与 5 轴实测角；[task2.json](../task2_visual_servoing/config/task2.json) / [loader.py](../task2_visual_servoing/config/loader.py) 新增 `gemini305.{max_cube_top_z_mm=115.0, max_cube_footprint_mm=85.0, robot_mask_dilate_px=4, robot_pose_max_age_s=0.5}`；[gemini305_rgbd.py](../task2_visual_servoing/perception/gemini305_rgbd.py) 实现 `enable_robot_exclusion` / `disable_robot_exclusion` / `update_robot_pose`、以 `q_now` 为基并在 `max|q_now - q_lat| > 0.8°` 时并集 `q_lat` 的按分辨率缩放遮罩、位姿过期/断档时清空 `_latest` 并推进 `_exclusion_generation` 与 `_pose_epoch_s`（采集前采样代数并拦截旧纪元帧回写）；`detect_blue_cube_from_rgbd` 增加 `ignore_mask`、`max_top_z_mm`、实测 XY `ptp` `max_footprint_mm`、周长比例单侧遮挡边锚定，以及对四周包围、双侧夹逼、旋转/斜向遮挡（含 `minAreaRect` 旋转不变短边校验）与遮挡边界缺深度的模糊候选拒绝。
       3. **状态机 Z 边界、写前实时缓存复核与叠加图防溢出**：[m21_state_machine.py](../task2_visual_servoing/control/m21_state_machine.py) `_external()` 过滤非有限值与越界顶高；[run_task2_pick_stack.py](../task2_visual_servoing/scripts/run_task2_pick_stack.py) `_run_live()` 用独立 `ExitStack` 挂接/清理 M2.1 位姿监听与张爪自臂遮挡（切入 M2.2 或异常时立即解除），并在 `_run_pick` 的 `STREAM_JOINTS (IBVS_DESCENT)`、`SMOOTH_MOVE (external，含 3D XYZ 锚点)`、`EXECUTE_GRASP` 下探与首次闭爪 `before_write_cancel` 中加入零串口 I/O 的实时 `gemini.get_latest_cube()` 复核；[run_m21_ibvs_pick.py](../task2_visual_servoing/scripts/run_m21_ibvs_pick.py) `_draw_marker_safe()` 拦截非有限值及越界畸变投影并显式转 Python `int`。
     - **离线与真实录像回放验证**：Task 2 全量单测 `185/185`（覆盖张爪包络、位姿断档采集/检测竞态、四侧/旋转斜切/缺深度对抗遮挡、4 阶段含 Z 偏移写前缓存复核与 `drawMarker` 溢出）、`--dry-run`、`--dry-run --pick-only` 与 IBVS 4 场景仿真全过；配对真实录像 `rec-20261219-014300` + `run-20261219-014443-X7TMnQ/motion.jsonl` 生产链路回放结果：`1280×800` 与 `848×530` 在 `f=1100..1310` 均为 **`211/211`** 连续命中、`0` 机械臂误锁、下探段 `f=1296..1310` 最大漂移 **`5.309 mm`（`vsRef 4.755 mm`）/ `5.429 mm`（`vsRef 4.519 mm`）`< 7.5 mm`**，腕部相机物理遮埋蓝块顶面的 `f=1315..1330` 均安全拒绝 **`0/16`**。**待验证项**：受监护实机依次复测 `task2-so101-save check` → `task2-so101-save pick --track-only --show`（确认 `Initial hover` 一次到位切入 `IBVS_TRACK` 且无反复取消/崩溃）→ `task2-so101-save pick` → 全流程叠放。
+
+<a id="table-edges"></a>
+
+### 2026-12-23 裸桌自检与薄框边缘
+
+**复现**　`outputs/task2-so101-runs/` 中 12 月 22 日 `230147-jsJCgl`、`230234-Nuvihb` 和 23 日 `000123-uTVIY6` 均只报 `normal`。三次初始法向差 0.813°、0.682°、0.865°，原精修后升至 1.301°、1.208°、1.002°。前两次内点率还从 64.8%、62.5% 降至 56.1%、53.4%。现场 Gemini 单独开流，工作区有蓝绿块和橙框。两次旧版法向差 1.618°、1.379°，相同采样改用新版为 0.683°、0.802°。旧版对薄框等高反差区域赋予较大权重，边缘邻点即使深度稳定也可能高于桌面。不能凭此证明支架或底座未动。
+
+**处理**　沿用[12 月 20 日的采样与初拟合](#table-replay)。至少三帧时，在 `BareTableSamples.quality()` 中把首帧局部灰度标准差大于 10 的采样点视为高反差边缘候选，用相机系 `(X/Z, Y/Z)` 上到最近候选的距离降低精修权重。距离 ≤ 0.03 乘 0.01，0.03–0.05 线性恢复至 1（848 档约 12–20 px）。只降单个高反差点仍有超限，因此覆盖邻近的低反差点。合成 3 mm 薄框叠加 −1.1° 斜面时，保留 5% 权重会低估为 0.989°，改为 1% 后正负方向均拒绝。参数属于当前机位经验值。未按参考面选点，不做失败重试。精修前后仍按全 ROI 有效点计算内点率，保留有效点数、倾角与高度门限。单帧、双帧、标定、存档格式与外部接口不变。
+
+**离线核对**　基于 `5b71306`，按[实机手册](Task2实机调试与协作学习手册.md#table-only)用 `replay_bare_table` 重放，已校正深度不再校正。
+
+- 截至 00:22 的 85 份启动文件中，`230556-tDlgMG` 为零字节，无法重放。其余 84 份通过 80 → 84，最大法向差 1.301° → 0.893°，新版最大绝对高度差 0.943 mm，最低内点率 51.1%。上述三份新结果为 0.893°、0.888°、0.853°。另存本次两份实采失败窗口至 `outputs/task2-so101-runs/bare-table-20261223/before*.npz`，不计入历史批次。
+- 同下节两批控制周期采样 `--stride 1` 共 332/332 窗通过，最大 0.830°。按下节跨日期方法，12 月 11 日 AE 3/3、手动欠曝 0/3，12 月 12–19 日 1280 档 50/50，最大 0.745°。专项单测 `.venv-arm/bin/python -m unittest task2_visual_servoing.tests.test_bare_table` 12/12，涵盖跨深度台阶、薄框与真实倾斜、±3.1 mm 高差、遮挡和权重过度集中。
+
+**回归边界**　以 `5b71306` 的 Task 2 目录加本次代码和测试单独运行 `.venv-arm/bin/python -m unittest discover -s task2_visual_servoing/tests -t .`，418/418 通过。保留工作区既有运动学和抓深试验改动时，改前 416 项和改后 418 项均有相同的 18 个失败和 2 个错误，涉及抓取、叠放与运动保护，未在此修复中改动。工作区单抓与联动 `dry-run` 通过。
+
+**现场只读**　00:44:51–00:45:10，`scripts/task2-so101-save check --plane-only`，848×530@30、15 帧、AE/AWB，5 次独立开流均通过。法向差 0.704°–0.903°，高度差 +0.374 至 +0.576 mm，内点率 60.5%–62.2%。存档重放与日志一致，将同窗交给旧版精修全部拒绝（1.285°–1.831°）。已释放相机。未确认清空后的表现、其他摆位、水平定位或运动闭环。下一步按手册空桌和换摆位复查，重夹过须做棋盘格复检。
 
 <a id="table-replay"></a>
 

@@ -94,9 +94,31 @@ class BareTableTest(unittest.TestCase):
         z = np.array([[400., 400., 400., 400.], [400., 401., 401., 0.], [400., 399., 399., np.nan],
                       [400., 400., 400., 400.], [400., 401., 401., 400.]])
         points = np.tile([0., 0., 400.], (4, 1))
-        samples = BareTableSamples(points, z, np.array([0., 5., 120., 1.]))
+        samples = BareTableSamples(points, z, np.array([0., 5., 9., 1.]))
         np.testing.assert_allclose(samples.quality(), [.2, .5, .5, .12])
         self.assertIsNone(BareTableSamples(points, z[:1], samples.texture_std).quality())
+
+    def test_edge_distance_uses_camera_rays_across_depth_steps(self):
+        z = np.array([360., 400., 400., 400.])
+        points = np.c_[z * [0., .02, .04, .06], np.zeros(4), z]
+        samples = BareTableSamples(points, np.tile(z, (15, 1)), np.array([25., 5., 5., 5.]))
+        np.testing.assert_allclose(samples.quality(), [.01, .01, .505, 1.])
+
+    def test_stable_raised_border_cannot_dominate_or_hide_a_tilt(self):
+        x, y = np.meshgrid(np.arange(-100, 101, 4), np.arange(-100, 101, 4))
+        x, y = x.ravel(), y.ravel()
+        # 右侧薄框高 3 mm，只有一列高反差，邻列同样稳定且比桌面纹理强。
+        texture = np.where(x == 88, 25., np.where(x >= 80, 5., 1.))
+        for tilt in (0., -1.1, 1.1):
+            with self.subTest(tilt=tilt):
+                z = 400. + x * np.tan(np.deg2rad(tilt)) + 3. * (x >= 80)
+                points = np.c_[x, y, z]
+                samples = BareTableSamples(points, np.tile(z, (15, 1)), texture)
+                report = check_bare_table_plane(points, [0, 0, -1], 400., point_quality=samples.quality())
+                self.assertEqual(report.roi_points, len(points))
+                self.assertAlmostEqual(report.normal_error_deg, abs(tilt), delta=.05)
+                self.assertEqual(report.failed_checks, ("normal",) if tilt else ())
+                self.assertEqual(report.passed, tilt == 0.)
 
     def test_sparse_median_matches_single_frame_and_excludes_missing_columns(self):
         stream = stream_model()
@@ -106,7 +128,7 @@ class BareTableTest(unittest.TestCase):
         for depth in frames[:7]:
             depth[:] = 0.
         frames[7][:, :320] = np.nan
-        bgr[:, 400::2] = 0
+        bgr[:, 400::2] = 164  # 灰度标准差约 8，达到纹理上限但不触发边缘降权。
         samples = sample_bare_table(frames, *args)
         self.assertLess(len(samples.points_cam_mm), len(original.points_cam_mm))
         self.assertEqual(samples.depth_mm.shape, (15, len(samples.points_cam_mm)))

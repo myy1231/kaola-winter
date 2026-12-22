@@ -14,6 +14,7 @@ import warnings
 
 import cv2
 import numpy as np
+from scipy.spatial import cKDTree
 
 from ..core.kinematics import SO101Kinematics
 
@@ -342,16 +343,26 @@ class BareTableSamples:
     texture_std: np.ndarray
 
     def quality(self) -> np.ndarray | None:
-        """用时域 MAD 和有界纹理权重估计可靠度，不使用参考平面或测得的倾角。"""
+        """按时域 MAD、局部纹理和边缘距离加权，不使用参考平面或测得的倾角。"""
         if len(self.depth_mm) < 3:
             return None
         valid = np.isfinite(self.depth_mm) & (self.depth_mm > 0)
         deviations = np.abs(self.depth_mm - self.points_cam_mm[:, 2])
         deviations[~valid] = np.nan
         mad_mm = np.nanmedian(deviations, axis=0)
-        # 波动达到 1 mm 时权重减半。避免零 MAD 权重发散或高反差边缘主导拟合。
+        # 波动达到 1 mm 时权重减半，正常桌纹的增益在灰度标准差 5 处封顶。
         texture = np.clip(self.texture_std, 1., 5.) / 5.
-        return valid.mean(axis=0) * texture / (1. + mad_mm ** 2)
+        quality = valid.mean(axis=0) * texture / (1. + mad_mm ** 2)
+
+        # 薄框与方块边缘附近的深度可能稳定地偏离桌面。用归一化像面距离，
+        # 避免跨深度台阶时漏掉邻点，两档相机及旧启动存档可共用同一尺度。
+        edges = self.texture_std > 10.
+        if edges.any():
+            xy = self.points_cam_mm[:, :2] / self.points_cam_mm[:, 2:]
+            distance, _ = cKDTree(xy[edges]).query(xy, distance_upper_bound=.05)
+            # 848 档约 12–20 px 线性恢复。仅降低精修权重，保留全 ROI 内点率检查。
+            quality *= .01 + .99 * np.clip((distance - .03) / .02, 0., 1.)
+        return quality
 
 
 def sample_bare_table(depth_frames: list[np.ndarray], bgr: np.ndarray | None, K: np.ndarray,
