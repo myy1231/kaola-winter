@@ -164,6 +164,11 @@
         1.0
       ]
     ],
+    "local_pan_correction": {
+      "center_deg": [-40, -10, 25, 60, -80],
+      "sigma_deg": [12, 30, 40, 30, 25],
+      "peak_deg": -0.6
+    },
     "joint_axis_tilt_deg": [
       [
         0.0,

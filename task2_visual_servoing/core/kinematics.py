@@ -14,6 +14,8 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
+from ..config.loader import validate_local_pan_correction
+
 JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll")
 LINKS = ("shoulder_link", "upper_arm_link", "lower_arm_link", "wrist_link", "gripper_link")
 MOTORS = (*JOINTS, "gripper")
@@ -181,7 +183,14 @@ class SO101Kinematics:
         self.k_flex = np.asarray(geometry.get("gravity_compliance_deg_per_nm", (0.0,) * 5), dtype=float)
         if self.k_flex.shape != (5,) or not np.isfinite(self.k_flex).all():
             raise ValueError("gravity_compliance_deg_per_nm requires five finite numbers")
-        self._has_compliance = bool(np.any(self.k_flex != 0.0))
+        validate_local_pan_correction(geometry)
+        pan = geometry.get("local_pan_correction")
+        self._pan_peak = float(pan["peak_deg"]) if pan else 0.
+        if self._pan_peak:
+            self._pan_center = np.asarray(pan["center_deg"], dtype=float)
+            self._pan_inv_var = np.asarray(pan["sigma_deg"], dtype=float) ** -2
+        self._has_gravity = bool(np.any(self.k_flex != 0.0))
+        self._has_compliance = self._has_gravity or bool(self._pan_peak)
         self.T_world_base = _validate_rigid_transform(
             geometry.get("base_mount_transform", np.eye(4)), "base_mount_transform")
         self.tcp_offset_mm = np.asarray(geometry["tcp_offset_mm"], dtype=float)
@@ -298,27 +307,38 @@ class SO101Kinematics:
         arms = moments - joints * np.cumsum(self._masses[::-1])[::-1, None]
         return np.sum(axes * np.cross(arms, [0.0, 0.0, -9.81]), axis=-1)
 
+    def pan_correction_deg(self, q_motor_deg: np.ndarray) -> float | np.ndarray:
+        """仅由五轴编码器姿态预测等效 J1 模型角残差，远离实测区时平滑趋零。"""
+        if not self._pan_peak:
+            return 0.
+        delta = q_motor_deg * self.sign - self._pan_center
+        return self._pan_peak * np.exp(-.5 * (delta * delta @ self._pan_inv_var))
+
     def effective_model_deg(self, q_motor_deg: np.ndarray) -> np.ndarray:
-        """由五轴电机角（deg）换算叠加重力柔度挠曲后的有效 URDF 模型角（deg）。"""
+        """电机角 → 有效 URDF 模型角（deg）。重力和回转残差均以原始读数为输入。"""
         q = np.asarray(q_motor_deg, dtype=float)
-        q_nom = q * self.sign + self.offset
-        if not self._has_compliance:
-            return q_nom
-        return q_nom + self.k_flex * self.gravity_torques_nm(q_nom)
+        model = q * self.sign + self.offset
+        if self._has_gravity:
+            model += self.k_flex * self.gravity_torques_nm(model)
+        if self._pan_peak:
+            model[..., 0] += self.pan_correction_deg(q)
+        return model
 
     def _compliance_jacobian(self, q_motor_deg: np.ndarray) -> np.ndarray:
         """返回 ∂(q_eff_motor_rad)/∂(q_motor_rad)（5×5），无柔度时为单位阵。"""
         if not self._has_compliance:
             return np.eye(5)
-        h_rad = 1e-6
-        h_deg = np.rad2deg(h_rad)
         q = np.asarray(q_motor_deg, dtype=float)
-        steps = np.eye(5) * h_deg
-        batch_q = np.vstack((q + steps, q - steps))
-        batch_nom = batch_q * self.sign + self.offset
-        taus = self.gravity_torques_nm(batch_nom)
-        dtau_dq_rad = (taus[:5] - taus[5:]).T / (2.0 * h_rad)
-        return np.eye(5) + np.diag(self.sign * np.deg2rad(self.k_flex)) @ dtau_dq_rad
+        M = np.eye(5)
+        if self._has_gravity:
+            h = np.rad2deg(1e-6)
+            steps = np.eye(5) * h
+            batch_nom = np.vstack((q + steps, q - steps)) * self.sign + self.offset
+            taus = self.gravity_torques_nm(batch_nom)
+            M += (self.sign * self.k_flex)[:, None] * (taus[:5] - taus[5:]).T / (2. * h)
+        if self._pan_peak:
+            M[0] -= self.sign[0] * self.pan_correction_deg(q) * (q - self.sign * self._pan_center) * self._pan_inv_var
+        return M
 
     def forward_chain(self, q_motor_deg: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """将五轴电机角（deg）转换为五个工作系←joint 位姿和末端工作系←tool 位姿。

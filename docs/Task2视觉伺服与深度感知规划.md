@@ -2,6 +2,8 @@
 
 ## 共享进度 · 实机与 P0（2026-12-22）
 
+- **12 月 22 日 21 时 [斜放双机偏差与局部肩回转补偿](#local-pan)**　基于 `c6b2c86` 后 6 组实录。5 段 453 帧双机回放均生成单抓计划，3 次原拦截 2.82 / 3.84 / 2.61 → 0.92 / 1.69 / 1.71 mm。经验修正已配置，仅离线验证。2.5 mm 门限、两路外参不变。远伸 IK 和抬升倾角仍有独立失败。
+
 - **12 月 22 日 [单抓周期对照](#pick-cycle-cost)**　四份末段实录均微调 12 次。近中区离线接触通过数为最小俯角 48/48、最近俯角 27/48，后者另暴露抬升量化异常。提速优先验证到位微调及高空轨迹，实机收益待测。
 
 - **12 月 22 日晚 [跨工作区 3–5.7 mm 双机系统差根因定位、可选关节轴倾角建模与多源联合运动学精修落地（离线全过，待受监护多点复测）](#kinematics-multisource-tilt)**　离线排查 12 月 20–22 日全部 15 组实录、3 组棋盘格（45 姿）与 P1-1 ArUco（20 姿），排除感知偏差（双机 3D 轮廓 IoU `0.90–0.97`）与随机回差（`214839/215350` 同姿重复性 `0.09–0.42 mm`），定位两项叠加运动学根因：① 12-18 P1-1 未标定 `F5` 零位（偏约 `+1.69°`）且 `base_mount_transform` 吸收了过大的 `-3.61°` 俯仰角，引起 `~2–3 mm` 跨区偏移与 `-1.3~-2.5 mm` Z 偏；② 3D 打印肘/腕关节轴存在 `0.28°–0.90°`（`9–29σ` 统计显著）面外非正交倾角，在 `F3` 大幅摆动时诱发 `~2–3 mm` 纯切向偏差。按组长确认落地**方案 A**：① 在 `core/kinematics.py` 与 `config/loader.py` 新增向后兼容的可选字段 `geometry.joint_axis_tilt_deg`（`(5, 2)` deg，静态右乘 `chain[:5]` 副本不污染 `lru_cache`，FK/重力力矩/全部解析雅可比与 IK 自动继承且有限差分一致）；② 新增可复现脚本 `scripts/calibrate_kinematics_multisource.py`（`solve / verify / apply`，锁定 `wrist_camera.json` 与 `gemini305_calibration.json`，严禁触碰 Task 1 路径），联合 45 姿棋盘格 + 20 姿 P1-1 + 15 组静止蓝块精修 `base_mount_transform`、`model_zero_deg`、`gravity_compliance_deg_per_nm` 与肘腕 4 个非冗余倾角（`J3_rx=+0.28°`, `J3_ry=-0.70°`, `J4_rx=+0.90°`, `J4_ry=+0.62°`），4 重硬验收全通（P1-1 `3.25 px`、`low338` `0.49 mm / dz=-0.95 mm`、14 组跨工作区 `WristBlueTracker` 端到端中位 **`1.14 mm`** / 最大组中位 **`1.90 mm`** / 最大单帧 **`2.29 mm`**、官方手眼 Gate 2/3 全通、`12-22` 四组时间全盲留出最大组中位 **`2.35 mm`**、左区 `Y<100` 全盲留出 **`0.76 mm`**）并原子写回 `task2.json`（旧配置已备份至 `outputs/kinematics-multisource-20261222/`，未改 `2.5 mm` 门卫与 Task 1 文件）；③ 同步在 `perception/cube_model_rgbd.py` 补齐持物竖直窄带（`7–8 px`）退至 `2 px`（`5×5`）内腐蚀回退，解决 `[265, 50]` / `[285, 50]` 持物下降漏检。离线回归：全量单测 **394/394**、两种 `--dry-run`、手眼 `capture --dry-run` 与官方 `verify`、IBVS `4/4` 及 PBVS `far_workspace_tilt_fallback`（`0` 回抬、`0.115 mm`）全过。未连接真机，下一步由组长现场监护用 `pick --track-only` 在左/中/右多点实测复核 `dual_camera_xy_diff_mm`。
@@ -43,8 +45,9 @@
 - **已验证**　`452a3df` 已默认启用 56 ms 补偿、三帧联合测速、暂停复核和双层冻结防护。[原版复核](Task2腕部时序与缓降对照.md#p0-review)中，历史 5 个超速点均先暂停。固定棋盘格全程离线复算 21 次暂停，20 次恢复、1 次误判持续移动。**尚未完成新版实机闭环验收。**
 - **早期测速修复**　基于 `7711a4d` 的[三项复现](Task2腕部时序与缓降对照.md#p0-review)，启用复核时，趋势有效且达标才累计下探稳定期。连续同向确认只比较相邻两个超速步。换态前保留当次测速结论。[边界回归](Task2腕部时序与缓降对照.md#p0-fixes)及全量单测 230/230、IBVS 4/4、抓取到叠放全链路和两种离线预检通过。30 组时序对照结果不变，棋盘格仍有 1 次联合判据误报。
 - **测速复核**　[按接收间隔分组](Task2腕部时序与缓降对照.md#speed-counts)后，固定棋盘格在 56 ms 补偿下仍有 20/676 次伪超速，19 次间隔短于 30 ms。旧版蓝块日志中 5/124 次有效测速超限，打断 5 次缓降。两组均不能估计新版抓取失败率。
+- **仿真树同步提示**　新增可选 `geometry.local_pan_correction`，依五轴带方向的编码器角（deg）计算等效 J1 修正（deg），缺省零。读取新配置需同步 FK 和雅可比，[接口与适用范围](#local-pan)。未修改 `codex/task2-sim`。
 - **共用接口变更（供 `codex/task2-sim` 同步）**　① `task2.json` 新增可选 `geometry.joint_axis_tilt_deg`（`(5, 2)` 单位 deg，默认全零；`SO101Kinematics.__init__` 静态右乘至 `self.chain[:5]` 副本的 `origin[:3, :3]`，仿真树若直接加载新版 `task2.json` 需同步合入 `kinematics.py` / `loader.py` 的该字段读取逻辑，否则旧仿真树 `SO101Kinematics` 会忽略该字段导致约 `1–2 mm` 跨区差异），以及此前新增的 `state_machine.descent_speed_review`、`plunge_mode`（默认 `pre_tilt_guarded`）、`pre_tilt_clearance_mm`、`pre_tilt_tilt_policy`、`pre_tilt_z_dir`、`plunge_open_loop_z_dir`、`pre_tilt_wrist_recheck`（默认 `false`）、`preferred_fixed_gap_mm`（默认 `5.5`）、`post_lift_verify` 与 `gripper_ticks.holding_max_tick_delta` / `holding_settle_s`（旧 JSON 缺省均自动回退默认值）；② `StateAction` 新增可选 `pre_tilt_* / grasp_tilt_deg / grasp_yaw_deg / plunge_final_z_mm / cube_xy_mm` 字段，`move_smooth_to` 新增可选 `upward_preload_headroom / blend_preload / check_settle_z_tol_mm` 关键字参数；③ `SO101ServoBus` 新增 `configure_servo_mode(..., check_cartesian_safety=True)`、`open_gripper_smoothly`、`move_joints_unrestricted`，`observation_start.py` 新增 `initialize_observation_start` / `unrestricted_observation_segments`，主入口新增 `--init-only`、`--save-frames`（`--sync-frames` 别名）与外壳 `init` 子命令；④ `cube_model_rgbd.py` 新增 `PostLiftVerifyReport`、`verify_post_lift_grasp_rgbd` 及持物窄带 `2 px` 内腐蚀回退；⑤ `motion.jsonl` 新增 `init_gripper_start / init_gripper_done / pick_pre_tilt_done / pick_pre_tilt_recheck / pick_post_lift_verify` 事件及 `grip_sample` 停稳字段（`tick_delta / settled / post_goal_s`），既有签名与 25 mm/s、7.5 mm、5 mm 硬门限向后兼容。
-- **下一步**　多源联合运动学精修（含肘/腕 4 轴面外倾角 `joint_axis_tilt_deg`）已通过 4 重离线硬验收与全量 **394/394** 单测并原子写回 Task 2 `task2.json`（锁定 `wrist_camera.json`、`gemini305_calibration.json`、`max_dual_camera_xy_diff_mm=2.5` 与全部硬护栏不变）。按手册顺序由组长现场监护依次复测：`scripts/task2-so101-save check` → `scripts/task2-so101-save pick --track-only`（在左区 `Y≈-40`、近中区 `Y≈+50`、右区 `Y≈+170..+200` 3–4 个摆位核对实测 `dual_camera_xy_diff_mm < 2.0 mm`）→ `scripts/task2-so101-save pick`（多点实机验收两段式 `pre_tilt_guarded`、F6 停稳防空抓与抬升后 RGB-D 复核）→ 全链路 `stack` 叠放。仿真树 `42d3e3b` 未合并，撤离 F5 与夹指干涉仍待专责复核。
+- **下一步**　[受监护同中心多角度复测](Task2实机调试与协作学习手册.md#local-pan-check)。先空桌 `check`，再 `pick --track-only`，对比近中区和右区 0°、30°、45°、90°。跟踪稳定后再单抓，复核预抓差、指尖净空和抬升倾角。
 
 ---
 
@@ -71,6 +74,7 @@
 | [`#low338-capture`](#low338-capture) | 2026-12-22 第 13 姿转腕量化拒绝、12 姿原图复核及停止后状态 |
 | [`#low338-resume`](#low338-resume) | 2026-12-22 净空拒绝复现、跨段校核、35 mm 预检及现场抬高后上力矩 |
 | [`#low338-combined`](#low338-combined) | 2026-12-22 高位转腕补齐三姿、合并数据、分组留一与三门验收 |
+| [斜放双机偏差](#local-pan) | 20:56–21:03 实录、局部回转模型、双机回放、历史回归与复测边界 |
 | [`#kinematics-multisource-tilt`](#kinematics-multisource-tilt) | 2026-12-22 跨工作区 3–5.7 mm 双机差根因排查、肘腕非正交关节轴倾角建模（`joint_axis_tilt_deg`）与多源联合精修落地 |
 | [`#yolo-letterbox-fix`](#yolo-letterbox-fix) | 2026-12-22 腕部 YOLO-Seg LetterBox 掩膜裁边根因修复、Codex 6.3-astra 对抗审查与 18:21 近中区双机差拆因 |
 | [`#handeye-multisource-apply`](#handeye-multisource-apply) | 2026-12-22 多源联合手眼求解（`solve-multisource`）、任务导向验收（`task_oriented_v2`）、原子写回、P2 对抗回放与 Codex 6.3-astra 审查修复 |
@@ -446,6 +450,34 @@ Task 2 旨在将系统从 Task 1 的 **“静态开环规划 + 悬停精修（Lo
 - 用 `.venv-arm/bin/python -m task2_visual_servoing.scripts.replay_pick_rgb outputs/task2-so101-runs/run-20261222-193056-aa2J8H --observations` 复测，按原图去重。原先 2/27 张常规定位，新版 1 张常规、26 张遮挡、0 张缺失，恢复原先漏掉的全部 25 张。遮挡边缘误差 0.53–1.11 px。样本 20–29 的 XY 相对其中位数最大差 0.19 mm，仅反映此段波动，无位置真值。联合回放沿用原日志时刻、关节角和第一次取消，样本 28 仍遮挡，故 28、29 均为 HOLD；29 距首个缺测决策 3.68 s。模拟再等 1 s 后补入刷新时间戳的首个常规观测，可重新规划。首次分歧后未模拟新的机械臂轨迹。
 - 同日对照（`pick_sample` 与 `descent`）。18:21、18:41、19:29 共 456 张，常规定位仍为 455 张，1 张缺失。19:37 共 354 张，原先 349 张有定位，新版 348 张常规、3 张遮挡、3 张缺失。样本 162 转为遮挡，163、363 新增遮挡定位。
 - `tests/test_pick_rgb_guard.py` 的 `test_partial_edge_observations_are_not_motion_estimates` 用三处 XY、六种偏航、每幅图八个边缘位置去掉半径 12 px 的圆，合成 144 张已知真值。用 `2a88ea8` 检测器对照，原先定位 6 张。新版 143 张遮挡、1 张浅凹口仍为常规，遮挡 XY 误差中位 0.29、P95 0.54、最大 0.82 mm。覆盖率提升不能等同于可运动帧增加。全量单测 388/388、IBVS 离线仿真 4/4、两种 `--dry-run` 通过，未连接真机。下一步按[受监护复测](Task2实机调试与协作学习手册.md#acquire-wait)做独立遮片对照。
+
+<a id="local-pan"></a>
+
+### 2026-12-22 斜放双机差与局部肩回转补偿
+
+**现场与回放范围**　`outputs/task2-so101-runs/run-20261222-*`，多源运动学 `c6b2c86` 生效后共 6 组。表内为最后锁点周期，差值为腕部减 Gemini 的 XY 范数。Gemini 偏航以正方形 90° 对称计，角度取末段约值。位置和朝向同时变化，无法从这些样本单独归因到物块转过 90°。
+
+| 时间 | XY 约值 mm | 偏航 | 实录 mm | 双机回放 mm | 等效 J1 | 实录结果 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 20:56:44 | 266, 39 | 2° | 1.04 | 0.77 | −0.076° | 完成单抓 |
+| 21:00:19 | 344, 144 | 2° | — | — | — | 25° 悬停 IK 无安全解，未进入缓降 |
+| 21:01:20 | 281, 127 | 31° | 2.82 | 0.92 | −0.506° | 双机中止 |
+| 21:02:14 | 254, 147 | 49° | 3.84 | 1.69 | −0.547° | 双机中止 |
+| 21:03:03 | 254, 79 | 43° | 2.61 | 1.71 | −0.283° | 双机中止 |
+| 21:03:45 | 247, 80 | 10° | 1.84 | 1.02 | −0.229° | 抬升后倾角差 15.8° 超过 15° |
+
+**证据与选择**　三个被拒周期基座系差均指向 +X、−Y，工具系 X 分量 −2.76 / −3.81 / −2.56 mm。21:02:14 编码器停稳，去掉 YOLO 仅重跑 HSV 与立体轮廓仍约 3.8 mm。对照 Gemini 末 4 张照片中固定指 STL 尖端可见边至蓝色掩膜边界的截断距离（上限 5 px），三组均值约 1.30 → 1.15、1.38 → 1.11、1.05 → 1.01 px。仅能支持修正方向，不能证明 J1 有机械故障。扩大关节倾角联合拟合的试算会恶化 P1-1 或低位棋盘格，保留原刚体标定。
+
+**实现**　将残差沿 J1 转动切向投影，三组末段估计需要约 −0.59°、−0.89°、−0.65°。按这批偏差集中的姿态选取单个高斯函数，峰值保守取 −0.60°，按历史棋盘格和实录回放筛选带宽。输入 `u = model_sign * q_motor_deg`，中心 `[-40,-10,25,60,-80]`，标准差 `[12,30,40,30,25]`，均为度。在 `effective_model_deg` 的 J1 上加 `peak_deg * exp(-0.5 * sum(((u-center_deg)/sigma_deg)^2))`。峰值校验 ±0.65°，带宽各 10°–45°。无配置时回到原模型。无新增时钟、历史状态或实时 Gemini 反馈。相机用曝光插值角，TCP 和规划用各自的关节角。FK、IK、避障投影、IBVS/PBVS 微分几何与多源求解统一口径。多源验收报告记录该配置，常规 apply 拒绝不匹配的旧报告。
+
+**离线验收**　[双机回放命令与字段](Task2腕部时序与缓降对照.md#dual-replay)。CPU YOLO 442 帧，Gemini 辅助重获 11 帧，5 段均有门限读数并生成计划。独立用末帧腕图关闭 YOLO 复算两段路径，每相邻路点间均分 9 段，按腕部和外置两种物块假设核对张爪 CAD，五组最小间隙分别 5.48 和 3.74 mm。无真实接触、回差或负载证据。
+
+- 复跑 `.venv-arm/bin/python -m task2_visual_servoing.scripts.calibrate_kinematics_multisource verify --solution outputs/kinematics-multisource-20261222/solution.json --out /tmp/task2-pan-verify.json`，原四门通过。P1-1 3.25 px，low338 XY 0.62 mm、dz −0.96 mm。历史 14 组最大组中位 1.86 mm、最大单帧 2.12 mm，固定指法向 [−2.07,+1.48] mm。18:21 中位从 0.72 增至 1.15 mm。原 4 组时间留出重拟最大组中位 2.395 mm、最大单帧 2.794 mm，左区留出最大组中位 1.008 mm。留出门按组中位检查，实机仍逐次按 2.5 mm 拦截。局部参数参考了当日晚间数据，上述留出仅评价固定补偿下的刚体重拟，不能当作新补偿的独立盲测。
+- 官方手眼 `verify` 8 组最大组中位 1.56 mm、单帧 2.22 mm。手眼 `capture --dry-run`、两种主入口预检、398 项单测（按模块）、IBVS 4 项通过。更新旧实录的 IK、净空及冻结横偏期望，时延合成固定原激励起点以保留相同 tick 量化相位。新增 4 mm 异常仍拒绝的回归。
+- 新增两组回归。实录测试按五组各抽三帧关闭 YOLO 重跑，最大组中位 2.023 mm、最大单帧 2.247 mm，满足原定位及固定指法向验收。合成对照 `test_same_center_yaw_sweep_at_three_recorded_arm_poses` 固定三个被拒周期的 XY 和关节角，按 0°–90° 每 15° 渲染一次，两路均正常定位，最大差约 0.16 mm。该对照共用同一 FK，只检查理想轮廓的角度敏感性。
+- 本树 P0 联动用例原蓝绿块中心 (221,−65) 与 (239,−27) 实体相交，原粗深度检测偏心，开关补偿均触发 3.37 mm 拦截。将蓝块 Y 改为 −90 mm，M2.1 用定高双 RGB、腕部完整轮廓。单独复跑联动通过，最终 0.130 mm、0.235°，其余 8 项 PBVS 已分别通过。仅是合成回归，不证明实机标定精度。
+
+**未验收**　样本参与经验选参，未采集新实机数据。新机位、不同方向靠近、极端转腕和持物形变均可能改变残差。21:00 远伸逆解及 21:03 抬升倾角另查，暂按[同中心复测步骤](Task2实机调试与协作学习手册.md#local-pan-check)验证。
 
 <a id="kinematics-multisource-tilt"></a>
 

@@ -50,7 +50,7 @@ class ObservationStartTest(unittest.TestCase):
         path = self.path(self.q)
         self.assertEqual([label for label, _ in path], ["Shoulder lift", "Startup lift", "Observation 1"])
         np.testing.assert_allclose(path[0][1] - self.q, [0., -15., 0., 0., 0.])
-        self.assertAlmostEqual(self.kin.minimum_envelope_z_mm(path[0][1]), 119.51, places=2)
+        self.assertAlmostEqual(self.kin.minimum_envelope_z_mm(path[0][1]), 119.50, places=2)
         # 19:32 / 19:41 专项复位的起点和低位掉高姿态均无足够自动启动净空。
         for q in ([-34.77, 25.19, -16., 69.14, -113.36], [-34.59, 25.01, -11.34, 63.25, -113.89],
                   [-34.77, 27.07, -18.64, 68.44, -113.98]):

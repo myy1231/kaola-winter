@@ -4,6 +4,8 @@
 > **编写原则**：与即将开展的真机调试、参数微调、异常排障强相关的内容**结合当前代码逐层讲透**；纯数学推导和外围理论**只讲工程直觉并附优质外部链接**。  
 > **适用代码基线**：独立目录 [task2_visual_servoing/](../task2_visual_servoing/)（不改动 Task 1 的 `src/` 与 `config/local.json`）及 2026-12-11 重固机位封板标定 [gemini305_calibration.json](../task2_visual_servoing/config/gemini305_calibration.json)。
 >
+> **12 月 22 日 [蓝块同中心多角度复测](#local-pan-check)**　肩回转局部补偿已配置，5 段双机离线回放均生成计划。尚未实机复测。双机门限仍为 2.5 mm。
+>
 > **12 月 22 日 [初始悬停等待](#acquire-wait)**　遮挡坐标仅作观察，常规定位连续缺测 7 s 中止，重获清零。19:30 离线回放通过，待受监护复测。
 >
 > **12 月 22 日晚统一无限制初始化与首抓实测**　新多源外参首抓 `run-20261222-175539-gVWZyi` 一次通过（固定指净空 `6.80/6.22 mm`，F6 停稳 `1816 / load=108`，抬升视觉复核 `3/3` 通过；极端 `F5=-68.5°` 双机差 `2.482 mm`、抬升倾角差 `12.77°` 待多角度复测）。现已在全部 Task 2 真机入口统一落地无限制初始化（见[`#observation-1`](#observation-1)）：非持物流程（`pick`、完整流程、手眼/时延标定）启动时默认先原地平滑张开夹爪至 `open_tick=2150`，再平滑回观察位 1 `home_deg`，不再报 `Observation 1 requires an empty open gripper`，并新增独立命令 `scripts/task2-so101 init` / `scripts/task2-so101-save init`（以及 `--save-frames` 作为 `--sync-frames` 别名）；持物 `stack` 与只读 `check`/`observe` 跳过初始化。
@@ -41,6 +43,7 @@
 ## 目录
 
 - [第 0 章：全局地图与四步渐进式真机开跑](#第-0-章全局地图与四步渐进式真机开跑)
+  - [斜放蓝块与同中心复测](#local-pan-check)
   - [初始悬停、遮挡定位与连续缺测复测](#acquire-wait)
   - [两段式预调角直插（变体 2）、F6 停稳防空抓与抬升视觉复核](#pre-tilt-plunge-v2)
   - [多源手眼重标落地与任务导向验收](Task2视觉伺服与深度感知规划.md#handeye-multisource-apply) · [手眼验收决策与四组对照](Task2视觉伺服与深度感知规划.md#handeye-task-criteria)
@@ -96,6 +99,16 @@ flowchart TD
 ### 0.2 四步渐进式真机开跑（强烈建议按顺序过关）
 
 先验证桌面蓝块单抓，再联动叠放。**所有实机联调统一使用已加固的主入口 [run_task2_pick_stack.py](../task2_visual_servoing/scripts/run_task2_pick_stack.py)**（内含启动模式校验门控、写前观测时效保护、目标驱动平滑轨迹断流取消与量化限速）；原独立脚本 [run_m21_ibvs_pick.py](../task2_visual_servoing/scripts/run_m21_ibvs_pick.py) 冻结保留作历史 M2.1 归档基线，不再用于实机联调（其 `--no-gemini --fixed-top-z-mm` 仅作离线/归档对照）。
+
+<a id="local-pan-check"></a>
+
+### 12 月 22 日斜放蓝块的同中心复测
+
+[21 时实录与补偿范围](Task2视觉伺服与深度感知规划.md#local-pan)。先确认空爪、底座和相机固定、桌面无物，运动范围清空，全程现场监护。按下列顺序记录。每次换位前停止运行，人员离开运动范围后再开跑。
+
+1. `scripts/task2-so101-save check` 验裸桌。通过后先用 `scripts/task2-so101-save pick --track-only` 做悬停对照。每次按提示摆块，平放不垫高。建议在 (254,147) 和 (254,79) mm 附近分别保持中心，标记一条边，依次试相对桌边 0°、30°、45°、90°。正方形角度按 90° 取模，记录实物标记能区分换面。按相同朝向反向复测一次，区分靠近方向的影响。
+2. 对照同一位置停稳时的 `q_image_deg`、`gemini_yaw_deg`、`wrist_yaw_deg` 和相同 `sample_id` 的 `pick_decision.dual_camera_delta_xy_mm`、`dual_camera_xy_diff_mm`。悬停目标 <2 mm。若偏差持续接近或超过 2.5 mm，先停下查机位与[配对回放](Task2腕部时序与缓降对照.md#dual-replay)，保留门限。
+3. 跟踪稳定且确认净空后再受监护 `scripts/task2-so101-save pick`。跟踪模式不会验证下探。逐组核对锁点 ≤2.5 mm、预调角与直插无提前碰块、闭爪持物、抬升视觉复核通过。21:00 远伸 IK 和 21:03 抬升倾角异常分开记录，不能只看锁点误差判定单抓通过。
 
 <a id="acquire-wait"></a>
 

@@ -17,6 +17,8 @@ from task2_visual_servoing.scripts.calibrate_kinematics_multisource import (
     _fk_tool_exact,
     _reject_invalid_target_path,
     apply_kinematics_to_task2_config,
+    evaluate_cube_runs_e2e,
+    select_stationary_cube_frames,
 )
 
 
@@ -82,6 +84,36 @@ class JointAxisTiltKinematicsTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     load_config(p)
 
+    def test_local_pan_is_bounded_and_independent_of_live_measurements(self):
+        cfg = copy.deepcopy(self.base_cfg)
+        pan = cfg["geometry"].pop("local_pan_correction")
+        baseline = SO101Kinematics(cfg)
+        q = np.array(pan["center_deg"], dtype=float)
+        off_center = q + np.array([pan["sigma_deg"][0], 0., 0., 0., 0.])
+        poses = np.stack((q, off_center, q + 5. * np.array(pan["sigma_deg"])))
+        delta = self.base_kin.effective_model_deg(poses) - baseline.effective_model_deg(poses)
+        np.testing.assert_allclose(delta[:, 0], [-.6, -.6 * np.exp(-.5), 0.], atol=1e-12)
+        np.testing.assert_array_equal(delta[:, 1:], 0.)
+        self.assertEqual(baseline.pan_correction_deg(q), 0.)
+        self.assertEqual(self.base_cfg["state_machine"]["max_dual_camera_xy_diff_mm"], 2.5)
+
+        # 无重力柔度时，姿态修正也必须进入雅可比。
+        cfg["geometry"]["local_pan_correction"] = pan
+        cfg["geometry"]["gravity_compliance_deg_per_nm"] = [0.] * 5
+        kin = SO101Kinematics(cfg)
+        step = np.eye(5)[0] * 1e-4
+        diff = (kin.forward_tcp(off_center + step) - kin.forward_tcp(off_center - step))[:3, 3]
+        np.testing.assert_allclose(kin.tcp_jacobian_base(off_center)[:, 0],
+                                   diff / (2000. * np.deg2rad(1e-4)), atol=1e-8)
+
+    def test_invalid_local_pan_rejected(self):
+        for key, value in (("peak_deg", True), ("peak_deg", -.7), ("sigma_deg", [0.] * 5),
+                           ("center_deg", [0.] * 4), ("center_deg", [np.nan] * 5)):
+            cfg = copy.deepcopy(self.base_cfg)
+            cfg["geometry"]["local_pan_correction"][key] = value
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                SO101Kinematics(cfg)
+
     def test_tilted_jacobians_match_finite_differences(self):
         tilts = [
             [0.0, 0.0],
@@ -93,6 +125,7 @@ class JointAxisTiltKinematicsTest(unittest.TestCase):
         kin = SO101Kinematics(self._cfg_with_tilts(tilts))
         h = 1e-5
         poses = [
+            np.array([-44., -8.13, 27.96, 52.44, -79.87]),
             np.array([-10.0, -25.0, 28.0, 75.0, -90.0]),
             np.array([15.0, 12.0, -35.0, 82.0, -60.0]),
             np.array([-38.0, 30.0, -52.0, 86.0, -125.0]),
@@ -130,6 +163,23 @@ class MultisourceCalibrationGuardsTest(unittest.TestCase):
         cls.cfg = load_config()
         cls.kin = SO101Kinematics(cls.cfg)
 
+    def test_recorded_diagonal_and_aligned_cubes(self):
+        # 12 月 22 日 20:56 后五次缓降，含 3 次被原模型拒绝的斜放。
+        root = CONFIG_DIR.parents[1] / "outputs/task2-so101-runs"
+        runs = [root / f"run-20261222-{suffix}" for suffix in (
+            "205644-VmZyjU", "210120-CBS9Hw", "210214-t0tSJa", "210303-PVyneI", "210345-l05Rws",
+        )]
+        if not all((run / "motion.jsonl").is_file() for run in runs):
+            self.skipTest("December 22 paired recordings unavailable")
+        frames = select_stationary_cube_frames(runs, frames_per_run=3)
+        report = evaluate_cube_runs_e2e(self.cfg, self.kin, frames)
+        self.assertEqual(report["n_runs"], len(runs))
+        for run in report["runs"]:
+            with self.subTest(run=run["run"]):
+                self.assertEqual(run["n_frames"], 3)
+                self.assertFalse(run["any_partial_occlusion"])
+                self.assertTrue(run["passed"], run)
+
     def test_fk_tool_exact_matches_kinematics(self):
         tilts = np.array([[0.0, 0.0], [0.0, 0.0], [0.25, -0.62], [0.72, 0.56], [0.0, 0.0]])
         cfg_t = copy.deepcopy(self.cfg)
@@ -139,7 +189,7 @@ class MultisourceCalibrationGuardsTest(unittest.TestCase):
         q = np.array([-28.0, 18.0, -42.0, 81.0, -76.0])
         T_exact = _fk_tool_exact(
             base_chain, kin_t._local_axes, kin_t._masses, kin_t._coms_m, kin_t.sign,
-            q, kin_t.offset, kin_t.k_flex, kin_t.T_world_base, tilts,
+            q, kin_t.offset, kin_t.k_flex, kin_t.T_world_base, tilts, kin_t.pan_correction_deg(q),
         )
         np.testing.assert_allclose(T_exact, kin_t.forward_tool(q), atol=1e-12)
 
@@ -167,6 +217,7 @@ class MultisourceCalibrationGuardsTest(unittest.TestCase):
         valid_verify = {
             "passed": True,
             "candidate_geometry": copy.deepcopy(geom),
+            "local_pan_correction": raw_task2["geometry"].get("local_pan_correction"),
             "gate1_boards_and_p1": {"passed": True, "skipped": False},
             "gate2_e2e_cubes_and_handeye": {"passed": True, "skipped": False},
             "gate3_cv_holdouts": {"passed": True, "skipped": False},
@@ -192,6 +243,12 @@ class MultisourceCalibrationGuardsTest(unittest.TestCase):
             bad_cand["candidate_geometry"]["joint_axis_tilt_deg"][2][0] = 0.99
             ver_p.write_text(json.dumps(bad_cand), encoding="utf-8")
             with self.assertRaises(ValueError):
+                apply_kinematics_to_task2_config(sol_p, ver_p, target)
+
+            old_report = copy.deepcopy(valid_verify)
+            del old_report["local_pan_correction"]
+            ver_p.write_text(json.dumps(old_report), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "pan correction"):
                 apply_kinematics_to_task2_config(sol_p, ver_p, target)
 
             # 3) 正常全过 -> 原子写回 + 备份，且仅改 4 个几何字段、不改安全门限

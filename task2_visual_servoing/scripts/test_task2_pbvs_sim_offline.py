@@ -22,12 +22,12 @@ from ..control.m22_state_machine import ActionType, M22StateMachine, State
 from ..core.kinematics import JOINTS, MOTORS, SO101Kinematics, wrap_angle_90
 from ..core.servo_bus import SO101ServoBus, minimum_jerk_samples
 from ..core import servo_bus as servo_module
-from ..perception.cube_model_rgbd import CubePoseEstimate, _project, rotation_z, verify_stacked_cubes_rgbd
-from ..perception.gemini305_rgbd import build_workspace_roi_mask, detect_blue_cube_from_rgbd
+from ..perception.cube_model_rgbd import (CubePoseEstimate, _project, detect_blue_cube_from_rgb,
+                                          project_cube_silhouette, rotation_z, verify_stacked_cubes_rgbd)
+from ..perception.gemini305_rgbd import build_workspace_roi_mask
 from ..perception.wrist_tracker import WristBlueTracker
 from .run_task2_pick_stack import _StackVision, _carried_guard, _pick_machine, _stack_controller, _touchdown_guard
 from . import run_task2_pick_stack as runner
-from .test_ibvs_sim_offline import render_top
 
 DEFAULT_OUTPUT = Path(__file__).resolve().parents[1] / "tests" / "pbvs_sim_summary.json"
 SCENARIOS = (
@@ -239,8 +239,8 @@ class ScenarioResult:
 
 def _run_m21(cfg: dict, kin: SO101Kinematics, camera: GeminiRenderer, green: CubePoseEstimate,
              target: np.ndarray) -> tuple:
-    """用腕部 RGB 和独立 RGB-D 跑实际 M2.1 状态机，返回抬升后的持物姿态。"""
-    pick = _pick_machine(cfg, kin, kin.bounds, False)
+    """按实机 M2.1 的每轮定高、双 RGB 轮廓定位和双机门限，返回持物姿态。"""
+    pick = _pick_machine(cfg, kin, kin.bounds, False, table_z_mm=camera.table_z)
     tracker = WristBlueTracker(cfg, kin)
     tilt = cfg["state_machine"]["tilt_deg"]
     q = kin.topdown_ik(target + [9., -7., 65.], tilt, None, seed=np.array(cfg["home_deg"]))
@@ -253,15 +253,19 @@ def _run_m21(cfg: dict, kin: SO101Kinematics, camera: GeminiRenderer, green: Cub
     for index in range(round(19 / dt)):
         t = index*dt
         if index % 2 == 0:
-            rgb, depth, _ = camera.render(green, observation(target, blue_yaw), stamp=t)
-            external = detect_blue_cube_from_rgbd(
-                rgb, depth, camera.K, camera.dist, camera.T_base_ext, camera.roi,
+            rgb, _, _ = camera.render(green, observation(target, blue_yaw), stamp=t)
+            external = detect_blue_cube_from_rgb(
+                rgb, camera.K, camera.dist, camera.T_base_ext, camera.roi,
                 cfg["gemini305"]["blue_hsv"], camera.table_z,
                 workspace_xy_mm=cfg["geometry"]["workspace_xy_mm"])
             if external is not None:
                 external = replace(external, timestamp_s=t)
         z = pick.z_top_mm if pick.z_top_mm is not None else target[2]
-        image = render_top(kin, q, target, cfg["image_size"], yaw_deg=blue_yaw)
+        # 斜视时还可见立面。仅画顶面会给八顶点拟合输入错误的轮廓。
+        hull, _ = project_cube_silhouette(target, blue_yaw, kin.K, kin.dist, kin.forward_camera(q),
+                                          cube_edge_mm=camera.edge)
+        image = np.full((*cfg["image_size"][::-1], 3), 38, dtype=np.uint8)
+        cv2.fillConvexPoly(image, np.rint(hull).astype(np.int32), BLUE)
         obs = tracker.observe(image, t, q, qdot, z, external=pick._external(t, external))
         desired = q
         if active is not None:
@@ -312,7 +316,8 @@ def run_scenario(name: str) -> ScenarioResult:
     qdot = np.zeros(5)
     start_q = kin.topdown_ik(np.array([228., -35., top+66.]), 20., 8., seed=home)
     if name == "full_m21_to_m22_vertical_grasp":
-        pick, start_q = _run_m21(cfg, kin, camera, green, np.array([221., -65., top]))
+        # 原 Y=-65 与绿块 Y=-27 的两个旋转方块实体相交，且外置视角缺边。
+        pick, start_q = _run_m21(cfg, kin, camera, green, np.array([221., -90., top]))
     q = start_q.copy()
     controller = _stack_controller(cfg, kin, kin.bounds, pick)
     machine = M22StateMachine(cfg, kin, controller)

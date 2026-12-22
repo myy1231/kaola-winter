@@ -32,6 +32,21 @@ def _number(value: Any, name: str, low: float = 0, high: float = math.inf) -> No
         raise ValueError(f"Invalid {name}: {value!r}")
 
 
+def validate_local_pan_correction(geometry: dict) -> None:
+    """局部等效肩回转修正。限制幅值和最小带宽，避免在相邻姿态间突变。"""
+    if "local_pan_correction" not in geometry:
+        return
+    cfg = geometry["local_pan_correction"]
+    if not isinstance(cfg, dict) or set(cfg) != {"center_deg", "sigma_deg", "peak_deg"}:
+        raise ValueError("Invalid geometry.local_pan_correction")
+    _number(cfg["peak_deg"], "local_pan_correction.peak_deg", -0.65, 0.65)
+    for key, lower, upper in (("center_deg", -180., 180.), ("sigma_deg", 10., 45.)):
+        if not isinstance(cfg[key], list) or len(cfg[key]) != 5:
+            raise ValueError(f"Invalid local_pan_correction.{key}")
+        for value in cfg[key]:
+            _number(value, f"local_pan_correction.{key}", lower, upper)
+
+
 def _validate_gripper(gripper: dict) -> None:
     if not isinstance(gripper, dict):
         raise ValueError("Invalid gripper_ticks")
@@ -337,6 +352,7 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
             raise ValueError("Invalid geometry.gravity_compliance_deg_per_nm")
         for idx, value in enumerate(compliance):
             _number(value, f"geometry.gravity_compliance_deg_per_nm[{idx}]", -15.0, 15.0)
+    validate_local_pan_correction(geometry)
     if "joint_axis_tilt_deg" in geometry:
         tilts = geometry["joint_axis_tilt_deg"]
         if (not isinstance(tilts, list) or len(tilts) != 5

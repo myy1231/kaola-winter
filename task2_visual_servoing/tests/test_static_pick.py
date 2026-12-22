@@ -89,8 +89,8 @@ class StaticPickTest(unittest.TestCase):
         for angle in (yaw+90., yaw-90., yaw+180.):
             np.testing.assert_allclose(self.kin.jaw_target(q, top, angle).fixed_normal_xy, jaw.fixed_normal_xy)
         gaps = self.kin.open_jaw_gaps(q, jaw)
-        self.assertAlmostEqual(gaps.fixed_side, 1.83, delta=.03)
-        self.assertAlmostEqual(offset, 2.17, delta=.03)
+        self.assertAlmostEqual(gaps.fixed_side, 2.13, delta=.03)
+        self.assertAlmostEqual(offset, 1.87, delta=.03)
         self.assertAlmostEqual(m.last_grasp_tilt_deg, 15.)
         self.assertGreater(self.kin.open_jaw_gaps(path[1], jaw).fixed_above, 0.)
         for pose in path[1:]:

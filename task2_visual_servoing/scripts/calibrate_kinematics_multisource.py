@@ -394,6 +394,7 @@ def _fk_tool_exact(
     k_flex: np.ndarray,
     T_world_base: np.ndarray,
     tilts_deg: np.ndarray,
+    pan_correction_deg: float = 0.,
 ) -> np.ndarray:
     """与 SO101Kinematics.forward_tool 逐位等价的纯函数正运动学（供非线性优化调用）。"""
     chain = _apply_joint_axis_tilts(base_chain, tilts_deg)
@@ -423,6 +424,7 @@ def _fk_tool_exact(
         q_eff = q_nom + k_flex * tau
     else:
         q_eff = q_nom
+    q_eff[0] += pan_correction_deg
     frames = _rigid(q_eff)
     return T_world_base @ (frames[4] @ chain[5][0])
 
@@ -487,7 +489,7 @@ def solve_multisource_kinematics(
                 for pose in sess["poses"]:
                     T_wc = _fk_tool_exact(
                         base_chain, kin0._local_axes, kin0._masses, kin0._coms_m, kin0.sign,
-                        pose["q"], off, kf, Twb, tilts,
+                        pose["q"], off, kf, Twb, tilts, kin0.pan_correction_deg(pose["q"]),
                     ) @ T_tool_cam
                     pts_w = (pose["pts3"] @ T_wb[:3, :3].T) + T_wb[:3, 3]
                     pts_c = (pts_w - T_wc[:3, 3]) @ T_wc[:3, :3]
@@ -496,7 +498,7 @@ def solve_multisource_kinematics(
             for pose in p1_session["poses"]:
                 T_wt = _fk_tool_exact(
                     base_chain, kin0._local_axes, kin0._masses, kin0._coms_m, kin0.sign,
-                    pose["q"], off, kf, Twb, tilts,
+                    pose["q"], off, kf, Twb, tilts, kin0.pan_correction_deg(pose["q"]),
                 )
                 T_em = T_ext_base @ T_wt @ T_tm
                 pts_e = (local_p1 @ T_em[:3, :3].T) + T_em[:3, 3]
@@ -505,7 +507,7 @@ def solve_multisource_kinematics(
             for obs in cube_obs:
                 T_wc = _fk_tool_exact(
                     base_chain, kin0._local_axes, kin0._masses, kin0._coms_m, kin0.sign,
-                    obs["q"], off, kf, Twb, tilts,
+                    obs["q"], off, kf, Twb, tilts, kin0.pan_correction_deg(obs["q"]),
                 ) @ T_tool_cam
                 pw = _ray_intersect_z(T_wc, obs["ray_c"], obs["top_z"])
                 parts.append(cube_weight * (pw[:2] - obs["gem_xy"]))
@@ -883,6 +885,7 @@ def verify_multisource_solution(
         "verified_at": datetime.now().isoformat(timespec="seconds"),
         "passed": overall,
         "candidate_geometry": copy.deepcopy(geom),
+        "local_pan_correction": copy.deepcopy(cand_cfg["geometry"].get("local_pan_correction")),
         "locked_transforms": copy.deepcopy(locked),
         "gate1_boards_and_p1": gate1,
         "gate2_e2e_cubes_and_handeye": gate2,
@@ -929,6 +932,8 @@ def apply_kinematics_to_task2_config(
                 raise ValueError(f"Candidate geometry mismatch for {key}; re-run verify for this solution")
 
     existing = json.loads(target_resolved.read_text(encoding="utf-8"))
+    if not force and verify_data.get("local_pan_correction") != existing["geometry"].get("local_pan_correction"):
+        raise ValueError("Local pan correction changed since verification; re-run verify")
     updated = copy.deepcopy(existing)
     for key in ("base_mount_transform", "model_zero_deg", "gravity_compliance_deg_per_nm", "joint_axis_tilt_deg"):
         updated["geometry"][key] = np.asarray(geom[key], dtype=float).tolist()

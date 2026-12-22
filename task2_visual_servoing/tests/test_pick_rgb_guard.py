@@ -5,8 +5,11 @@ import cv2
 import numpy as np
 
 from ..config.loader import load_config
+from ..core.kinematics import SO101Kinematics
 from ..perception.cube_model_rgbd import detect_blue_cube_from_rgb, project_cube_silhouette
 from ..perception.gemini305_rgbd import PartialCubeObservation, build_workspace_roi_mask, guarded_shift_mm
+from ..perception.wrist_tracker import WristBlueTracker
+from ..scripts.test_task2_pbvs_sim_offline import BLUE, GeminiRenderer, observation
 
 
 class PickRGBGuardTest(unittest.TestCase):
@@ -35,6 +38,35 @@ class PickRGBGuardTest(unittest.TestCase):
         return detect_blue_cube_from_rgb(
             bgr, self.K, self.dist, self.T, self.roi, self.hsv, self.table,
             workspace_xy_mm=self.workspace, ignore_mask=mask, report_partial=report_partial)
+
+    def test_same_center_yaw_sweep_at_three_recorded_arm_poses(self):
+        # 只改变蓝块偏航，隔离理想轮廓下的角度影响。共用 FK 不检验实物机械误差。
+        cfg = load_config()
+        kin, camera = SO101Kinematics(cfg), GeminiRenderer(cfg)
+        tracker = WristBlueTracker(cfg, kin, yolo_gate=False)
+        top = camera.table_z + camera.edge
+        green = observation([239., -27., top], 12.)
+        for x, y, angles in (
+            (280.774, 126.697, [-36.4396, -.9231, 18.5495, 54.2857, -87.8681]),
+            (253.536, 147.301, [-44., -8.1319, 27.956, 52.4396, -79.8681]),
+            (253.753, 78.879, [-29.1429, -23.5165, 44.5714, 51.3846, -70.022]),
+        ):
+            xyz, q = np.array([x, y, top]), np.asarray(angles)
+            for yaw in range(0, 91, 15):
+                with self.subTest(x=x, y=y, yaw=yaw):
+                    rgb, _, _ = camera.render(green, observation(xyz, yaw))
+                    ext = detect_blue_cube_from_rgb(rgb, camera.K, camera.dist, camera.T_base_ext,
+                                                    camera.roi, self.hsv, camera.table_z,
+                                                    workspace_xy_mm=self.workspace)
+                    hull, _ = project_cube_silhouette(xyz, yaw, kin.K, kin.dist, kin.forward_camera(q))
+                    image = np.full((*cfg["image_size"][::-1], 3), 38, np.uint8)
+                    cv2.fillConvexPoly(image, np.rint(hull).astype(np.int32), BLUE)
+                    tracker.reset()
+                    wrist = tracker.observe(image, 1., q, np.zeros(5), top)
+                    self.assertIsNotNone(ext)
+                    self.assertIsNotNone(wrist)
+                    self.assertFalse(wrist.partial_occlusion)
+                    self.assertLess(np.linalg.norm(wrist.center_base_mm - ext.center_xyz_base_mm), .5)
 
     def test_partial_edge_observations_are_not_motion_estimates(self):
         errors = []

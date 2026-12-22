@@ -2,6 +2,8 @@
 
 ## 当前摘要与记录导航
 
+- **12 月 22 日 [双机缓降回放](#dual-replay)**　新增离线 `--dual-camera`，5 段 453 帧均生成计划。记录原图与 Gemini 同周期估计，实机日志格式不变。待同中心分角度实机复测。
+
 - **12 月 22 日 [Gemini 遮挡定位](#partial-edges)**　新增仅供观察的坐标与边缘误差，19:30 实录按原图去重共 1 张常规、26 张遮挡。离线通过，待实机核对显示与停等。
 
 - **12 月 22 日两段预调角、F6 停稳与抬升视觉复核日志**　[新增事件与字段](#pre-tilt-plunge-v2)。`pick_plunge` 新增 `plunge_mode` 与 `pre_tilt_z_mm`；新增 `pick_pre_tilt_done`、`pick_pre_tilt_recheck` 与 `pick_post_lift_verify` 事件；`grip_sample` 新增 `tick_delta`、`settled`、`post_goal_s`（旧日志可缺省）。`T_tool_cam` 重标暂缓为重点待修对象，保持暂停实抓。
@@ -46,6 +48,21 @@
 | [`#p0-review`](#p0-review) / [`#p0-fixes`](#p0-fixes) | `452a3df` 默认启用复核、冻结双层防护与三项边界修复回归 |
 
 ---
+
+<a id="dual-replay"></a>
+
+## 2026-12-22 双机缓降门限回放
+
+在仓库根目录执行，使用 20:56 至 21:03 的 5 段缓降。21:00:19 在求解悬停时退出，没有缓降段。
+
+```bash
+.venv-arm/bin/python -m task2_visual_servoing.scripts.replay_wrist_descent --cpu --dual-camera \
+  outputs/task2-so101-runs/run-20261222-{205644,210120,210214,210303,210345}-*
+```
+
+- 默认沿用原腕部单流回放。`--dual-camera` 读取 `tracking_top_z_mm` 全精度定高，`gemini_mm` 的 Z 仅用于核对三位小数舍入。使用同周期 `gemini_s`、`confidence`、`gemini_yaw_deg`、`gemini_shift_margin_mm`，复用生产时效过滤、腕部重获和静止缓降悬停锚点。未使用遮挡诊断坐标，也未重新解算整段外置图。腕图按 `q_image_deg` 重跑，机械臂反馈仍为实录。
+- `recorded` / `planned` 只数原本下探的段落。新增 `dual_checked` / `dual_planned` 包括原先被拒的段落。任一输入没有缓降（`no_descent`）、任何段没有双机读数或没生成计划时，双机回放返回非零。各段 `first` 给出首次非流式、非保持决策，`dual_camera_xy_diff_mm` 是实际锁点门限读数（mm），`pan_correction_deg` 是腕图曝光姿态的等效 J1 模型角修正（度）。原 `max_xy_difference_mm` 只比较新旧腕部坐标。
+- [5 段结果](Task2视觉伺服与深度感知规划.md#local-pan)。21:03:03 的 11 帧依靠 Gemini RGB 重获，遗漏这一输入会在第 104 拍回抬。补齐后第 151 拍双机差 1.71 mm。仅复算第一次计划，后续执行、接触及抬升须现场验证。
 
 <a id="partial-edges"></a>
 

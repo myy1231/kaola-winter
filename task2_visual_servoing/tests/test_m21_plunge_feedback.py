@@ -52,7 +52,7 @@ class PlungeFeedbackTest(unittest.TestCase):
 
     def test_measured_tilt_and_ideal_encoder(self):
         self.assertAlmostEqual(self.path[0][1], 24.25, delta=.02)
-        np.testing.assert_allclose(self.path[-1], [-34.97, 25.17, -1.59, 48.26, -114.96], atol=.02)
+        np.testing.assert_allclose(self.path[-1], [-34.95, 25.18, -1.60, 48.26, -115.01], atol=.02)
         self.plunge()
         self.assertLess(max(e["plunge_xy_error_mm"] for e in self.moves()), .6)
         self.assertEqual(self.events[-1]["event"], "smooth_done")
@@ -344,13 +344,13 @@ class PlungeFeedbackTest(unittest.TestCase):
 
     def test_recorded_violation_freezes_even_after_guard_snapshot(self):
         error = np.linalg.norm(self.kin.forward_tcp(self.last)[:2, 3] - self.tcp[:2])
-        self.assertAlmostEqual(error, 5.216917, places=5)
+        self.assertAlmostEqual(error, 5.200320, places=5)
 
         def disturb():
             self.bus.position.update(_PickEncoder(self.last).position)
             return False  # 上层尚未看到最新反馈。
 
-        with self.assertRaisesRegex(servo_bus.MotionCanceled, "5.217"):
+        with self.assertRaisesRegex(servo_bus.MotionCanceled, r"5\.200"):
             self.plunge(check_cancel=disturb)
         self.assertEqual(self.moves(), [])
         self.assertEqual(self.events[-1]["event"], "freeze")

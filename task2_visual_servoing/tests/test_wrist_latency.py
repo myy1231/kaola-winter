@@ -185,8 +185,10 @@ class WristLatencyCalibrationTest(unittest.TestCase):
     def test_static_stability_improvement_from_25ms_to_calibrated(self) -> None:
         """真实延迟 85 ms 时，25 ms 配置产生明显伪速度；补偿后静物定位误差与伪速度大幅下降。"""
         true_s = 0.085
+        # 固定 c6b2c86 的关节激励起点，避免重新求 IK 改变取整相位而丢掉原超速样本。
+        center = np.array([-8.11912002, -32.91144465, 19.77855239, 86.09927654, -90.46])
         tq, q, tv, corners, valid, tags = _synthesize_trial(
-            self.kin, self.q_center, self.obj_points, self.T_board, true_s,
+            self.kin, center, self.obj_points, self.T_board, true_s,
             seed=7, jitter_s=0.0015, pixel_noise_px=0.25, quantize_ticks=True,
         )
         motion_mask = valid & np.isin(tags, ["yaw", "pitch_z"])
