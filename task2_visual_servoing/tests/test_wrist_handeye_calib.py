@@ -329,9 +329,16 @@ class WristHandEyeCalibTest(unittest.TestCase):
             }), encoding="utf-8")
             pos_rep_path = tmp_dir / "pos_report.json"
             pos_img_path = tmp_dir / "pos_gate2.png"
+            # 模拟独立图像输入；无实拍时禁止以遮挡区代替。合成图仅测图像测量与控制流。
+            photo = tmp_dir / "jaw.png"
+            im = np.zeros((720, 1280, 3), np.uint8)
+            cv2.fillPoly(im, [np.int32(self.cfg["wrist_tracker"]["exclude_polygons"][0])], (255, 80, 0))
+            self.assertTrue(cv2.imwrite(str(photo), im))
+            self.assertFalse(evaluate_gate2_zero_fk(self.cfg, self.kin, T_b2)["passed"])
             rc_pos = calib_main([
+
                 "verify",
-                "--solution", str(good_sol_path),
+                "--solution", str(good_sol_path), "--wrist-image", str(photo),
                 "--out", str(pos_rep_path),
                 "--overlay-out", str(pos_img_path),
             ])
@@ -347,12 +354,23 @@ class WristHandEyeCalibTest(unittest.TestCase):
             # 3) 单项门限失败拦截：仅 Gate 1 超限（RMSE=2.3 px）必须整体 REJECT
             bad_g1_rep = verify_calibration(
                 self.cfg, self.kin, T_b2,
-                solution={"rmse_px": 2.3, "loo_rmse_px": 2.6, "num_poses": 12},
+                sample_wrist_image=photo, solution={"rmse_px": 2.3, "loo_rmse_px": 2.6, "num_poses": 12},
             )
             self.assertFalse(bad_g1_rep["passed"])
             self.assertFalse(bad_g1_rep["gate1_chessboard"]["passed"])
             self.assertTrue(bad_g1_rep["gate2_zero_fk_geometry"]["passed"])
             self.assertTrue(bad_g1_rep["gate3_historical_cross_f5"]["passed"])
+
+            # 只移动实拍参照，遮挡区和 PCB 不变。会话不能用单张好图覆盖坏帧。
+            bad = tmp_dir / "shifted.png"
+            self.assertTrue(cv2.imwrite(str(bad), np.roll(im, 10, axis=0)))
+            measured = evaluate_gate2_zero_fk(self.cfg, self.kin, T_b2, jaw_images=[photo, bad])
+            self.assertFalse(measured["passed"])
+            self.assertEqual(measured["photos_passed"], 1)
+            self.assertFalse(evaluate_gate2_zero_fk(
+                self.cfg, self.kin, T_b2, jaw_images=[photo] * 4 + [tmp_dir / "missing.png"])["passed"])
+            self.assertFalse(evaluate_gate2_zero_fk(
+                self.cfg, self.kin, T_b2, jaw_images=[bad], sample_wrist_image=photo)["passed"])
 
             # 4) 仅 Gate 2 失败拦截（PCB X 偏 +2.0 mm）
             T_bad_g2 = T_b2.copy()
@@ -386,6 +404,13 @@ class WristHandEyeCalibTest(unittest.TestCase):
             task1_cam = Path(__file__).resolve().parents[2] / "config" / "wrist-camera.json"
             with self.assertRaises(ValueError):
                 apply_calibration_to_wrist_config(sol_path, pass_rep, task1_cam, force=True)
+
+            with self.assertRaises(ValueError):
+                apply_calibration_to_wrist_config(sol_path, pass_rep, target)
+            pass_rep.write_text(json.dumps({
+                "passed": True, "candidate_tool_from_camera": T_new.tolist(),
+                "gate2_zero_fk_geometry": {"reference": "wrist_photo_v1", "passed": True},
+            }), encoding="utf-8")
 
             # 验收通过 -> 通过 CLI 执行原子写回并生成备份文件
             rc = calib_main([

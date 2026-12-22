@@ -1471,15 +1471,40 @@ def _evaluate_gate1(solution: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def _measure_fixed_jaw(image: np.ndarray, projected: np.ndarray, top_y: float) -> dict:
+    """在 1280×720 腕图中独立取固定指蓝色连通域。种子和取样行固定，不追随待验外参。"""
+    if image.shape != (720, 1280, 3):
+        raise ValueError("expected a 1280x720 BGR wrist frame")
+    blue = cv2.inRange(cv2.cvtColor(image, cv2.COLOR_BGR2HSV), (87, 95, 50), (125, 255, 255))
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(blue)
+    label = labels[545, 530]
+    if not label:
+        raise ValueError("no blue fixed jaw at reference pixel")
+    x, y, width, height, _ = stats[label]
+    if not (250 <= x < 500 and 430 <= y <= 520 and 550 <= x + width <= 640 and y + height >= 710):
+        raise ValueError("fixed jaw clipped or merged with another object")
+    dx = []
+    for row in range(490, 705, 2):
+        observed = np.flatnonzero(labels[row] == label)
+        model = np.flatnonzero(projected[row])
+        if len(observed) and len(model):
+            dx.append(int(model[0]) - int(observed[0]))
+    if len(dx) < 90:
+        raise ValueError("insufficient common fixed jaw scanlines")
+    return {"top_y_px": int(y), "top_dy_px": float(top_y - y),
+            "left_dx_px": float(np.median(dx)), "scanlines": len(dx)}
+
+
 def evaluate_gate2_zero_fk(
     cfg: dict[str, Any],
     kin: SO101Kinematics,
     T_tool_cam: np.ndarray,
     *,
     sample_wrist_image: Path | None = None,
+    jaw_images: list[Path] | None = None,
     overlay_out: Path | None = None,
 ) -> dict[str, Any]:
-    """门限 2（零 FK 独立几何核验）：固定指 CAD 投影 vs `exclude_polygons[0]` + CAD 支架 PCB X 中心。"""
+    """门限 2（零 FK 独立几何核验）：固定指实拍边缘、遮挡覆盖及 CAD 支架 PCB X 中心。"""
     w, h = (int(v) for v in cfg["image_size"])
     with np.load(cfg["geometry"]["clearance_envelope_file"], allow_pickle=False) as env:
         fixed_all = env["fixed_jaw_mm"].astype(float)
@@ -1523,38 +1548,47 @@ def evaluate_gate2_zero_fk(
     max_outside_px = float(np.max(outside))
     inside_3px_frac = float(np.mean(signed >= -GATE2_MAX_FIXED_JAW_P95_OUTSIDE_PX))
 
-    # 同时检查指尖最高点 Y 差与左侧主轮廓 X 差（防止向多边形内部深缩而漏检）
-    m_poly = np.zeros((h, w), dtype=np.uint8)
-    cv2.fillPoly(m_poly, [np.rint(poly0).astype(np.int32)], 1)
-    hull_f = cv2.convexHull(uv_in.astype(np.float32)).reshape(-1, 2)
+    # 遮挡多边形有留边，只用于上面的越界检查。几何残差按原图逐帧计算。
     m_jaw = np.zeros((h, w), dtype=np.uint8)
-    cv2.fillConvexPoly(m_jaw, np.rint(hull_f * 16.0).astype(np.int32), 1, shift=4)
-    left_diffs = []
-    for y in range(490, min(h - 10, 705), 2):
-        xp = np.flatnonzero(m_poly[y] > 0)
-        xj = np.flatnonzero(m_jaw[y] > 0)
-        if len(xp) and len(xj):
-            left_diffs.append(float(xj[0] - xp[0]))
-    median_left_dx_px = float(np.median(left_diffs)) if left_diffs else float("nan")
+    hull_f = cv2.convexHull(uv_all.astype(np.float32))
+    cv2.fillConvexPoly(m_jaw, np.rint(hull_f * 16).astype(np.int32), 1, shift=4)
     tip_top_uv = uv_in[int(np.argmin(uv_in[:, 1]))]
-    poly_top_y = float(poly0[:, 1].min())
-    top_dy_px = float(tip_top_uv[1] - poly_top_y)
+    images = jaw_images if jaw_images is not None else ([sample_wrist_image] if sample_wrist_image else [])
+    measurements = []
+    for path in images:
+        frame = cv2.imread(str(path)) if path.is_file() else None
+        try:
+            if frame is None:
+                raise ValueError("missing or unreadable image")
+            item = _measure_fixed_jaw(frame, m_jaw, tip_top_uv[1])
+            ok = (abs(item["top_dy_px"]) <= GATE2_MAX_FIXED_JAW_TOP_DY_PX
+                  and abs(item["left_dx_px"]) <= GATE2_MAX_FIXED_JAW_LEFT_DX_PX)
+            measurements.append({"image": str(path), **item, "passed": ok})
+        except ValueError as exc:
+            measurements.append({"image": str(path), "passed": False, "error": str(exc)})
+    valid = [item for item in measurements if "error" not in item]
+    count_ok = sum(item["passed"] for item in valid)
+    top_dy_px = float(np.median([item["top_dy_px"] for item in valid])) if valid else None
+    median_left_dx_px = float(np.median([item["left_dx_px"] for item in valid])) if valid else None
+    # 所有输入均需可测，至少 80% 同时满足原有顶端和左缘门限，避免正负误差抵消。
+    geometry_ok = bool(valid) and len(valid) == len(images) and count_ok * 5 >= len(images) * 4
+    if valid and jaw_images is not None:
+        sample_wrist_image = Path(max(valid, key=lambda v: max(
+            abs(v["top_dy_px"]) / GATE2_MAX_FIXED_JAW_TOP_DY_PX,
+            abs(v["left_dx_px"]) / GATE2_MAX_FIXED_JAW_LEFT_DX_PX))["image"])
+    dy_text = f"{top_dy_px:+.1f}" if valid else "N/A"
 
     pcb_ok = abs(pcb_x_err_mm) <= GATE2_PCB_X_TOL_MM
     jaw_out_ok = p95_outside_px <= GATE2_MAX_FIXED_JAW_P95_OUTSIDE_PX
-    jaw_top_ok = abs(top_dy_px) <= GATE2_MAX_FIXED_JAW_TOP_DY_PX
-    jaw_left_ok = np.isfinite(median_left_dx_px) and abs(median_left_dx_px) <= GATE2_MAX_FIXED_JAW_LEFT_DX_PX
-    passed = pcb_ok and jaw_out_ok and jaw_top_ok and jaw_left_ok
+    passed = pcb_ok and jaw_out_ok and geometry_ok
 
     reasons = []
     if not pcb_ok:
         reasons.append(f"PCB X={pcb_x_mm:.2f} mm (CAD {cad_bracket_x_mm:.2f} ± {GATE2_PCB_X_TOL_MM:.1f} mm, err={pcb_x_err_mm:+.2f} mm)")
     if not jaw_out_ok:
         reasons.append(f"fixed_jaw p95 outside exclude_polygons[0]={p95_outside_px:.2f} px > {GATE2_MAX_FIXED_JAW_P95_OUTSIDE_PX:.1f} px")
-    if not jaw_top_ok:
-        reasons.append(f"fixed_jaw tip top_dy={top_dy_px:+.1f} px (limit ±{GATE2_MAX_FIXED_JAW_TOP_DY_PX:.1f} px)")
-    if not jaw_left_ok:
-        reasons.append(f"fixed_jaw left_edge dx={median_left_dx_px:+.1f} px (limit ±{GATE2_MAX_FIXED_JAW_LEFT_DX_PX:.1f} px)")
+    if not geometry_ok:
+        reasons.append(f"fixed jaw photos: {len(valid)}/{len(images)} measurable, {count_ok} within limits")
 
     # 生成类似 jaw_tips_wrist_bottom_zoom 的直觉叠加图（白=exclude_polygons，红=旧配置，黄=候选新解）
     overlay_saved = None
@@ -1562,8 +1596,14 @@ def evaluate_gate2_zero_fk(
         canvas = None
         if sample_wrist_image is not None and sample_wrist_image.is_file():
             canvas = cv2.imread(str(sample_wrist_image))
-        if canvas is None:
+        if canvas is None or canvas.shape != (h, w, 3):
             canvas = np.full((h, w, 3), 28, dtype=np.uint8)
+        if valid:
+            observed = cv2.inRange(cv2.cvtColor(canvas, cv2.COLOR_BGR2HSV), (87, 95, 50), (125, 255, 255))
+            _, labels = cv2.connectedComponents(observed)
+            outline = (labels == labels[545, 530]).astype(np.uint8)
+            contours, _ = cv2.findContours(outline, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            cv2.drawContours(canvas, contours, -1, (0, 255, 0), 2)
         for poly in cfg["wrist_tracker"].get("exclude_polygons", ()):
             cv2.polylines(canvas, [np.rint(np.asarray(poly, dtype=float)).astype(np.int32)], True, (255, 255, 255), 2, cv2.LINE_AA)
 
@@ -1585,12 +1625,12 @@ def evaluate_gate2_zero_fk(
         verdict_s = "PASS" if passed else "FAIL"
         cv2.putText(
             crop,
-            f"Gate2 [{verdict_s}] PCB_X={pcb_x_mm:.2f}mm (CAD {cad_bracket_x_mm:.2f}) | p95_out={p95_outside_px:.2f}px dy={top_dy_px:+.1f}px",
+            f"Gate2 [{verdict_s}] PCB_X={pcb_x_mm:.2f}mm (CAD {cad_bracket_x_mm:.2f}) | p95_out={p95_outside_px:.2f}px median dy={dy_text}px",
             (10, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (255, 255, 255), 2, cv2.LINE_AA,
         )
         cv2.putText(
             crop,
-            "WHITE=exclude_polygons | RED=current wrist_camera.json | YELLOW=candidate T_tool_cam",
+            "GREEN=photo | WHITE=exclusion | RED=current | YELLOW=candidate | worst photo",
             (10, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (220, 220, 220), 1, cv2.LINE_AA,
         )
         overlay_out.parent.mkdir(parents=True, exist_ok=True)
@@ -1610,10 +1650,15 @@ def evaluate_gate2_zero_fk(
         "fixed_jaw_tip_top_uv": tip_top_uv.tolist(),
         "fixed_jaw_top_dy_px": top_dy_px,
         "fixed_jaw_left_edge_dx_px": median_left_dx_px,
+        "reference": "wrist_photo_v1",
+        "photos": measurements,
+        "photos_passed": count_ok,
+        "overlay_image": str(sample_wrist_image) if sample_wrist_image else None,
         "overlay_path": overlay_saved,
         "thresholds": {
             "pcb_x_tol_mm": GATE2_PCB_X_TOL_MM,
             "max_p95_outside_px": GATE2_MAX_FIXED_JAW_P95_OUTSIDE_PX,
+            "min_photo_pass_fraction": 0.8,
             "max_top_dy_px": GATE2_MAX_FIXED_JAW_TOP_DY_PX,
             "max_left_dx_px": GATE2_MAX_FIXED_JAW_LEFT_DX_PX,
         },
@@ -1891,17 +1936,13 @@ def verify_calibration(
     """执行三重独立硬验收并返回结构化报告。"""
     repo_root = Path(__file__).resolve().parents[2]
     resolved_runs = _resolve_default_history_runs(repo_root) if run_dirs is None else list(run_dirs)
-    # 门限 2 叠加图默认借用 191214 预抓腕部原图（倒数第二帧，避免末帧碰块后背景抖动）
-    bg_img = sample_wrist_image
-    if bg_img is None and resolved_runs:
-        for rdir in reversed(resolved_runs):
-            bmps = sorted((rdir / "wrist").glob("*.bmp"))
-            if bmps:
-                bg_img = bmps[-2] if len(bmps) >= 2 else bmps[-1]
-                break
-
+    photos = None
+    if solution and solution.get("pose_ids"):
+        folder = solution.get("session_dir")
+        photos = [Path(folder) / pid / "wrist.png" for pid in solution["pose_ids"]] if folder else []
     g1 = _evaluate_gate1(solution)
-    g2 = evaluate_gate2_zero_fk(cfg, kin, T_tool_cam, sample_wrist_image=bg_img, overlay_out=overlay_out)
+    g2 = evaluate_gate2_zero_fk(cfg, kin, T_tool_cam, sample_wrist_image=sample_wrist_image,
+                                jaw_images=photos, overlay_out=overlay_out)
     g3 = evaluate_gate3_historical_runs(cfg, kin, T_tool_cam, resolved_runs, frames_per_run=frames_per_run)
     overall = bool(g1["passed"] and g2["passed"] and g3["passed"])
     return {
@@ -1972,6 +2013,9 @@ def run_verify(args: argparse.Namespace) -> int:
             T_cand = np.asarray(ga["tool_from_camera"], dtype=float)
         else:
             T_cand = np.asarray(solution["tool_from_camera"], dtype=float)
+        if args.use_gemini_anchored:
+            # 锚定解无独立 LOO 时不得借用自由解的指标。
+            solution = {**solution, **ga, "loo_rmse_px": ga.get("loo_rmse_px")}
         default_out_dir = sol_path.parent
     else:
         raise ValueError("Specify either --solution <solution.json|session_dir> or --wrist-camera <json>")
@@ -2038,6 +2082,12 @@ def apply_calibration_to_wrist_config(
         T_new = np.asarray(sol_data["gemini_anchored"]["tool_from_camera"], dtype=float)
     else:
         T_new = np.asarray(sol_data["tool_from_camera"], dtype=float)
+
+    if not force:
+        gate = verify_data.get("gate2_zero_fk_geometry", {})
+        if (gate.get("reference") != "wrist_photo_v1" or not gate.get("passed")
+                or not np.array_equal(verify_data.get("candidate_tool_from_camera"), T_new)):
+            raise ValueError("Missing photo verification for this candidate; run verify again")
 
     # 校验刚体正交性
     if T_new.shape != (4, 4) or not np.isfinite(T_new).all():
@@ -2188,7 +2238,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--use-gemini-anchored", action="store_true", help="验收 solution.json 中的 Gemini 锚定解")
     p_ver.add_argument("--run-dirs", type=Path, nargs="*", default=None, help="门限 3 历史实录目录（默认自动匹配 3 份跨 F5 实录）")
     p_ver.add_argument("--frames-per-run", type=int, default=3, help="门限 3 每份实录抽检帧数（默认 3）")
-    p_ver.add_argument("--wrist-image", type=Path, default=None, help="门限 2 叠加图使用的腕部实拍背景图")
+    p_ver.add_argument("--wrist-image", type=Path, default=None, help="无会话时用于门限 2 的单张诊断图，不能覆盖会话原图")
     p_ver.add_argument("--overlay-out", type=Path, default=None, help="门限 2 夹指叠加图输出路径")
     p_ver.add_argument("--out", type=Path, default=None, help="verify_report.json 输出路径")
 

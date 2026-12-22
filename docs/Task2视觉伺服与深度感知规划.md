@@ -3,7 +3,7 @@
 ## 共享进度 · 实机与 P0（2026-12-21）
 
 - **12 月 22 日 [两段式预调角直插（变体 2）、F6 停稳防空抓与抬升视觉复核合入（仅离线通过）](#pre-tilt-plunge-v2)**　按组长确认直接合入三项精度与防误判加固：① `task2.json` 默认启用 `plunge_mode="pre_tilt_guarded"`（`pre_tilt_clearance_mm=25.0`、`pre_tilt_tilt_policy="min"`、`preferred_fixed_gap_mm=5.5`、`pre_tilt_wrist_recheck=false`），阶段 A 在高空安全区完成最小可行俯角切换与固定指让位并停稳，阶段 B 恒定俯角垂直直插并保留 `_PlungeFeedback` 轻守卫；② 加固 `servo_bus.close_gripper_and_verify`（`holding_max_tick_delta=1`、`holding_settle_s=0.15`），要求指令抵达闭合目标且指爪速度停稳后连续确认并驻留 `0.15 s`，彻底消除空抓闭合途中 PWM 假阳性与小角度起升接触微抖；③ 新增 `verify_post_lift_grasp_rgbd`（`state_machine.post_lift_verify`，默认开启，3 帧同步 RGB-D 至少 2 帧确认离桌 `≥ 20 mm`、偏心 `≤ 15 mm`、倾角/偏航差 `≤ 15°` 且桌面无残留蓝块），全流程与 `--pick-only` 均在抬升后切回 RGB-D 复核，未通过则保夹爪目标原地冻结中止。离线验证（`codex/task2-sim@0a271f7` 只读）：全量单测 **375/375**、两种 `--dry-run`、IBVS `4/4`、实录预抓 `--from-plunge` **100/100**（`0.85s/0.95s` 零碰块，最大滑移 `1.97/1.81 mm`）、近中区 `--near-grid` **48/48**（`0.85s/0.95s` 零碰块，最大滑移 `1.49 mm`、最大写步 `151` 远优于原 `651`），`preferred_fixed_gap_mm=5.5` 下 `+1/+2 mm` 固定指正向偏置零提前碰块。未连接真机，未修改 Task 1 或仿真树。
-- **重点待处理对象（暂缓修复）· `T_tool_cam` 腕部手眼重标**　[12 月 22 日两轮手眼对照](#handeye-215350)两轮各 15 姿均 REJECT，存在跨姿态相关偏差（肩肘姿态与等效横向偏转有关，尚未定位具体关节）及固定指遮挡边界与实拍不重合。按组长明确指示，**当前暂不处理 `T_tool_cam` 重标，记为高优先级重点待修对象，后续专项排查后再修复**；期间保持 `wrist_camera.json` 不变、`pre_tilt_wrist_recheck=false`、`max_dual_camera_xy_diff_mm=2.5` 硬拦截与暂停实机抓取。
+- **12 月 22 日 [固定指实拍验收](#jaw-photo)**　已恢复专项排查，旧两轮按实拍复核，第二轮仅 Gate 2 通过。下一步设计低位补采，保留外参和 2.5 mm 双机门卫，暂停实抓。
 - **12 月 22 日 [19:12 碰块归因复核](#contact-338)**　旧腕部外参偏差很可能显著侵蚀固定指余量，立面偏心主要影响该帧切向。无法证明 FK 与 Gemini 在接触时各自无误或修外参即可消除碰撞。两参数仅作离线对照。
 - **12 月 21 日晚 [手眼重标工具、3D 拟合与双机门卫](#wrist-calib-3dfit)**　现已离线落地：① `calibrate_wrist_handeye.py` 多姿态重标（`capture --dry-run` 15 姿 `F5 ∈ {-50,-90,-130}°` / `F4 ≤ 86°`、`solve` 6DoF LM+LOO、`verify` 三重硬门限、`apply` 原子写回 Task 2，暂未改 `wrist_camera.json` 数值）；② `WristBlueTracker` 8 顶点 3D 立方体轮廓精修（`fit_3d_cube=true`，流式中位 `1.27 ms`，消 H1 `3.3–10.3 mm`）；③ `FINAL_GRASP` 前双相机 XY 一致性硬门卫（`max_dual_camera_xy_diff_mm=2.5`）及日志字段，清理过时 `T_ext_wrist`。全量单测 365/365、IBVS 4/4 及两种 `--dry-run` 通过；[21:48 实采 15 姿](#handeye-214839)三项验收均失败，未写回。先查跨姿态运动学与安装重复性，暂停抓取。
 - **12 月 21 日 19:12 实机暂停**　[现场与离线边界](#field-1221)。实机预抓下限 20° 已进入末段，固定指碰到蓝块，疑似顶棱。下探后横偏超限，回抬失败，未闭爪，现场已安全停机。按组长要求改为静止预抓 18°–28.5°，尚未上机。[越界不再自动回抬](#plunge-stop)，仅离线验证。[预抓实录起步](#plunge-replay)复现固定指提前接触。[肩轴下行细分](#plunge-lead)已降低仿真横偏。
@@ -54,6 +54,7 @@
 | [`#table-replay`](#table-replay) | 2026-12-20 裸桌自检实录复查、质量加权精修与跨日期重放 |
 | [`#contact-338`](#contact-338) | 19:12 碰块的外参、投影与轨迹余量复核 |
 | [`#pre-tilt-plunge-v2`](#pre-tilt-plunge-v2) | 2026-12-22 两段式高空预调角直插（变体 2）、F6 停稳防空抓与抬升视觉复核合入与离线验证 |
+| [`#jaw-photo`](#jaw-photo) | Gate 2 实拍几何验收、旧两轮回归 |
 | [`#handeye-215350`](#handeye-215350) | 两轮实采配对、留一法对照与固定指投影复核（重点待修阻塞） |
 | [`#handeye-214839`](#handeye-214839) | 12 月 21 日 15 姿实采、验收拒绝及离线对照 |
 | [`#wrist-calib-3dfit`](#wrist-calib-3dfit) | 12 月 21 日双相机 5 mm 定位差初查、P0 多姿手眼标定脚本、P1 腕部 3D 轮廓拟合与 P2 双机 2.5 mm 门卫 |
@@ -334,7 +335,15 @@ Task 2 旨在将系统从 Task 1 的 **“静态开环规划 + 悬停精修（Lo
   - 近中区 `--near-grid`（48 组，同时修复 `replay_static_pick.py` 2D 薄片渲染 `render_top` 误开 `fit_3d_cube=true` 导致的 5 例合成超时）：**48/48** 完成，`0.85 s` 与 `0.95 s` 均 **48/48** 通过 P2 严格接触、**0 提前碰块**，最大滑移 **`1.49 mm`**、最大下探横偏 `3.805 mm`、最大下探写步 `151`。
   - 对抗扰动 `S0/S1/S3` 抽验：未重标历史实录被双相机 `2.5 mm` 门卫 100% 拦截；放行的合成摆位在 `dn=+1/+2 mm` 均 **0 提前碰块**，`S0_zero_pick` 在 `0.95 s` 达到 **100%**（`5/5`）。
 
-**重点待修对象记录（暂缓处理）**　按组长要求，下方 [`#handeye-215350`](#handeye-215350) 暴露的 `T_tool_cam` 多姿手眼重标跨姿态偏差与固定指轮廓问题目前较大，**本轮不予修改，明确登记为高优先级重点待修对象，留待后续专项排查修复**；修复完成前保持 `pre_tilt_wrist_recheck=false`、`wrist_camera.json` 不变与暂停实机抓取。
+**此前暂缓记录（后续已恢复专项排查）**　按组长要求，下方 [`#handeye-215350`](#handeye-215350) 暴露的 `T_tool_cam` 多姿手眼重标跨姿态偏差与固定指轮廓问题目前较大，**本轮不予修改，明确登记为高优先级重点待修对象，留待后续专项排查修复**；修复完成前保持 `pre_tilt_wrist_recheck=false`、`wrist_camera.json` 不变与暂停实机抓取。
+
+<a id="jaw-photo"></a>
+
+### 2026-12-22 固定指实拍验收
+
+`calibrate_wrist_handeye.py verify --solution "$SESSION" --out "$SESSION/verify_photo.json" --overlay-out "$SESSION/gate2_photo.png"`。CAD 从完整投影取凸包再裁剪，避免画外点丢失导致边缘截短。以 1280×720 原图固定种子 (530,545) 的 HSV 蓝色连通域测量顶端与左侧，H 87–125、S≥95、V≥50，490–704 隔行至少 90 行。所有求解姿态均须可测；按本次工程选择至少 80% 同时满足 |dy|≤6、|dx|≤12 px。保留 PCB X ±1 mm 和遮挡覆盖 p95≤3 px，遮挡边界不再充当实物边缘。缺图、混入其他蓝物或换机位须人工复核。常规 apply 拒绝旧报告和候选不匹配；锚定解缺独立 LOO 时不再借用自由解。
+
+本机 214839、215350 两轮各 15 张均可测，各 13 张双边通过，顶端中位 +1.0/+2.9 px，左边均 +2 px。首轮 PCB 超限，次轮 Gate 2 通过，Gate 1/3 均未通过。原报告保留，不写回。下一步补低位数据。
 
 <a id="handeye-215350"></a>
 
