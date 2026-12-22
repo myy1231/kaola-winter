@@ -1600,7 +1600,7 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
             return True
         if release_started:
             return machine.hand_guard and normalize_hand_status(frame.hand) != "clear"
-        return holding_lost or machine._shifted(machine.fresh_green(now, frame.green), machine.locked_green)
+        return holding_lost or machine.fresh_green(now, frame.green) is None
 
     def guard_opening() -> bool:
         frame, now, _ = sample(opening_guard=True)

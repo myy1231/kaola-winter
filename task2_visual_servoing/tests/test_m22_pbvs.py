@@ -387,7 +387,7 @@ class TestM22(unittest.TestCase):
 
     def test_lock_guards_and_recovery(self):
         ctrl = StackedPBVSController(self.cfg, self.kin)
-        for cause in ("nudge", "hand", "lost", "drop"):
+        for cause in ("height", "hand", "lost", "drop"):
             machine = M22StateMachine(self.cfg, self.kin, ctrl)
             elapsed, q = 0., self.q
             dt = 1./30
@@ -411,8 +411,8 @@ class TestM22(unittest.TestCase):
             for step in range(3):
                 t = elapsed + dt * (step+1)
                 green = replace(self.green, timestamp_s=t)
-                if cause == "nudge":
-                    green = observation(self.green.center_xyz_base_mm+[5., 0., 0.], self.green.yaw_deg+6., t)
+                if cause == "height":
+                    green = replace(green, measured_top_z_mm=self.green.top_z_mm + 5.)
                 elif cause == "lost":
                     green = None
                 blue = held_cube(self.kin, q, ctrl, np.zeros(3), 0., 40., t)
@@ -1110,25 +1110,52 @@ class TestM22(unittest.TestCase):
                 self.assertEqual(machine.place_tilt_deg, 0.)
                 self.assertTrue(machine.place_tilt_warning)
 
-    def test_green_drift_and_negative_top_drop_block_release(self):
+    def test_static_green_xy_yaw_noise_cannot_reset_lock_or_block_descent(self):
         machine, ctrl, q = self._release_machine()
-        shifted_xy = observation(self.green.center_xyz_base_mm + [4., 0., 0.], self.green.yaw_deg, 1.)
-        shifted_yaw = observation(self.green.center_xyz_base_mm, self.green.yaw_deg+4., 1.)
-        lower = replace(self.green, measured_top_z_mm=self.green.top_z_mm-5., timestamp_s=1.)
-        jitter = replace(self.green, measured_top_z_mm=self.green.top_z_mm-3., timestamp_s=1.)
-        self.assertFalse(machine._shifted(shifted_xy, self.green))
-        self.assertFalse(machine._shifted(shifted_yaw, self.green))
-        self.assertFalse(machine._shifted(jitter, self.green))
-        self.assertTrue(machine._shifted(lower, self.green))
+        machine.hand_guard = False
+        machine.locked_green = machine._anchor = None
+        q = machine._ik_bottom(np.r_[self.green.center_xyz_base_mm[:2],
+                                     self.green.top_z_mm + machine.stack["hover_clearance_mm"]],
+                               machine.hover_tilt_deg, self.green.yaw_deg, q, ctrl.blue_pose(q), lowest_z=True)
+
+        def sample(i):
+            t = i / 30.
+            sign = 1 if i % 2 else -1
+            green = observation(self.green.center_xyz_base_mm + [6.*sign, 0., 0.],
+                                self.green.yaw_deg + 7.*sign, t)
+            blue = held_cube(self.kin, q, ctrl, np.zeros(3), 0., 40., t)
+            return machine.step(t, q, np.zeros(5), green, blue, True, "clear", frame_timestamp_s=t)
+
+        with patch.object(machine, "_plan_transit", return_value=None) as plan:
+            for i in range(machine.stack["green_lock_frames"]):
+                sample(i)
+            self.assertEqual(machine.state, State.TRACK_HOVER)
+            target = machine.locked_green
+            np.testing.assert_allclose(target.center_xyz_base_mm, self.green.center_xyz_base_mm)
+            self.assertAlmostEqual(target.yaw_deg, self.green.yaw_deg)
+            for i in range(i+1, 40):
+                sample(i)
+                self.assertIs(machine.locked_green, target)
+                self.assertIn(machine.state, (State.TRACK_HOVER, State.GUARDED_DESCENT))
+            self.assertEqual(machine.state, State.GUARDED_DESCENT)
+            self.assertIs(machine._anchor, target)
+            plan.assert_called_once()
+            machine.state = State.LOCK_GREEN_TARGET
+            sample(40)
+            self.assertIs(machine.locked_green, target)
+            self.assertTrue(plan.call_args.kwargs["skip_transit"])
+
+    def test_release_guard_checks_green_height_and_freshness_without_xy_yaw_drift(self):
+        machine, _, _ = self._release_machine()
         machine._clear_since = .1
         machine._last_hand_stamp = .99
-        for obs in (shifted_xy, shifted_yaw, lower):
+        noisy = observation(self.green.center_xyz_base_mm + [6., 0., 0.], self.green.yaw_deg+7., 1.)
+        self.assertTrue(machine.release_guard_ok(1., noisy, holding_ok=True, hand_intrusion="clear",
+                                                 frame_timestamp_s=1.))
+        for obs in (None, replace(noisy, timestamp_s=0.),
+                    replace(noisy, measured_top_z_mm=self.green.top_z_mm-5.)):
             self.assertFalse(machine.release_guard_ok(1., obs, holding_ok=True, hand_intrusion="clear",
                                                       frame_timestamp_s=1.))
-        machine.state = State.TRACK_HOVER
-        blue = held_cube(self.kin, q, ctrl, np.zeros(3), 0., 40., 1.)
-        self.assertEqual(machine.step(1., q, np.zeros(5), shifted_xy, blue, True, "clear").kind, ActionType.HOLD)
-        self.assertEqual(machine.state, State.LOCK_GREEN_TARGET)
 
     def test_lost_depth_holds_in_retreat_and_returns_inside_vertical_channel(self):
         machine, ctrl, q = self._release_machine()

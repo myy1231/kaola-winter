@@ -156,7 +156,8 @@ class M22StateMachine:
     def fresh_green(self, now: float, obs: CubePoseEstimate | None) -> CubePoseEstimate | None:
         height = self.table_z_mm + self.stack["green_expected_height_mm"]
         if (self._fresh(now, obs, self.cfg["min_green_confidence"])
-                and abs(obs.top_z_mm - height) <= self.stack["green_height_tol_mm"]):
+                and abs(obs.top_z_mm - height) <= self.stack["green_height_tol_mm"]
+                and (self.locked_green is None or not self._height_invalid(obs, self.locked_green))):
             return obs
         return None
 
@@ -206,23 +207,12 @@ class M22StateMachine:
             and not self._hand_active and self._clear_since is not None
             and now - self._clear_since >= self.cfg["hand_clear_s"])
 
-    def _shifted(self, obs: CubePoseEstimate | None, anchor: CubePoseEstimate) -> bool:
-        z_abort = float(self.cfg.get(
-            "target_z_abort_mm",
-            max(self.cfg["settle_z_mm"], self.cfg["target_shift_abort_mm"]),
-        ))
-        return (obs is None
-                or np.linalg.norm(obs.center_xyz_base_mm[:2] - anchor.center_xyz_base_mm[:2])
-                > self.cfg["target_shift_abort_mm"]
-                or abs(wrap_angle_90(obs.yaw_deg - anchor.yaw_deg)) > self.cfg["target_yaw_abort_deg"]
-                or abs(obs.top_z_mm - anchor.top_z_mm) > z_abort
+    def _height_invalid(self, obs: CubePoseEstimate, anchor: CubePoseEstimate) -> bool:
+        """只核查净空所依赖的高度。锁定后拟合顶高固定，仍须检查独立实测高度。"""
+        limit = self.cfg.get("target_z_abort_mm", max(self.cfg["settle_z_mm"], 4.5))
+        return (abs(obs.top_z_mm - anchor.top_z_mm) > limit
                 or (obs.measured_top_z_mm is not None
-                    and abs(obs.measured_top_z_mm - anchor.top_z_mm) > z_abort))
-
-    def _drifted(self, obs: CubePoseEstimate, anchor: CubePoseEstimate) -> bool:
-        return (np.linalg.norm(obs.center_xyz_base_mm[:2]-anchor.center_xyz_base_mm[:2])
-                > self.cfg["settle_xy_mm"]
-                or abs(wrap_angle_90(obs.yaw_deg-anchor.yaw_deg)) > self.cfg["settle_yaw_deg"])
+                    and abs(obs.measured_top_z_mm - anchor.top_z_mm) > limit))
 
     @staticmethod
     def live_blue_geometry(cube: CubePoseEstimate, edge_mm: float) -> tuple[np.ndarray, float, float]:
@@ -244,8 +234,7 @@ class M22StateMachine:
         return (holding_ok and self.frame_is_fresh(now, frame_timestamp_s)
                 and self._anchor is not None and self._clear(now)
                 and (not self.hand_guard or normalize_hand_status(hand_intrusion) == "clear")
-                and not self._shifted(live_green, self._anchor)
-                and not self._drifted(live_green, self._anchor))
+                and live_green is not None)
 
     def release_pose_ok(self, green: CubePoseEstimate, blue: CubePoseEstimate, *, final: bool = True) -> bool:
         """持续核查下探通道，开爪时额外核查实测法向和拟合残差。"""
@@ -483,9 +472,7 @@ class M22StateMachine:
         z_goal = reference.top_z_mm + self.stack["hover_clearance_mm"] + self._drop_at(q, blue)
         above = blue.xyz_mm[2] >= z_goal - self.cfg["settle_z_mm"]
         if above and self._clear(now) and green is not None:
-            self._green_frames.clear()
-            self._last_green_stamp = None
-            self._transition(State.LOCK_GREEN_TARGET, "Retreated above target; reacquiring green lock")
+            self._transition(State.LOCK_GREEN_TARGET, "Retreated above target; checking held pose")
             return StateAction(ActionType.HOLD)
         if above:
             return StateAction(ActionType.HOLD, reason="Waiting for clear workspace and fresh target")
@@ -578,34 +565,30 @@ class M22StateMachine:
         if self.state == State.RETREAT_HOVER:
             return self._retreat(now, q, green, blue, dt)
         if self.state == State.LOCK_GREEN_TARGET:
+            # 绿块在本轮固定。只在首次搬运前融合不同曝光，保护回抬后也沿用原目标。
+            recovering = self.locked_green is not None
             if green is None:
                 self._green_frames.clear()
-            elif green.timestamp_s != self._last_green_stamp:
-                if self._green_frames and self._shifted(green, self._green_frames[0]):
-                    self._green_frames.clear()
-                self._green_frames.append(green)
-                self._last_green_stamp = green.timestamp_s
-            if len(self._green_frames) < stack["green_lock_frames"] or not clear or not visual_blue:
-                return StateAction(ActionType.HOLD, reason="Waiting for static green, held blue and clear workspace")
-            new_lock = fuse_static_cube_poses(list(self._green_frames))
-            recovering = self.locked_green is not None
-            self.locked_green = new_lock
-            action = self._plan_transit(q, new_lock, blue, skip_transit=recovering)
+                return StateAction(ActionType.HOLD, reason="Waiting for fresh green observation")
+            if not recovering:
+                if green.timestamp_s != self._last_green_stamp:
+                    self._green_frames.append(green)
+                    self._last_green_stamp = green.timestamp_s
+                if len(self._green_frames) < stack["green_lock_frames"]:
+                    return StateAction(ActionType.HOLD, reason="Collecting initial green observations")
+            if not clear or not visual_blue:
+                return StateAction(ActionType.HOLD, reason="Waiting for held blue and clear workspace")
+            if not recovering:
+                self.locked_green = fuse_static_cube_poses(list(self._green_frames))
+            action = self._plan_transit(q, self.locked_green, blue, skip_transit=recovering)
             if action is not None:
                 return self._issue(action)
-            self._transition(State.TRACK_HOVER, "Green target relocked after retreat")
+            self._transition(State.TRACK_HOVER, "Tracking fixed green target")
             return StateAction(ActionType.HOLD)
-        if self.state == State.TRACK_HOVER:
-            if green is not None and (self._shifted(green, self.locked_green)
-                                      or self._drifted(green, self.locked_green)):
-                self._green_frames.clear()
-                self._last_green_stamp = None
-                self._transition(State.LOCK_GREEN_TARGET, "Green moved while tracking hover")
-                return StateAction(ActionType.HOLD)
-            if not clear or green is None or not visual_blue:
-                self._stable_since = None
-                self.controller.reset()
-                return StateAction(ActionType.HOLD, reason="Waiting at hover for fresh vision and clear workspace")
+        if self.state == State.TRACK_HOVER and (not clear or green is None or not visual_blue):
+            self._stable_since = None
+            self.controller.reset()
+            return StateAction(ActionType.HOLD, reason="Waiting at hover for fresh vision and clear workspace")
 
         target = self.locked_green if self.state == State.TRACK_HOVER else self._anchor
         top = target.top_z_mm
@@ -617,9 +600,7 @@ class M22StateMachine:
                    and np.linalg.norm(velocity) < .12)
         if self.state == State.TRACK_HOVER:
             z_goal = top + hover + dz_corner
-            live_aligned = (np.linalg.norm(blue.xyz_mm[:2]-green.center_xyz_base_mm[:2]) <= cfg["settle_xy_mm"]
-                            and abs(wrap_angle_90(blue.yaw_deg-green.yaw_deg)) <= cfg["settle_yaw_deg"])
-            if self._settled(not self.track_only and aligned and live_aligned
+            if self._settled(not self.track_only and aligned
                              and abs(z_goal-blue.xyz_mm[2]) <= cfg["settle_z_mm"],
                              now, cfg["settle_s"]):
                 self._anchor = target
@@ -638,10 +619,6 @@ class M22StateMachine:
             violation = "Hand intrusion during descent"
         elif green is None:
             violation = "Green target lost during descent"
-        elif self._shifted(green, target):
-            violation = "Green target shifted during descent"
-        elif self._drifted(green, target):
-            violation = "Green target drifted during descent"
         elif not visual_blue:
             violation = "Held blue target lost during descent"
         elif xy_error > cfg["descent_max_xy_mm"] or yaw_error > cfg["descent_max_yaw_deg"]:
@@ -657,9 +634,7 @@ class M22StateMachine:
         smooth = mix**2 * (3. - 2. * mix)
         tilt = self.hover_tilt_deg + smooth * (self.place_tilt_deg - self.hover_tilt_deg)
         z_goal = top + self._clearance + dz_corner
-        live_aligned = (np.linalg.norm(blue.xyz_mm[:2]-green.center_xyz_base_mm[:2]) <= cfg["settle_xy_mm"]
-                        and abs(wrap_angle_90(blue.yaw_deg-green.yaw_deg)) <= cfg["settle_yaw_deg"])
-        if self._settled(clear and self._clearance <= pre and aligned and live_aligned
+        if self._settled(clear and self._clearance <= pre and aligned
                          and abs(z_goal-blue.xyz_mm[2]) <= cfg["settle_z_mm"], now, cfg["final_settle_s"]):
             action = self._plan_release(q, target, blue)
             self._transition(State.RELEASE_AND_RETREAT, "Pre-release pose settled")

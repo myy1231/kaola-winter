@@ -180,7 +180,7 @@ def _validate_stack(cfg: dict, table_z_mm: float) -> None:
                  "workspace_guard_mm roll_brake_deg max_visual_offset_mm max_visual_yaw_offset_deg "
                  "grasp_offset_tau_s"),
         "state_machine": ("settle_xy_mm settle_yaw_deg settle_z_mm settle_s final_settle_s descent_speed_mm_s "
-                          "descent_max_xy_mm descent_max_yaw_deg target_shift_abort_mm target_yaw_abort_deg "
+                          "descent_max_xy_mm descent_max_yaw_deg "
                           "hand_intrusion_enabled hand_min_height_above_green_mm hand_max_height_base_mm "
                           "hand_min_area_px hand_trigger_frames hand_clear_s external_max_age_s "
                           "min_green_confidence min_blue_confidence release_settle_s timeout_s verify_frames "

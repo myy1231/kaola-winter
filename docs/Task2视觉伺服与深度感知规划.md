@@ -2,6 +2,8 @@
 
 ## 共享进度 · 实机与 P0（2026-12-23）
 
+- **12 月 23 日 [M2.2 固定绿块](#m22-fixed-green)**　01:48 实机已连续搬运完成，悬停因绿块偏航与 XY 抖动重锁 24 次。按组长要求改为首次 8 帧融合后固定目标，删除绿块自身 XY/偏航漂移检查。原日志离线重放重锁 24→0，仍有 7 次缺测。待静止双块实机验证对齐、开爪和回家。仿真树无需改动。
+
 - **12 月 23 日 [M2.2 连续搬运](#m22-transit-0134)**　01:34 实机在第八段停稳超时，未开爪。起升与横移分开，同净空横移连续执行，转运按四帧整窗停稳。实录目标离线重放两组进入悬停跟踪，9 个离线场景全部回家，8 个通过全部判据。零滑移偏航 0.607° 超过仿真 0.5°。现场守卫配置未变，待监护复测。仿真树无需改动。
 
 - **12 月 23 日 [裸桌自检与薄框边缘](#table-edges)**　双块和橙框在场时，精修降低高反差边缘及邻点权重。历史启动重放 80 → 84/84，当前摆位独立开流 5/5 通过，同窗旧版 0/5。保留 1°、3 mm、40% 和标定。待清空工作区及换摆位复核，未启臂，仿真树无需改动。
@@ -77,6 +79,7 @@
 | [四、两阶段里程碑与模块设计](#四两阶段里程碑与模块设计) | M2.1 追抓与 M2.2 叠放流水线、7 态状态机、3 态深度人手守卫与实机入口 |
 | [五、独立代码基线与 Task 1 迁移规范](#五独立代码基线与-task-1-迁移规范) | `task2_visual_servoing/` 隔离边界与只读复用资产 |
 | [六、前置依赖与已封板标定基线](#六前置依赖与已封板标定基线) | 2026-12-11 封板指标、2026-12-19 实机事故排查（掉高/误锁/自检/自臂遮挡） |
+| [M2.2 固定绿块](#m22-fixed-green) | 01:48 悬停 24 次重锁、295 帧深度对照、静止假设与回归 |
 | [M2.2 连续搬运与停稳](#m22-transit-0134) | 01:34 末段误停、转运和回抬前馈、量化重放及偏航遗留 |
 | [裸桌自检与薄框边缘](#table-edges) | 12 月 23 日法向超限复现、边缘距离加权、历史窗口与现场独立开流 |
 | [`#table-replay`](#table-replay) | 2026-12-20 裸桌自检实录复查、质量加权精修与跨日期重放 |
@@ -204,11 +207,11 @@ Task 2 旨在将系统从 Task 1 的 **“静态开环规划 + 悬停精修（Lo
     - `verify_stacked_cubes_rgbd`：撤臂回 `home_deg` 后采集独立时间戳帧，同时核验两块同帧相对 XY/偏航/层高，以及遮挡绿块独立拟合高度与锁定绿块的绝对一致性（杜绝同向共同偏移或自比漏判）。
   - **5 任务加权 DLS Look-at-Both PBVS 控制器（`control/pbvs_controller.py`）**：在 3D 空间同步解耦蓝块底心 XY、相对高度 Z、有符号俯角 `signed_tilt` 与 90° 对称偏航，内置工具系闭爪柔度偏置低通滤波估计、子 tick 累积参考与双侧限速投影（同时约束相对反馈与上一参考的速度边界）、工作区边缘平滑制动和持物底角净空保护。
   - **7 态受保护叠放状态机（`control/m22_state_machine.py`）**：
-    1. `LOCK_GREEN_TARGET`：多帧圆周均值锁定静止绿块并规划先抬后移的安全持物转运轨迹；
-    2. `TRACK_HOVER`：保持悬停净空（`+40 mm`、`15°–20°`）实时跟踪与吸收闭爪滑移，确认无手侵入且相对偏差收敛后进入缓降；
-    3. `GUARDED_DESCENT`：受保护缓降同时平滑竖直俯角至 `0°–5°`，全程监测掉块、绿块移位/转动与 3 态深度人手/空洞；
+    1. `LOCK_GREEN_TARGET`：首次融合 8 帧锁定静止绿块并规划先抬后移的安全持物转运轨迹；
+    2. `TRACK_HOVER`：保持悬停净空（`+42 mm`），实时跟踪持物蓝块，确认相对固定目标的偏差收敛后进入缓降；
+    3. `GUARDED_DESCENT`：受保护缓降同时平滑竖直俯角至 `0°–5°`，全程监测掉块、观测时效、高度和相对对齐。3 态深度人手守卫当前关闭；
     4. `RELEASE_AND_RETREAT`：分段下探至触地前净空，每步连续复核实测持物位姿与倾角；开爪后必须同时确认“发出了开爪写入”且“反馈 tick 越过 `holding_tick_range[1]`”，随后以空爪垂直抽离通道抬过 80 mm 叠放顶面再安全返回 `home_deg`；
-    5. `RETREAT_HOVER`：若下降或触地被扰动打断，冻结等待清场并在严格垂直通道内上抬恢复（量化停滞时自动切分段垂直爬升）再重新锁块；
+    5. `RETREAT_HOVER`：若下降或触地被扰动打断，冻结等待清场并在严格垂直通道内上抬恢复（量化停滞时自动切分段垂直爬升）再以原目标复核持物姿态；
     6. `DONE` / `ABORTED`：完成后触发 Gemini 305 叠放验收，异常则保力矩安全停机。
   - **实机主入口与工具**：
     - 全流程 / 分段安全入口：`task2_visual_servoing/scripts/run_task2_pick_stack.py`（支持 `--dry-run`、`--pick-only`、`--m22-only`、`--track-only`、`--show`、`--save-overlay`、`--report-json`），并已配置全局快捷命令 [task2-so101](../scripts/task2-so101) 与自动落盘日志/叠加图/报告的 [task2-so101-save](../scripts/task2-so101-save)（软链至 `~/.local/bin/`，支持 `dry-run` / `check` / `pick` / `stack` 子命令）；历史单跑脚本 `task2_visual_servoing/scripts/run_m21_ibvs_pick.py` 冻结保留仅作旧 M2.1 归档基线（不用于实机联调）；
@@ -267,6 +270,18 @@ Task 2 旨在将系统从 Task 1 的 **“静态开环规划 + 悬停精修（Lo
       2. **线程安全位姿反馈、防缓存复活与 3D/遮挡守卫**：[servo_bus.py](../task2_visual_servoing/core/servo_bus.py) 新增 `set_pose_listener` 在每次 `motor_snapshot()` 上报读写中点时刻与 5 轴实测角；[task2.json](../task2_visual_servoing/config/task2.json) / [loader.py](../task2_visual_servoing/config/loader.py) 新增 `gemini305.{max_cube_top_z_mm=115.0, max_cube_footprint_mm=85.0, robot_mask_dilate_px=4, robot_pose_max_age_s=0.5}`；[gemini305_rgbd.py](../task2_visual_servoing/perception/gemini305_rgbd.py) 实现 `enable_robot_exclusion` / `disable_robot_exclusion` / `update_robot_pose`、以 `q_now` 为基并在 `max|q_now - q_lat| > 0.8°` 时并集 `q_lat` 的按分辨率缩放遮罩、位姿过期/断档时清空 `_latest` 并推进 `_exclusion_generation` 与 `_pose_epoch_s`（采集前采样代数并拦截旧纪元帧回写）；`detect_blue_cube_from_rgbd` 增加 `ignore_mask`、`max_top_z_mm`、实测 XY `ptp` `max_footprint_mm`、周长比例单侧遮挡边锚定，以及对四周包围、双侧夹逼、旋转/斜向遮挡（含 `minAreaRect` 旋转不变短边校验）与遮挡边界缺深度的模糊候选拒绝。
       3. **状态机 Z 边界、写前实时缓存复核与叠加图防溢出**：[m21_state_machine.py](../task2_visual_servoing/control/m21_state_machine.py) `_external()` 过滤非有限值与越界顶高；[run_task2_pick_stack.py](../task2_visual_servoing/scripts/run_task2_pick_stack.py) `_run_live()` 用独立 `ExitStack` 挂接/清理 M2.1 位姿监听与张爪自臂遮挡（切入 M2.2 或异常时立即解除），并在 `_run_pick` 的 `STREAM_JOINTS (IBVS_DESCENT)`、`SMOOTH_MOVE (external，含 3D XYZ 锚点)`、`EXECUTE_GRASP` 下探与首次闭爪 `before_write_cancel` 中加入零串口 I/O 的实时 `gemini.get_latest_cube()` 复核；[run_m21_ibvs_pick.py](../task2_visual_servoing/scripts/run_m21_ibvs_pick.py) `_draw_marker_safe()` 拦截非有限值及越界畸变投影并显式转 Python `int`。
     - **离线与真实录像回放验证**：Task 2 全量单测 `185/185`（覆盖张爪包络、位姿断档采集/检测竞态、四侧/旋转斜切/缺深度对抗遮挡、4 阶段含 Z 偏移写前缓存复核与 `drawMarker` 溢出）、`--dry-run`、`--dry-run --pick-only` 与 IBVS 4 场景仿真全过；配对真实录像 `rec-20261219-014300` + `run-20261219-014443-X7TMnQ/motion.jsonl` 生产链路回放结果：`1280×800` 与 `848×530` 在 `f=1100..1310` 均为 **`211/211`** 连续命中、`0` 机械臂误锁、下探段 `f=1296..1310` 最大漂移 **`5.309 mm`（`vsRef 4.755 mm`）/ `5.429 mm`（`vsRef 4.519 mm`）`< 7.5 mm`**，腕部相机物理遮埋蓝块顶面的 `f=1315..1330` 均安全拒绝 **`0/16`**。**待验证项**：受监护实机依次复测 `task2-so101-save check` → `task2-so101-save pick --track-only --show`（确认 `Initial hover` 一次到位切入 `IBVS_TRACK` 且无反复取消/崩溃）→ `task2-so101-save pick` → 全流程叠放。
+
+<a id="m22-fixed-green"></a>
+
+### 2026-12-23 M2.2 固定绿块与悬停重锁排查
+
+**实录**　`run-20261223-014839-jceYrD` 在 `c60d6cb` 后起升、横移各一次，均无微调，63.46 s 完成搬运。310 个 `stack_sample` 中持物均正常。原状态机先融合 8 帧，再用 1.5 mm / 1.5° 单帧漂移判据反复清空历史，产生 24 次重锁和 175 个等待周期。按每次锁定前 8 帧 XY 中值及四倍角圆均值复算，22 次偏航差 1.51°–2.10°，2 次 XY 差约 1.50 / 1.51 mm。79 个流式周期中最小 XY 误差 3.33 mm，未进入缓降，最后人工中断。
+
+**原图对照**　取 9–310 号采样中 295 张有效 `gemini_npz`，在 `[246:333,272:351]` 取绿块最大连通域。24 次重锁触发帧与前帧的掩膜 IoU 最低 98.4%，质心变化最大 0.175 px。对已校正深度直接调用 `fit_cube_pose_rgbd`，使用 848×530 离线内参、桌高 −2.86 mm、固定顶高 38.094 mm、统一初值 (256.957, −20.72, 33.28°)。实录偏航标准差 1.044°，离线重算 1.050°，深度固定为第 9 帧降至 0.577°，仅固定彩色和遮罩仍为 0.976°。说明深度参与拟合时贡献了明显波动，未据此更改标定。
+
+**静止假设**　去掉 `target_shift_abort_mm`、`target_yaw_abort_deg` 及绿块自身的细漂移判据。首次融合固定绿块，保护回抬后仍沿用同一目标。搬运、悬停、缓降均不拿单帧绿块 XY/偏航对比历史，也不额外拿单帧绿块重复判定悬停或缓降是否收敛。保留绿块可见性、独立顶高（默认 4.5 mm）、新鲜度及持物复核。1.5 mm / 1.5° 用于蓝块相对固定目标的对齐，触地与开爪仍检查实时两块的相对姿态，撤臂后独立验收。绿块真的移动时不会跟随新位置，须停止并重新摆放。
+
+**回归**　用 `track_only` 按日志顺序输入绿块、关节角和缺测，按持物可见性合成蓝块，跳过运动执行及求解。旧版 24 次重锁、79 个跟踪周期，新版 0 次重锁、295 个跟踪周期。另有 7 次两块同时缺测，仍暂停。日志未保存独立实测顶高，该对照只说明状态切换。单测 `test_static_green_xy_yaw_noise_cannot_reset_lock_or_block_descent` 注入交替 ±6 mm、±7° 偏差并验证固定目标、缓降和回抬恢复。相关单测 132/132、全流程预检通过。按下节命令用 `--scenario` 选测 5 组，完整联动、工具 X 滑移、执行器故障注入通过。零滑移偏航仍为 0.607°，超过仿真 0.5°。另以 `nudged_green_retreat` 故意破坏静止假设，绿块平移 (−8, +3) mm 并转 7° 后，触地复核中断，35 s 内回抬 7 次且未释放。详见[现场复测](Task2实机调试与协作学习手册.md#m22-fixed-green)。
 
 <a id="m22-transit-0134"></a>
 

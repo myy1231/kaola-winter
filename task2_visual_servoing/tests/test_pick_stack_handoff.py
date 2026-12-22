@@ -687,7 +687,7 @@ class PickStackHandoffTests(unittest.TestCase):
         self.assertIsNotNone(locked)
         self.assertAlmostEqual(locked.measured_top_z_mm, true_top, delta=0.35)
 
-    def test_m22_shifted_tolerates_single_frame_z_jitter_and_blocks_real_shift(self):
+    def test_m22_height_check_tolerates_z_jitter_and_blocks_large_errors(self):
         from ..control.m22_state_machine import M22StateMachine
         from ..control.pbvs_controller import LookAtBothPBVSController
 
@@ -696,10 +696,10 @@ class PickStackHandoffTests(unittest.TestCase):
         anchor = replace(self.green, timestamp_s=1.0)
         for dz in (-4.0, -2.5, 2.2, 4.0):
             obs = replace(anchor, measured_top_z_mm=anchor.top_z_mm + dz)
-            self.assertFalse(machine._shifted(obs, anchor), msg=f"dz={dz}")
+            self.assertFalse(machine._height_invalid(obs, anchor), msg=f"dz={dz}")
         for dz in (-5.0, 5.0):
             obs = replace(anchor, measured_top_z_mm=anchor.top_z_mm + dz)
-            self.assertTrue(machine._shifted(obs, anchor), msg=f"dz={dz}")
+            self.assertTrue(machine._height_invalid(obs, anchor), msg=f"dz={dz}")
 
     def test_retreat_hover_and_continuous_transit_with_guarded_feedforward(self):
         from ..control.m22_state_machine import ActionType, M22StateMachine, State, StateAction
