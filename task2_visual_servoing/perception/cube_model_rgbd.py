@@ -74,6 +74,20 @@ class StackVerificationReport:
     paired_frames: int
 
 
+@dataclass(frozen=True)
+class PostLiftVerifyReport:
+    passed: bool
+    reason: str
+    captured_frames: int
+    held_valid_frames: int
+    table_blue_frames: int
+    median_offset_mm: float | None
+    median_lift_height_mm: float | None
+    median_tilt_diff_deg: float | None
+    median_yaw_diff_deg: float | None
+    median_confidence: float | None
+
+
 # 前四角为顶面；边上含两个内点及端点。
 _CORNERS = np.array([[-.5, -.5, 0], [.5, -.5, 0], [.5, .5, 0], [-.5, .5, 0],
                      [-.5, -.5, -1], [.5, -.5, -1], [.5, .5, -1], [-.5, .5, -1]])
@@ -881,3 +895,132 @@ def verify_stacked_cubes_rgbd(frames: list[tuple[np.ndarray, np.ndarray, float]]
                   and abs(green_height-locked_green.top_z_mm) <= stack["green_height_tol_mm"]
                   and abs(blue_top-(locked_green.top_z_mm+edge)) <= limits["verify_height_tol_mm"])
     return StackVerificationReport(bool(passed), dx, dy, xy, yaw, height, *counts)
+
+
+def verify_post_lift_grasp_rgbd(
+    frames: list[tuple[np.ndarray, np.ndarray, float]],
+    q_deg: np.ndarray,
+    K: np.ndarray,
+    dist: np.ndarray,
+    T_base_ext: np.ndarray,
+    roi_mask: np.ndarray,
+    kin: SO101Kinematics,
+    cfg: dict,
+    *,
+    table_z_mm: float | None = None,
+    expected_tilt_R: np.ndarray | None = None,
+    bottom_offset_tool_mm: np.ndarray | None = None,
+    held_roi_mask: np.ndarray | None = None,
+) -> PostLiftVerifyReport:
+    """抬升后用同步 RGB-D 复核蓝块确实已离桌并处于预期持物位置与姿态，拦截空抓、撞翻与严重斜咬。"""
+    from .gemini305_rgbd import build_workspace_roi_mask
+
+    limits = cfg["state_machine"].get("post_lift_verify") or {}
+    min_valid = int(limits.get("min_valid_frames", 2))
+    min_lift_mm = float(limits.get("min_lift_height_mm", 20.0))
+    max_offset_mm = float(limits.get("max_offset_mm", 15.0))
+    max_tilt_deg = float(limits.get("max_tilt_diff_deg", 15.0))
+    max_yaw_deg = float(limits.get("max_yaw_diff_deg", 15.0))
+    min_conf = float(limits.get("min_confidence", 0.35))
+
+    gem = cfg["gemini305"]
+    workspace = np.asarray(cfg["geometry"]["workspace_xy_mm"])
+    table_z = float(cfg["geometry"]["table_z_mm"] if table_z_mm is None else table_z_mm)
+    edge = float(gem["cube_edge_mm"])
+    grasp_depth = float(cfg["state_machine"]["grasp_depth_mm"])
+
+    q_arr = np.asarray(q_deg, dtype=float)[:5]
+    tcp = kin.forward_tcp(q_arr, kin.tcp_offset_mm)
+    expected_yaw = float(np.rad2deg(np.arctan2(tcp[1, 0], tcp[0, 0])))
+    if expected_tilt_R is None:
+        expected_tilt_R = tcp[:3, :3] @ np.diag([1., -1., -1.]) @ rotation_z(-expected_yaw)
+    if bottom_offset_tool_mm is None:
+        bottom_offset_tool_mm = np.array([0., 0., edge - grasp_depth])
+    expected_bottom = tcp[:3, 3] + tcp[:3, :3] @ bottom_offset_tool_mm
+    expected_prior = expected_bottom + edge * expected_tilt_R[:, 2]
+    expected_up = expected_tilt_R[:, 2] / max(1e-9, float(np.linalg.norm(expected_tilt_R[:, 2])))
+
+    if held_roi_mask is None:
+        held_top = max(
+            float(expected_prior[2]) + edge + 25.0,
+            table_z + edge + float(cfg["m22_stack"]["transit_clearance_mm"]) + edge + 20.0,
+        )
+        held_roi_mask = build_workspace_roi_mask(
+            roi_mask.shape, K, dist, T_base_ext, workspace, (table_z, held_top))
+
+    captured = 0
+    table_blue_frames = 0
+    held_metrics: list[tuple[float, float, float, float, float]] = []
+    last_stamp = float("-inf")
+    for rgb, depth, stamp in frames:
+        if not np.isfinite(stamp) or stamp <= last_stamp:
+            continue
+        last_stamp = float(stamp)
+        captured += 1
+        robot = project_fk_exclusion_mask(rgb.shape, K, dist, T_base_ext, kin, q_arr, dilate_px=3)
+        # 1) 桌面残留蓝块检测：若桌面仍可见完整蓝块，直接判定未离桌/掉落/撞翻在桌面。
+        table_blue = fit_cube_pose_rgbd(
+            rgb, depth, K, dist, T_base_ext, roi_mask, gem["blue_hsv"],
+            workspace_xy_mm=workspace, min_z_mm=table_z + 5.0, erode_px=gem["erode_px"],
+            min_saturation=165, cube_edge_mm=edge, ignore_mask=robot,
+            fixed_top_z_mm=table_z + edge, top_z_tol_mm=10.0, timestamp_s=stamp,
+        )
+        if table_blue is not None and table_blue.confidence >= min_conf:
+            table_blue_frames += 1
+        # 2) 预期持物位 3D 轮廓与倾角拟合：校验离桌高度、偏心偏移与姿态角。
+        held = detect_held_blue_cube_rgbd(
+            rgb, depth, K, dist, T_base_ext, held_roi_mask, kin, q_arr, gem["blue_hsv"],
+            cube_edge_mm=edge, grasp_depth_mm=grasp_depth, expected_tilt_R=expected_tilt_R,
+            bottom_offset_tool_mm=bottom_offset_tool_mm,
+            max_visual_offset_mm=max(max_offset_mm, 18.0),
+            ignore_mask=robot, estimate_tilt=True, workspace_xy_mm=workspace,
+            erode_px=gem["erode_px"], min_z_mm=table_z + 3.0, timestamp_s=stamp,
+        )
+        if held is not None and held.confidence >= min_conf:
+            offset_mm = float(np.linalg.norm(held.center_xyz_base_mm - expected_prior))
+            lift_height_mm = float(held.bottom_center(edge)[2] - table_z)
+            meas_up = expected_up if held.rotation_base_cube is None else held.rotation_base_cube[:, 2]
+            meas_up = meas_up / max(1e-9, float(np.linalg.norm(meas_up)))
+            tilt_diff_deg = float(np.rad2deg(np.arccos(np.clip(float(meas_up @ expected_up), -1.0, 1.0))))
+            yaw_diff_deg = abs(float(wrap_angle_90(held.yaw_deg - expected_yaw)))
+            held_metrics.append((offset_mm, lift_height_mm, tilt_diff_deg, yaw_diff_deg, float(held.confidence)))
+
+    held_valid = len(held_metrics)
+    if held_valid:
+        arr = np.asarray(held_metrics, dtype=float)
+        med_offset = round(float(np.median(arr[:, 0])), 3)
+        med_lift = round(float(np.median(arr[:, 1])), 3)
+        med_tilt = round(float(np.median(arr[:, 2])), 3)
+        med_yaw = round(float(np.median(arr[:, 3])), 3)
+        med_conf = round(float(np.median(arr[:, 4])), 3)
+    else:
+        med_offset = med_lift = med_tilt = med_yaw = med_conf = None
+
+    reasons: list[str] = []
+    if table_blue_frames > 0:
+        reasons.append(f"blue cube still detected on table in {table_blue_frames}/{captured} frames")
+    if held_valid < min_valid:
+        reasons.append(f"held cube verified in only {held_valid}/{captured} frames (need {min_valid})")
+    else:
+        assert med_lift is not None and med_offset is not None and med_tilt is not None and med_yaw is not None
+        if med_lift < min_lift_mm:
+            reasons.append(f"lift height {med_lift:.1f} mm < {min_lift_mm:g} mm")
+        if med_offset > max_offset_mm:
+            reasons.append(f"carried offset {med_offset:.1f} mm > {max_offset_mm:g} mm")
+        if med_tilt > max_tilt_deg:
+            reasons.append(f"carried tilt diff {med_tilt:.1f} deg > {max_tilt_deg:g} deg")
+        if med_yaw > max_yaw_deg:
+            reasons.append(f"carried yaw diff {med_yaw:.1f} deg > {max_yaw_deg:g} deg")
+
+    return PostLiftVerifyReport(
+        passed=not reasons,
+        reason="ok" if not reasons else "; ".join(reasons),
+        captured_frames=captured,
+        held_valid_frames=held_valid,
+        table_blue_frames=table_blue_frames,
+        median_offset_mm=med_offset,
+        median_lift_height_mm=med_lift,
+        median_tilt_diff_deg=med_tilt,
+        median_yaw_diff_deg=med_yaw,
+        median_confidence=med_conf,
+    )

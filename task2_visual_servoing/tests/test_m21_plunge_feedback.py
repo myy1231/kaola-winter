@@ -243,9 +243,12 @@ class PlungeFeedbackTest(unittest.TestCase):
             result = self.arm.close_gripper_and_verify(self.start, self.kin.bounds)
         self.assertEqual(result, (True, 1818, self.bus.load))
         samples = [e for e in self.events if e["event"] == "grip_sample"]
-        self.assertEqual([e["loaded_frames"] for e in samples], [1, 2, 3, 4])
-        self.assertEqual([e["command_tick"] for e in samples], [1802, 1792, 1792, 1792])
-        self.assertEqual([e["elapsed_s"] for e in samples], [0., .025, .05, .075])
+        self.assertEqual([e["command_tick"] for e in samples], [1802] + [1792] * 7)
+        self.assertEqual([e["loaded_frames"] for e in samples], [0, 1, 2, 3, 4, 5, 6, 7])
+        self.assertFalse(samples[0]["settled"])
+        self.assertTrue(all(e["settled"] for e in samples[1:]))
+        self.assertAlmostEqual(samples[-1]["post_goal_s"], 0.15, places=6)
+        self.assertEqual([round(e["elapsed_s"], 6) for e in samples], [round(.025 * i, 6) for i in range(8)])
 
     def test_stuck_shoulder_and_delayed_elbow(self):
         # 合成压力条件：F2 固定，其他轴保留起点静差，延迟两拍后跟随。

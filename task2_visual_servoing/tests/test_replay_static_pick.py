@@ -101,7 +101,7 @@ class ReplayPickTest(unittest.TestCase):
             machine, events = replay.run_control(cfg, kin, start, Ideal(), replay.PROFILES[0], False)
         self.assertEqual(machine.state.name, "DONE")
         self.assertEqual([e["label"] for e in events if e["event"] == "smooth_done"],
-                         ["M2.1 plunge", "M2.1 lift"])
+                         ["M2.1 pre_tilt", "M2.1 plunge", "M2.1 lift"])
 
     def test_near_grid_starts_at_hover_with_green_away_from_blue(self):
         starts = list(replay.near_grid())
@@ -169,5 +169,5 @@ class ReplayPickTest(unittest.TestCase):
             machine, events = replay.run_control(cfg, kin, start, Ideal(), replay.PROFILES[0], False)
         self.assertEqual(machine.state.name, "DONE")
         self.assertEqual([e["label"] for e in events if e["event"] == "smooth_done"],
-                         ["M2.1 plunge", "M2.1 lift"])
+                         ["M2.1 pre_tilt", "M2.1 plunge", "M2.1 lift"])
         self.assertTrue(next(e["holding"] for e in events if e["event"] == "pick_grip"))

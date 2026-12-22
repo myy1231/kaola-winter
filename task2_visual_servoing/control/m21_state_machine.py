@@ -63,6 +63,13 @@ class StateAction:
     lift_inset_mm: float = 0.
     jaw_target: JawTarget | None = None
     jaw_offset_mm: float = 0.
+    pre_tilt_deg: np.ndarray | None = None
+    pre_tilt_via_deg: tuple[np.ndarray, ...] = ()
+    pre_tilt_z_mm: float | None = None
+    grasp_tilt_deg: float | None = None
+    grasp_yaw_deg: float | None = None
+    plunge_final_z_mm: float | None = None
+    cube_xy_mm: np.ndarray | None = None
 
 
 class M21StateMachine:
@@ -122,6 +129,14 @@ class M21StateMachine:
         self.last_dual_camera_tool_delta_xy_mm: np.ndarray | None = None
         self.grasp_tilt_deg = self.cfg.get("grasp_tilt_deg") if grasp_tilt_deg is None else grasp_tilt_deg
         self.grasp_tilt_fallbacks_deg = tuple(grasp_tilt_fallbacks_deg)
+        self.plunge_mode: str = str(self.cfg.get("plunge_mode", "legacy"))
+        self.pre_tilt_clearance_mm: float = float(
+            self.cfg.get("pre_tilt_clearance_mm", self.cfg["pregrasp_clearance_mm"])
+        )
+        self.pre_tilt_tilt_policy: str = str(self.cfg.get("pre_tilt_tilt_policy", "min"))
+        self.preferred_fixed_gap_mm: float = float(
+            self.cfg.get("preferred_fixed_gap_mm", _PREFERRED_FIXED_GAP_MM)
+        )
         self.last_grasp_tilt_deg: float | None = None
         self.last_grasp_yaw_deg: float | None = None
         self.last_grasp_q_deg: np.ndarray | None = None
@@ -388,6 +403,157 @@ class M21StateMachine:
             q = self._ik(np.r_[tcp[:2], z], q)
             path.append(q)
         return tuple(path)
+
+    def _plunge_aligned(self, goal: np.ndarray, tilt: float, jaw_target: JawTarget | None) -> bool:
+        if jaw_target is None:
+            return True
+        axis = self.kin.forward_tool(goal)[:3, 0]
+        # 固定指更低时，单侧活动指会从高处斜压。P2 近端对照得到的候选筛选档，
+        # 仅限这种朝向。相反朝向仍按两侧面与闭合轴的 12° 总夹角验收。
+        down_limit = 5. if tilt > 20. else 8. if tilt > 15. else _MAX_CLOSING_MISALIGNMENT_DEG
+        return bool(axis[2] >= -np.sin(np.deg2rad(down_limit))
+                    and axis[:2] @ jaw_target.fixed_normal_xy >= np.cos(np.deg2rad(_MAX_CLOSING_MISALIGNMENT_DEG)))
+
+    def plan_constant_tilt_plunge(
+        self, q_start: np.ndarray, xy: np.ndarray, z_start: float, final_z: float,
+        tilt: float, yaw_deg: float, jaw_target: JawTarget | None, *,
+        check_vis: bool = False, visibility_target: np.ndarray | None = None,
+    ) -> tuple[tuple[np.ndarray, ...], tuple[np.ndarray, ...]]:
+        """从已调姿高空起点规划恒定俯角垂直直插与闭爪抬升，单 F5 分支。"""
+        bounds = self.controller.bounds
+        start_tilt = float(np.rad2deg(self.kin.tilt_and_jacobian(q_start)[0]))
+        # 43–48 mm 垂直行程采用 5 段（4 个等高 via_deg 路点），将关节插值弓形横偏压到 <0.2 mm。
+        segments = max(5, int(np.ceil((z_start - final_z) / 10.0)))
+        path = []
+        prev = q_start
+        for t in np.linspace(0., 1., segments + 1)[1:]:
+            self._poll()
+            z_wp = z_start + t * (final_z - z_start)
+            tilt_wp = start_tilt + t * (tilt - start_tilt)
+            goal = self.kin.topdown_ik(
+                np.r_[xy, z_wp], tilt_wp, yaw_deg, bounds=bounds, seed=prev,
+                single_roll_branch=True)
+            if abs(goal[4] - prev[4]) >= 45.:
+                raise ValueError("Wrist roll branch change during constant-tilt plunge")
+            if check_vis and visibility_target is not None and not self.plunge_visible(goal, visibility_target, yaw_deg):
+                raise ValueError("Gemini view obstructed during constant-tilt plunge")
+            self.kin.check_step_safety(prev, goal, bounds=bounds,
+                                       max_step_deg=float(max(abs(goal - prev))))
+            if jaw_target is not None:
+                for sample in ((prev + goal) * .5, goal):
+                    if not self.kin.open_jaw_gaps(sample, jaw_target).minimum_mm >= _PLANNED_JAW_GAP_MM:
+                        raise ValueError("Insufficient planned finger clearance during constant-tilt plunge")
+            path.append(goal)
+            prev = goal
+        if not self._plunge_aligned(prev, tilt, jaw_target):
+            raise ValueError("Closing direction is too far from the cube face normal")
+        lift_path = self._plan_closed_lift(prev, tilt, yaw_deg, final_z, True)
+        return tuple(path), lift_path
+
+    def _plan_pre_tilt_plunge(
+        self, tcp: np.ndarray, final_z: float, q: np.ndarray, obs: WristObservation,
+    ) -> tuple[tuple[np.ndarray, ...], tuple[np.ndarray, ...], JawTarget, float, np.ndarray, float]:
+        """两段式静止入爪：阶段 A 高空预调角与横向让位，阶段 B 恒定俯角垂直直插。"""
+        bounds = self.controller.bounds
+        start_tilt = float(np.rad2deg(self.kin.tilt_and_jacobian(q)[0]))
+        obs_xy = obs.center_base_mm[:2].copy()
+        yaw_deg = float(obs.base_yaw_deg)
+        z_pre = max(float(tcp[2]), float(self.z_top_mm + self.pre_tilt_clearance_mm))
+        visibility_target = self._descent_external
+        if visibility_target is not None and self.fixed_z is not None:
+            visibility_target = np.r_[visibility_target[:2], self.fixed_z]
+        raw = tuple(dict.fromkeys((self.grasp_tilt_deg, *self.grasp_tilt_fallbacks_deg)))
+        if self.pre_tilt_tilt_policy == "nearest":
+            candidates = tuple(dict.fromkeys((start_tilt, *sorted(raw, key=lambda t: abs(t - start_tilt)))))
+        else:
+            candidates = tuple(sorted(raw))
+        has_vis = self.plunge_visible is not None and visibility_target is not None
+        vis_passes = (True, False) if has_vis else (False,)
+        for check_vis in vis_passes:
+            for tilt in candidates:
+                self._poll()
+                # 按候选抓取俯角实算张爪几何与固定指侧让位，避免沿用 25° 预抓角的旧间隙；
+                # 严禁通过过量让位强行把原本超展的俯角拉入可达区，以免闭爪推块倾翻。
+                try:
+                    q_center = self.kin.topdown_ik(
+                        np.r_[obs_xy, final_z], tilt, yaw_deg, bounds=bounds, seed=q,
+                        single_roll_branch=True)
+                    if abs(q_center[4] - q[4]) >= 45.:
+                        continue
+                    jaw_target = self.kin.jaw_target(q_center, np.r_[obs_xy, self.z_top_mm], yaw_deg)
+                    gaps = self.kin.open_jaw_gaps(q_center, jaw_target)
+                    maximum = max(0., min(_MAX_ENTRY_OFFSET_MM, .8 * self.cfg["max_descent_error_mm"],
+                                          gaps.moving_side - _PLANNED_JAW_GAP_MM))
+                    shift = float(np.clip(self.preferred_fixed_gap_mm - gaps.fixed_side, 0., maximum))
+                    offsets = tuple(dict.fromkeys((shift, 0.)))
+                except ValueError:
+                    continue
+                for offset in offsets:
+                    xy = obs_xy + offset * jaw_target.fixed_normal_xy
+                    if not self.kin.point_in_workspace(xy):
+                        continue
+                    try:
+                        # 双高度快速初筛：高空预调角位 z_pre 与抓深 final_z 须同 F5 分支且净空达标。
+                        q_pre = self.kin.topdown_ik(
+                            np.r_[xy, z_pre], tilt, yaw_deg, bounds=bounds, seed=q,
+                            single_roll_branch=True)
+                        if abs(q_pre[4] - q[4]) >= 45.:
+                            continue
+                        pre_gaps = self.kin.open_jaw_gaps(q_pre, jaw_target)
+                        if not (pre_gaps.fixed_above >= 8.0 and pre_gaps.moving_above >= 8.0
+                                and pre_gaps.minimum_mm >= _PLANNED_JAW_GAP_MM):
+                            continue
+                        q_end_screen = self.kin.topdown_ik(
+                            np.r_[xy, final_z], tilt, yaw_deg, bounds=bounds, seed=q_pre,
+                            single_roll_branch=True)
+                        if (abs(q_end_screen[4] - q_pre[4]) >= 45.
+                                or not self._plunge_aligned(q_end_screen, tilt, jaw_target)
+                                or not self.kin.open_jaw_gaps(q_end_screen, jaw_target).minimum_mm >= _PLANNED_JAW_GAP_MM):
+                            continue
+                        if check_vis and not self.plunge_visible(q_end_screen, visibility_target, yaw_deg):
+                            continue
+                        # 阶段 A：在安全高度 z_pre 完成横向对中/让位与俯角切换。
+                        # 每 5° 取一个插值路点压平大跨度变俯角时的关节插值弓形误差（< 0.5 mm），防止触发高空横偏守卫。
+                        pre_tilt_actual = float(np.rad2deg(self.kin.tilt_and_jacobian(q_pre)[0]))
+                        pre_segments = max(3, int(np.ceil(abs(start_tilt - pre_tilt_actual) / 5.0)))
+                        pre_path = []
+                        prev = q
+                        for idx, t in enumerate(np.linspace(0., 1., pre_segments + 1)[1:], 1):
+                            self._poll()
+                            if idx == pre_segments:
+                                wp = q_pre
+                            else:
+                                wp_xy = tcp[:2] + t * (xy - tcp[:2])
+                                wp_tilt = start_tilt + t * (pre_tilt_actual - start_tilt)
+                                wp = self.kin.topdown_ik(
+                                    np.r_[wp_xy, z_pre], wp_tilt, yaw_deg, bounds=bounds, seed=prev,
+                                    single_roll_branch=True)
+                            if abs(wp[4] - prev[4]) >= 45.:
+                                raise ValueError("Wrist roll branch change during pre-tilt")
+                            if check_vis and not self.plunge_visible(wp, visibility_target, yaw_deg):
+                                raise ValueError("Gemini view obstructed during pre-tilt")
+                            self.kin.check_step_safety(prev, wp, bounds=bounds,
+                                                       max_step_deg=float(max(abs(wp - prev))))
+                            for sample in ((prev + wp) * .5, wp):
+                                sg = self.kin.open_jaw_gaps(sample, jaw_target)
+                                if not (sg.fixed_above >= 5.0 and sg.moving_above >= 5.0
+                                        and sg.minimum_mm >= _PLANNED_JAW_GAP_MM):
+                                    raise ValueError("Insufficient fingertip clearance above cube during pre-tilt")
+                            pre_path.append(wp)
+                            prev = wp
+                        # 阶段 B：保持恒定俯角与锁定 XY，等高分段垂直直插并核验闭爪抬升。
+                        plunge_path, lift_path = self.plan_constant_tilt_plunge(
+                            q_pre, xy, z_pre, final_z, tilt, yaw_deg, jaw_target,
+                            check_vis=check_vis, visibility_target=visibility_target)
+                    except ValueError:
+                        continue
+                    self._lift_path = lift_path
+                    self.last_grasp_tilt_deg = float(tilt)
+                    self.last_grasp_yaw_deg = yaw_deg
+                    self.last_grasp_q_deg = plunge_path[-1].copy()
+                    self.last_grasp_top_z_mm = float(final_z + self.cfg["grasp_depth_mm"])
+                    return tuple(pre_path), plunge_path, jaw_target, offset, xy, z_pre
+        raise ValueError("No safe pre-tilt and constant-tilt vertical plunge for both grasp and lift")
 
     def _plan_static_entry(self, tcp: np.ndarray, final_z: float, q: np.ndarray,
                            obs: WristObservation) -> tuple[tuple[np.ndarray, ...], JawTarget, float]:
@@ -799,23 +965,41 @@ class M21StateMachine:
                                 f"check wrist hand-eye T_tool_cam or Gemini mount calibration",
                             )
                 jaw_target, offset = None, 0.
+                pre_path: tuple[np.ndarray, ...] = ()
+                pre_z: float | None = None
+                cube_xy: np.ndarray | None = None
                 if self.grasp_tilt_deg is None:
                     plunge = self._plan_plunge(tcp, final_z, q)
                     lift = self._ik(np.r_[tcp[:2], self.z_top_mm + cfg["lift_mm"]], plunge[-1])
+                    self._plunge_xy = tcp[:2].copy()
+                elif self.static_descent and self.plunge_mode != "legacy":
+                    pre_path, plunge, jaw_target, offset, target_xy, pre_z = self._plan_pre_tilt_plunge(
+                        tcp, final_z, q, obs)
+                    lift = self._lift_path[-1]
+                    self._plunge_xy = target_xy.copy()
+                    cube_xy = obs.center_base_mm[:2].copy()
                 elif self.static_descent:
                     plunge, jaw_target, offset = self._plan_static_entry(tcp, final_z, q, obs)
                     lift = self._lift_path[-1]
+                    self._plunge_xy = tcp[:2] + offset * jaw_target.fixed_normal_xy
                 else:
                     plunge = self._plan_plunge(tcp, final_z, q, obs.base_yaw_deg)
                     lift = self._lift_path[-1]
-                self._plunge_xy = tcp[:2].copy()
-                if jaw_target is not None:
-                    self._plunge_xy += offset * jaw_target.fixed_normal_xy
+                    self._plunge_xy = tcp[:2].copy()
                 self._transition(State.FINAL_GRASP, now, "Settled at pregrasp height")
-                return self._issue(StateAction(ActionType.EXECUTE_GRASP, plunge[-1], lift,
-                                               fine=True, via_deg=plunge[:-1], lift_via_deg=self._lift_path[:-1],
-                                               target_xy_mm=self._plunge_xy.copy(), lift_inset_mm=self.lift_inset_mm,
-                                               jaw_target=jaw_target, jaw_offset_mm=offset))
+                return self._issue(StateAction(
+                    ActionType.EXECUTE_GRASP, plunge[-1], lift,
+                    fine=True, via_deg=plunge[:-1], lift_via_deg=self._lift_path[:-1],
+                    target_xy_mm=self._plunge_xy.copy(), lift_inset_mm=self.lift_inset_mm,
+                    jaw_target=jaw_target, jaw_offset_mm=offset,
+                    pre_tilt_deg=pre_path[-1] if pre_path else None,
+                    pre_tilt_via_deg=pre_path[:-1] if pre_path else (),
+                    pre_tilt_z_mm=pre_z,
+                    grasp_tilt_deg=self.last_grasp_tilt_deg,
+                    grasp_yaw_deg=self.last_grasp_yaw_deg,
+                    plunge_final_z_mm=float(final_z),
+                    cube_xy_mm=cube_xy,
+                ))
             return self._stream(q, obs, self._descent_z, dt, descent=True, z_ff=ff,
                                 min_tcp_z_mm=pregrasp_z)
 

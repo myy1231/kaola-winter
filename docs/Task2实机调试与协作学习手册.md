@@ -4,7 +4,9 @@
 > **编写原则**：与即将开展的真机调试、参数微调、异常排障强相关的内容**结合当前代码逐层讲透**；纯数学推导和外围理论**只讲工程直觉并附优质外部链接**。  
 > **适用代码基线**：独立目录 [task2_visual_servoing/](../task2_visual_servoing/)（不改动 Task 1 的 `src/` 与 `config/local.json`）及 2026-12-11 重固机位封板标定 [gemini305_calibration.json](../task2_visual_servoing/config/gemini305_calibration.json)。
 >
-> **12 月 22 日更新**　[两轮手眼标定](#wrist-calib-3dfit)各 15 姿均被拒绝。先分离姿态与接近方向影响，另核实遮挡区和固定指实际轮廓的间距。保留原配置，暂停实抓。
+> **12 月 22 日新合入（仅离线通过）**　已合入[两段式高空预调角直插（变体 2）、F6 速度停稳防空抓与抬升后视觉复核](#pre-tilt-plunge-v2)：默认 `plunge_mode="pre_tilt_guarded"`（高空 `z_top+25 mm` 预调至最小可行俯角、`preferred_fixed_gap_mm=5.5 mm`，保留 `_PlungeFeedback` 轻守卫，`pre_tilt_wrist_recheck=false`）；闭爪 `close_gripper_and_verify` 要求抵达 `goal_tick` 且指爪速度停稳（`|Δtick| ≤ 1`）后连续确认并驻留 `0.15 s`，消除空抓 PWM 假阳性；抬升后（含 `--pick-only`）自动切回 Gemini 同步 RGB-D 做 3 帧离桌与姿态复核（约增 `1.8–2 s`），未通过则保力矩冻结原地中止。
+>
+> **重点待修阻塞（暂缓处理）**　[两轮手眼标定](#wrist-calib-3dfit)各 15 姿均被拒绝，存在跨姿态偏差与固定指遮挡轮廓偏差，已按组长要求记为**重点待处理对象**暂不修改 `wrist_camera.json`，保持双机 `2.5 mm` 门卫与暂停实抓，待后续专项修复后再启实机抓取。
 >
 > **12 月 21 日现场已停机**　[固定指碰块](#field-1221)，本次未闭爪。[静止入爪与离桌跟随](#static-entry)已离线复核，含 18° 预抓下限与越界终止。两机位置差待高位核对，未实机验收。
 >
@@ -29,6 +31,7 @@
 ## 目录
 
 - [第 0 章：全局地图与四步渐进式真机开跑](#第-0-章全局地图与四步渐进式真机开跑)
+  - [两段式预调角直插（变体 2）、F6 停稳防空抓与抬升视觉复核](#pre-tilt-plunge-v2)
   - [多姿态腕部手眼重标、两轮拒绝与双机 2.5 mm 门卫](#wrist-calib-3dfit)
   - [12 月 21 日现场停机、肩轴下压限幅、越界终止与复测边界](#field-1221) · [静止入爪与离桌核对](#static-entry)
   - [空爪启动与第一观察位](#observation-1) · [低位条件](#low-start) · [每轮桌高与容差](#pick-table)
@@ -80,6 +83,15 @@ flowchart TD
 ### 0.2 四步渐进式真机开跑（强烈建议按顺序过关）
 
 先验证桌面蓝块单抓，再联动叠放。**所有实机联调统一使用已加固的主入口 [run_task2_pick_stack.py](../task2_visual_servoing/scripts/run_task2_pick_stack.py)**（内含启动模式校验门控、写前观测时效保护、目标驱动平滑轨迹断流取消与量化限速）；原独立脚本 [run_m21_ibvs_pick.py](../task2_visual_servoing/scripts/run_m21_ibvs_pick.py) 冻结保留作历史 M2.1 归档基线，不再用于实机联调（其 `--no-gemini --fixed-top-z-mm` 仅作离线/归档对照）。
+
+<a id="pre-tilt-plunge-v2"></a>
+
+**两段式高空预调角直插（变体 2）、F6 停稳防空抓与抬升后视觉复核（2026-12-22，仅离线通过）**　详见[规划记录](Task2视觉伺服与深度感知规划.md#pre-tilt-plunge-v2)与[日志字段](Task2腕部时序与缓降对照.md#pre-tilt-plunge-v2)：
+
+- **两段式入爪（`plunge_mode="pre_tilt_guarded"`）**：缓降到位后不再带大俯角边下探边拐弯，而是先在 `z_top + 25 mm` 高空（`M2.1 pre_tilt`）完成最小可行俯角（`0°–15°`）切换与固定指让位（`preferred_fixed_gap_mm=5.5 mm`），停稳后再恒定俯角垂直直插（`M2.1 plunge`，保留 `_PlungeFeedback` 轻守卫与全部硬护栏）。`pre_tilt_wrist_recheck` 在 `T_tool_cam` 彻底修复前默认关闭（`false`）。
+- **F6 速度停稳防空抓**：`close_gripper_and_verify` 仅在指令抵达 `close_goal_tick=1792` 且指爪速度停稳（`|Δtick| ≤ 1`）后才累计持物帧，并强制目标到位后驻留 `holding_settle_s=0.15 s`，彻底杜绝空抓闭合途中阻尼 PWM 引起的假阳性与小角度起升瞬间接触抖动。
+- **抬升后视觉复核（`post_lift_verify`）**：`M2.1 lift` 完成后（**无论全流程还是 `--pick-only`**，只要非 `--track-only`），自动切回 Gemini 同步 RGB-D 并采 3 帧做 3D 离桌与持物位姿复核（要求至少 2 帧有效、桌面无残留蓝块、底面离桌 `≥ 20 mm`、相对 FK 偏移 `≤ 15 mm`、倾角/偏航差 `≤ 15°`）。若复核不通过，立即报错中止并由 `live.cleanup()` 保夹爪目标冻结原地（不松爪防掉落）。
+- **暂缓项**：`T_tool_cam` 多姿手眼重标仍存在较大跨姿态问题，现已记为**重点待修对象**暂不处理；未修妥前继续保持 `max_dual_camera_xy_diff_mm=2.5` 拦截与暂停实机抓取。
 
 <a id="wrist-calib-3dfit"></a>
 

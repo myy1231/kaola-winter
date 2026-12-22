@@ -2,7 +2,8 @@
 
 ## 共享进度 · 实机与 P0（2026-12-21）
 
-- **12 月 22 日 [两轮手眼对照](#handeye-215350)**　两轮各 15 姿均 REJECT。姿态相关偏差重复出现，肩肘姿态与等效横向偏转有关，尚未定位具体关节。固定指遮挡边界与实拍不重合，须独立核验。保持配置、暂停抓取，下一步做同姿反向接近和肩肘分离对照。
+- **12 月 22 日 [两段式预调角直插（变体 2）、F6 停稳防空抓与抬升视觉复核合入（仅离线通过）](#pre-tilt-plunge-v2)**　按组长确认直接合入三项精度与防误判加固：① `task2.json` 默认启用 `plunge_mode="pre_tilt_guarded"`（`pre_tilt_clearance_mm=25.0`、`pre_tilt_tilt_policy="min"`、`preferred_fixed_gap_mm=5.5`、`pre_tilt_wrist_recheck=false`），阶段 A 在高空安全区完成最小可行俯角切换与固定指让位并停稳，阶段 B 恒定俯角垂直直插并保留 `_PlungeFeedback` 轻守卫；② 加固 `servo_bus.close_gripper_and_verify`（`holding_max_tick_delta=1`、`holding_settle_s=0.15`），要求指令抵达闭合目标且指爪速度停稳后连续确认并驻留 `0.15 s`，彻底消除空抓闭合途中 PWM 假阳性与小角度起升接触微抖；③ 新增 `verify_post_lift_grasp_rgbd`（`state_machine.post_lift_verify`，默认开启，3 帧同步 RGB-D 至少 2 帧确认离桌 `≥ 20 mm`、偏心 `≤ 15 mm`、倾角/偏航差 `≤ 15°` 且桌面无残留蓝块），全流程与 `--pick-only` 均在抬升后切回 RGB-D 复核，未通过则保夹爪目标原地冻结中止。离线验证（`codex/task2-sim@0a271f7` 只读）：全量单测 **375/375**、两种 `--dry-run`、IBVS `4/4`、实录预抓 `--from-plunge` **100/100**（`0.85s/0.95s` 零碰块，最大滑移 `1.97/1.81 mm`）、近中区 `--near-grid` **48/48**（`0.85s/0.95s` 零碰块，最大滑移 `1.49 mm`、最大写步 `151` 远优于原 `651`），`preferred_fixed_gap_mm=5.5` 下 `+1/+2 mm` 固定指正向偏置零提前碰块。未连接真机，未修改 Task 1 或仿真树。
+- **重点待处理对象（暂缓修复）· `T_tool_cam` 腕部手眼重标**　[12 月 22 日两轮手眼对照](#handeye-215350)两轮各 15 姿均 REJECT，存在跨姿态相关偏差（肩肘姿态与等效横向偏转有关，尚未定位具体关节）及固定指遮挡边界与实拍不重合。按组长明确指示，**当前暂不处理 `T_tool_cam` 重标，记为高优先级重点待修对象，后续专项排查后再修复**；期间保持 `wrist_camera.json` 不变、`pre_tilt_wrist_recheck=false`、`max_dual_camera_xy_diff_mm=2.5` 硬拦截与暂停实机抓取。
 - **12 月 22 日 [19:12 碰块归因复核](#contact-338)**　旧腕部外参偏差很可能显著侵蚀固定指余量，立面偏心主要影响该帧切向。无法证明 FK 与 Gemini 在接触时各自无误或修外参即可消除碰撞。两参数仅作离线对照。
 - **12 月 21 日晚 [手眼重标工具、3D 拟合与双机门卫](#wrist-calib-3dfit)**　现已离线落地：① `calibrate_wrist_handeye.py` 多姿态重标（`capture --dry-run` 15 姿 `F5 ∈ {-50,-90,-130}°` / `F4 ≤ 86°`、`solve` 6DoF LM+LOO、`verify` 三重硬门限、`apply` 原子写回 Task 2，暂未改 `wrist_camera.json` 数值）；② `WristBlueTracker` 8 顶点 3D 立方体轮廓精修（`fit_3d_cube=true`，流式中位 `1.27 ms`，消 H1 `3.3–10.3 mm`）；③ `FINAL_GRASP` 前双相机 XY 一致性硬门卫（`max_dual_camera_xy_diff_mm=2.5`）及日志字段，清理过时 `T_ext_wrist`。全量单测 365/365、IBVS 4/4 及两种 `--dry-run` 通过；[21:48 实采 15 姿](#handeye-214839)三项验收均失败，未写回。先查跨姿态运动学与安装重复性，暂停抓取。
 - **12 月 21 日 19:12 实机暂停**　[现场与离线边界](#field-1221)。实机预抓下限 20° 已进入末段，固定指碰到蓝块，疑似顶棱。下探后横偏超限，回抬失败，未闭爪，现场已安全停机。按组长要求改为静止预抓 18°–28.5°，尚未上机。[越界不再自动回抬](#plunge-stop)，仅离线验证。[预抓实录起步](#plunge-replay)复现固定指提前接触。[肩轴下行细分](#plunge-lead)已降低仿真横偏。
@@ -33,8 +34,8 @@
 - **已验证**　`452a3df` 已默认启用 56 ms 补偿、三帧联合测速、暂停复核和双层冻结防护。[原版复核](Task2腕部时序与缓降对照.md#p0-review)中，历史 5 个超速点均先暂停。固定棋盘格全程离线复算 21 次暂停，20 次恢复、1 次误判持续移动。**尚未完成新版实机闭环验收。**
 - **早期测速修复**　基于 `7711a4d` 的[三项复现](Task2腕部时序与缓降对照.md#p0-review)，启用复核时，趋势有效且达标才累计下探稳定期。连续同向确认只比较相邻两个超速步。换态前保留当次测速结论。[边界回归](Task2腕部时序与缓降对照.md#p0-fixes)及全量单测 230/230、IBVS 4/4、抓取到叠放全链路和两种离线预检通过。30 组时序对照结果不变，棋盘格仍有 1 次联合判据误报。
 - **测速复核**　[按接收间隔分组](Task2腕部时序与缓降对照.md#speed-counts)后，固定棋盘格在 56 ms 补偿下仍有 20/676 次伪超速，19 次间隔短于 30 ms。旧版蓝块日志中 5/124 次有效测速超限，打断 5 次缓降。两组均不能估计新版抓取失败率。
-- **共用接口变更（供 `codex/task2-sim` 同步）**　① `task2.json` 新增 `state_machine.descent_speed_review`（旧 JSON 缺省自动回退默认启用）；② `M21StateMachine` 默认实例化 `speed_review`、切入缓降 `seed()` 锚点、启用复核时 `final_ready` 要求趋势速度有效且 `<= settle_speed_mm_s`；③ `WristBlueTracker` 新增全帧 64-bit CRC32 + 相机 3D 位移/旋转（`1.5 mm / 0.5°`）冻结检测（拦截时返回 `None`、`velocity_status="frozen_frame"`）；④ `WristCameraStream` 默认过滤逐像素重复帧并暴露只读 `duplicate_frames`；⑤ `motion.jsonl` 新增 `wrist_duplicates`、`speed_trend_mm_s`、`speed_review`。本轮 `pick_decision` 增补 `speed_review_verdict` 和 `speed_review_reason`，旧日志可缺省。既有 `observe()` / `step()` 签名与 25 mm/s、7.5 mm、5 mm 硬门限向后兼容。
-- **下一步**　保持实机暂停。待安排静臂实物移位、跟踪、限程下探和单抓，再验双向切流与叠放。低位起身独立验收。仿真树 `42d3e3b` 未合并，撤离 F5 与夹指干涉仍待专责复核。
+- **共用接口变更（供 `codex/task2-sim` 同步）**　① `task2.json` 新增 `state_machine.descent_speed_review`、`plunge_mode`（默认 `pre_tilt_guarded`）、`pre_tilt_clearance_mm`、`pre_tilt_tilt_policy`、`pre_tilt_z_dir`、`plunge_open_loop_z_dir`、`pre_tilt_wrist_recheck`（默认 `false`）、`preferred_fixed_gap_mm`（默认 `5.5`）、`post_lift_verify` 与 `gripper_ticks.holding_max_tick_delta` / `holding_settle_s`（旧 JSON 缺省均自动回退默认值）；② `StateAction` 新增可选 `pre_tilt_* / grasp_tilt_deg / grasp_yaw_deg / plunge_final_z_mm / cube_xy_mm` 字段，`move_smooth_to` 新增可选 `upward_preload_headroom / blend_preload / check_settle_z_tol_mm` 关键字参数；③ `cube_model_rgbd.py` 新增 `PostLiftVerifyReport` 与 `verify_post_lift_grasp_rgbd`；④ `motion.jsonl` 新增 `pick_pre_tilt_done / pick_pre_tilt_recheck / pick_post_lift_verify` 事件及 `grip_sample` 停稳字段（`tick_delta / settled / post_goal_s`），既有签名与 25 mm/s、7.5 mm、5 mm 硬门限向后兼容。
+- **下一步**　保持实机暂停。**第一优先级重点待修对象**：后续专项排查 `T_tool_cam` 跨姿态手眼偏差与固定指实拍轮廓（同姿反向接近 + 肩肘分离对照，独立新姿态三重验收通过后再 `apply`）；手眼修妥后再受监护实机依次复测 `check → pick --track-only → pick --pick-only`（含两段式预调角、F6 停稳与抬升后 RGB-D 复核）及全链路叠放。仿真树 `42d3e3b` 未合并，撤离 F5 与夹指干涉仍待专责复核。
 
 ---
 
@@ -52,7 +53,8 @@
 | [六、前置依赖与已封板标定基线](#六前置依赖与已封板标定基线) | 2026-12-11 封板指标、2026-12-19 实机事故排查（掉高/误锁/自检/自臂遮挡） |
 | [`#table-replay`](#table-replay) | 2026-12-20 裸桌自检实录复查、质量加权精修与跨日期重放 |
 | [`#contact-338`](#contact-338) | 19:12 碰块的外参、投影与轨迹余量复核 |
-| [`#handeye-215350`](#handeye-215350) | 两轮实采配对、留一法对照与固定指投影复核 |
+| [`#pre-tilt-plunge-v2`](#pre-tilt-plunge-v2) | 2026-12-22 两段式高空预调角直插（变体 2）、F6 停稳防空抓与抬升视觉复核合入与离线验证 |
+| [`#handeye-215350`](#handeye-215350) | 两轮实采配对、留一法对照与固定指投影复核（重点待修阻塞） |
 | [`#handeye-214839`](#handeye-214839) | 12 月 21 日 15 姿实采、验收拒绝及离线对照 |
 | [`#wrist-calib-3dfit`](#wrist-calib-3dfit) | 12 月 21 日双相机 5 mm 定位差初查、P0 多姿手眼标定脚本、P1 腕部 3D 轮廓拟合与 P2 双机 2.5 mm 门卫 |
 | [`#field-1221`](#field-1221) | 12 月 21 日离线边界、现场悬停、预抓俯角、固定指碰块与停机 |
@@ -311,6 +313,28 @@ Task 2 旨在将系统从 Task 1 的 **“静态开环规划 + 悬停精修（Lo
 - `task2@69be839`，按[手册](Task2实机调试与协作学习手册.md#wrist-calib-3dfit)对本机 `outputs/wrist-handeye-calib/session-20261221-214839` 执行 `solve` 和 `verify --solution`。空爪起始 1540 tick 被拦截，确认空爪净空并受监护单独张开后反馈 2146，五轴目标不变。腕部 Windows DirectShow 1280×720，Gemini 1280×800 锚定 RMSE 0.128 px。三档 F5 各 5 姿，15 张各 40 角点，采样前后编码器最大差 0°。
 - 自由解 REJECT。联合重投影 4.406 px、留一 5.782 px，限值分别 <2、<2.5 px。PCB X −8.95 mm 超出 −10.40±1 mm，固定指顶端偏 +11 px。三组历史实录各抽 3 帧，中位差 1.62、1.09、2.67 mm，要求各 <1.5 mm。Gemini 锚定解在 solution.json 中 RMSE 9.918 px，历史最大中位差 3.72 mm。当前 `--use-gemini-anchored` 的第一项仍显示自由解指标，不能据此验收锚定解。
 - 原图重检复现自由解。单帧独立 PnP 0.415–1.203 px。仅对照剔除边距低于规划 30 px 的 12、13 后联合/留一仍为 4.403/6.202 px。用同批 15 图 OpenCV 重估内参后联合仍 4.284 px，仅作诊断。均未写回。下一步核查 FK、柔度补偿和支架稳定性，必要时受监护重复同姿并对比不同接近方向。根因未定，暂停实抓。
+
+<a id="pre-tilt-plunge-v2"></a>
+
+### 2026-12-22 两段式预调角直插（变体 2）、F6 停稳防空抓与抬升视觉复核
+
+**背景与决策依据**　基于 `task2@93aa6e9` / `1f95c7d` 与 `codex/task2-sim@0a271f7` 只读 P2 自由块接触仿真，对“缓降结束后先在高空预调角再垂直直插”开展了两种变体对照（变体 1 纯开环 `pre_tilt_open_loop` vs 变体 2 定角直插 + `_PlungeFeedback` 轻守卫 `pre_tilt_guarded`）及 592 组对抗扰动与 F6 真实闭爪动力学误判审计：
+
+1. **变体 2 严格优于变体 1**：在 `z_pre = z_top + 25 mm` 按 `policy="min"` 先调至最小可行俯角（常见 `0°–15°`），已将 `near-grid` 最长拉锯从 `651` 拍压至 `≤ 151` 拍、最大滑移从 `4.62 mm` 降至 `1.49 mm`，并把 M2.2 联动转运可行率从 `77.8% / 0%`（绿块 `60° / 2.88°`）跃升至 `100% / 55.6%`。纯开环（变体 1）在近中区存在 `2/48` 提前微触且抗正向视觉偏差明显更弱，故主分支默认采用 **`pre_tilt_guarded`（变体 2）**（保留 `legacy` 与 `pre_tilt_open_loop` 供配置或 `TASK2_PLUNGE_MODE` 切换）。
+2. **修补固定指正向误差容忍度（`preferred_fixed_gap_mm: 4.0 → 5.5 mm`）**：`policy="min"` 在 `0°/5°` 竖直抓时原 `4.0 mm` 目标几乎不触发让位，对抗压测暴露 `+2.0 mm` 固定指侧误差下碰块多于 `93aa6e9`。利用活动指侧富裕的 `15–22 mm` 空间将目标固定指间隙提至 `5.5 mm`（上限仍严守 `4.0 mm` 且保留活动指 `≥ 2.0 mm` 净空），实测 `+1/+2 mm` 正向误差零提前碰块，同时 `-4/-5 mm` 反向误差与 `+2/+4 mm` 高度误差保持 `100%` 通过。
+3. **加固 F6 持物判定防空抓 PWM 假阳性（`core/servo_bus.py`）**：F6 真实闭爪审计发现原 `close_gripper_and_verify` 在未抵达 `goal_tick` 且未检查指爪速度停稳前即累计 `loaded_frames`，在 STS3215 PWM 占空比负载语义下连纯空抓（`rise=0`）都能瞬间误判 `holding=True`（全量对抗 `fp_lifted = 67.8%–91.0%`）。新增 `holding_max_tick_delta=1` 与 `holding_settle_s=0.15`，要求抵达 `close_goal_tick=1792` 且相邻帧 `|Δtick| ≤ 1` 后才累计确认并驻留 `0.15 s`，彻底消灭空抓 PWM 误判，同时为 `0°/5°` 竖直抓补齐压紧时间消除 `0.85 s` 起升接触微抖。
+4. **新增抬升后同步 RGB-D 视觉复核（`perception/cube_model_rgbd.py` + `scripts/run_task2_pick_stack.py`）**：因单自由度 F6 编码器在物理上无法区分正常夹持与撞翻（`97.6°`）/斜咬（`±15–20°`）/浅捏（`+10–14 mm`）（纯力矩下仍有 `30.6%–50.0%` 误判），新增 `verify_post_lift_grasp_rgbd` 与配置段 `state_machine.post_lift_verify`（默认 `enabled=true`，3 帧至少 2 帧有效、桌面无残留蓝块、底面离桌 `≥ 20 mm`、相对 FK 偏移 `≤ 15 mm`、倾角/偏航差 `≤ 15°`）。全流程与 `--pick-only`（非 `--track-only`）在 `M2.1 lift` 结束后统一切回 Gemini 同步 RGB-D 执行复核，未通过则抛异常中止并由 `live.cleanup()` 保夹爪目标冻结原地（不松爪）。
+
+**本次离线验证结果（2026-12-22，未连接真机、未改 Task 1 或仿真树）**
+
+- **单元测试**：`.venv-arm/bin/python -m unittest discover -s task2_visual_servoing/tests -t .` **375/375 PASS**（含新增 `test_pre_tilt_plunge.py` 10 项单测，覆盖两段规划、开环/守卫安全停机、F6 空抓 PWM/慢滑脱拒判、5 类合成 RGB-D 抬升视觉复核及 `--pick-only` 失败保力矩冻结）。
+- **入口预检与轻量仿真**：`run_task2_pick_stack --dry-run`、`--pick-only --dry-run`、IBVS 离线仿真 `4/4` 通过（PBVS 控制层未改动，M2.2 回归已含于上述 `375/375` 全量单测）。
+- **`task2-sim` P2 自由块接触验证（`preferred_fixed_gap_mm=5.5`）**：
+  - 实录预抓 `--from-plunge --response-sweep --max-dual-camera-xy-diff-mm 10.0`（8 份历史实录 × 10 响应 = 100 组）：**100/100** 完成，`0.85 s` 与 `0.95 s` 均 **100/100** 通过 P2 严格接触、**0 提前碰块**，最大滑移 `1.97 mm / 1.81 mm`。
+  - 近中区 `--near-grid`（48 组，同时修复 `replay_static_pick.py` 2D 薄片渲染 `render_top` 误开 `fit_3d_cube=true` 导致的 5 例合成超时）：**48/48** 完成，`0.85 s` 与 `0.95 s` 均 **48/48** 通过 P2 严格接触、**0 提前碰块**，最大滑移 **`1.49 mm`**、最大下探横偏 `3.805 mm`、最大下探写步 `151`。
+  - 对抗扰动 `S0/S1/S3` 抽验：未重标历史实录被双相机 `2.5 mm` 门卫 100% 拦截；放行的合成摆位在 `dn=+1/+2 mm` 均 **0 提前碰块**，`S0_zero_pick` 在 `0.95 s` 达到 **100%**（`5/5`）。
+
+**重点待修对象记录（暂缓处理）**　按组长要求，下方 [`#handeye-215350`](#handeye-215350) 暴露的 `T_tool_cam` 多姿手眼重标跨姿态偏差与固定指轮廓问题目前较大，**本轮不予修改，明确登记为高优先级重点待修对象，留待后续专项排查修复**；修复完成前保持 `pre_tilt_wrist_recheck=false`、`wrist_camera.json` 不变与暂停实机抓取。
 
 <a id="handeye-215350"></a>
 

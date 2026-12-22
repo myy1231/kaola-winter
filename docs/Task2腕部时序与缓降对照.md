@@ -2,6 +2,7 @@
 
 ## 当前摘要与记录导航
 
+- **12 月 22 日两段预调角、F6 停稳与抬升视觉复核日志**　[新增事件与字段](#pre-tilt-plunge-v2)。`pick_plunge` 新增 `plunge_mode` 与 `pre_tilt_z_mm`；新增 `pick_pre_tilt_done`、`pick_pre_tilt_recheck` 与 `pick_post_lift_verify` 事件；`grip_sample` 新增 `tick_delta`、`settled`、`post_goal_s`（旧日志可缺省）。`T_tool_cam` 重标暂缓为重点待修对象，保持暂停实抓。
 - **12 月 21 日晚双相机诊断与 3D 拟合**　[3D 拟合耗时与双机一致性日志](#wrist-calib-3dfit)。`WristBlueTracker` 开启 `fit_3d_cube=true`，6 份实录流式耗时中位 `1.27 ms`（P95 `2.11 ms`）；`pick_decision` 与 `pick_plunge` 新增 `dual_camera_xy_diff_mm`、`dual_camera_delta_xy_mm`、`dual_camera_tool_delta_xy_mm`，超 `2.5 mm` 拒绝进入下探。
 - **19:12 接触停机**　[只读、悬停、俯角与下探实录](#field-1221)。固定指碰块，疑似顶棱。实机采用预抓下限 20°，指定 18° 后仅作离线验证。下探越界新增停止事件与冻结回读标志。[静止入爪日志](#static-entry)区分计划让位和实测跟随误差。
 - **12 月 21 日腕部原图**　[CPU 重跑检测和决策](#raw-descent)覆盖 938 帧，另查 35 帧贴近夹指的跟踪图。预抓允许略高接入后 8 段完整缓降均生成计划，其中 2 段触发更早，另有 1 段人工中断。后续反馈来自旧日志，实机待测。
@@ -19,6 +20,7 @@
 
 | 锚点 / 章节 | 涵盖内容 |
 | --- | --- |
+| [两段预调角、F6 停稳与抬升复核日志](#pre-tilt-plunge-v2) | `pick_pre_tilt_done`、`grip_sample` 停稳字段与 `pick_post_lift_verify` 报告字段 |
 | [3D 拟合与双机一致日志](#wrist-calib-3dfit) | 腕部 3D 轮廓拟合耗时、H1 回归与 `dual_camera_*` 新增日志字段 |
 | [静止入爪日志](#static-entry) | 估算指尖余量、实测俯角、横移与持物起升对照 |
 | [现场实录](#field-1221) | 12 月 21 日双路采样、预抓俯角、固定指碰块、回抬时序与停止事件 |
@@ -55,6 +57,17 @@
 运行 `.venv-arm/bin/python -m task2_visual_servoing.scripts.check_pick_recording outputs/task2-so101-runs/run-20261220-222217-7gx5Qm`。共 1,066 个采样，1,062 次成功流式写入，1 次否决。因结尾 `KeyboardInterrupt`，核验结果为 `paired=false`，唯一问题 `run_error=1`。没有记录存图失败。
 
 按 `sample_id=3` 关联 `pick_sample`、`pick_decision`、`pick_stream`。腕部 682 号帧采样读完时仅 26.1 ms，YOLO 耗时 92.328 ms（整轮中位 13.981 ms）。决策完成时 `decision_s - receive_s` 为 127.953 ms。量化后写前再次检查，超过 130 ms 触发冻结。冻结返回时帧龄约 149.862 ms，不能当成检查瞬间的精确帧龄。第 4 拍恢复发送，第 5 拍测速有效。保留时效保护和重建测速，未据此认定存图或 GPU 是延迟根因。
+
+<a id="pre-tilt-plunge-v2"></a>
+
+### 2026-12-22 两段预调角、F6 停稳防空抓与抬升视觉复核日志
+
+对应[规划记录](Task2视觉伺服与深度感知规划.md#pre-tilt-plunge-v2)与[手册说明](Task2实机调试与协作学习手册.md#pre-tilt-plunge-v2)，以下新增日志事件与字段均向后兼容旧日志解析：
+
+- **`pick_plunge`**：新增 `plunge_mode`（`legacy | pre_tilt_open_loop | pre_tilt_guarded`）与 `pre_tilt_z_mm`（阶段 A 高空目标 Z，两段模式下为非空 mm）。
+- **`pick_pre_tilt_done`**：阶段 A（`M2.1 pre_tilt`）停稳后记录一次，含 `actual`、`tcp_mm`、`xy_error_mm`、`z_error_mm`、`tilt_deg`、`jaw_gap_mm`。若显式开启 `pre_tilt_wrist_recheck=true`（默认关闭），另记录 `pick_pre_tilt_recheck`（`status`、`delta_mm`）。
+- **`grip_sample`**：在原 `command_tick / tick / load / loaded_frames / elapsed_s` 基础上新增 `tick_delta`（相邻帧 `|Δtick|`）、`settled`（是否已达 `goal_tick` 且 `|Δtick| ≤ holding_max_tick_delta`）与 `post_goal_s`（抵达 `goal_tick` 后的稳态驻留秒数）。空抓途中未停稳样本 `settled=false`、`loaded_frames=0`。
+- **`pick_post_lift_verify`**：`M2.1 lift` 结束并恢复同步 RGB-D 后记录 `PostLiftVerifyReport` 全字段（`passed / reason / captured_frames / held_valid_frames / table_blue_frames / median_offset_mm / median_lift_height_mm / median_tilt_diff_deg / median_yaw_diff_deg / median_confidence`），用于离线区分空抓、残留桌面、严重偏咬与倾倒。
 
 <a id="wrist-calib-3dfit"></a>
 

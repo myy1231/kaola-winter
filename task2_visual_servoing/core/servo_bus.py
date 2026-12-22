@@ -848,7 +848,10 @@ class SO101ServoBus:
                        max_step_deg: float | None = None, plunge_xy_mm: np.ndarray | None = None,
                        plunge_follow_xy_path: bool = False,
                        shoulder_lift_start: Callable[[], None] | None = None,
-                       lift_preload: bool = False) -> None:
+                       lift_preload: bool = False,
+                       upward_preload_headroom: bool = False,
+                       blend_preload: bool = False,
+                       check_settle_z_tol_mm: float | None = None) -> None:
         """按 Minimum-Jerk 时间律执行悬停、恢复、下探或抬升的分段轨迹。
 
         目标、途经点及关节限位用 deg，夹爪开度用百分比。fine 选精细步长和
@@ -989,8 +992,13 @@ class SO101ServoBus:
         correction_limit = motion["gravity_feedforward_limit_deg"]
         target_q = physical_target_q if in_place_gripper else target[:5]
         # 按整段起止姿态选前馈，途经点和短插值步沿用同一个补偿向量。
-        nominal_ff = (np.zeros_like(target_q) if in_place_gripper
-                      else self._gravity_goal(target_q, z_dir, correction_limit, start=start[:5]) - target_q)
+        if z_dir == "keep":
+            if not blend_preload or plunge_xy_mm is not None or in_place_gripper:
+                raise ValueError("z_dir='keep' requires blend_preload=True on an open-loop arm move")
+            nominal_ff = np.zeros_like(target_q)
+        else:
+            nominal_ff = (np.zeros_like(target_q) if in_place_gripper
+                          else self._gravity_goal(target_q, z_dir, correction_limit, start=start[:5]) - target_q)
         if z_dir == "auto" and step_guard is not None and np.any(nominal_ff):
             # 单向回抬通道可能禁止对过补的终点反向微调，须在起步前排除这种前馈。
             try:
@@ -998,6 +1006,50 @@ class SO101ServoBus:
             except ValueError:
                 nominal_ff = np.zeros_like(target_q)
         sample_target, ramp_ff = target, nominal_ff
+        blend_init_ff: np.ndarray | None = None
+        if blend_preload and plunge_xy_mm is None and not in_place_gripper and not lift_preload and not shoulder_only:
+            # 物理轨迹从实测起步走精确 via 路点，把上一段已建立的重力预紧按 S 曲线平滑过渡到终点前馈，
+            # 避免在第一段途经点内一次性倾泻数度肩/肘预紧引起下沉和横摆。
+            init_preload = sent - start[:5]
+            if origin is not start:
+                check_path(start)
+                origin = start
+            blend_init_ff = init_preload.copy()
+            if z_dir == "keep":
+                # 恒定俯角垂直下探：按起止重力力矩比例延续已稳定预紧，避免无谓卸载再二次微调。
+                q_start_m = start[:5] * self.kin.sign + self.kin.offset
+                q_target_m = target_q * self.kin.sign + self.kin.offset
+                tau_start = self.kin.gravity_torques_nm(q_start_m)
+                tau_target = self.kin.gravity_torques_nm(q_target_m)
+                end_ff = init_preload.copy()
+                for axis in (1, 2):
+                    if abs(tau_start[axis]) > 0.05 and tau_start[axis] * tau_target[axis] > 0:
+                        ratio = float(np.clip(tau_target[axis] / tau_start[axis], 0.5, 1.25))
+                        end_ff[axis] = init_preload[axis] * ratio
+                neg_cap = np.full(5, correction_limit, dtype=float)
+                if upward_preload_headroom:
+                    neg_cap[1:3] = PLUNGE_PRELOAD_TOL_DEG
+                pos_cap = np.full(5, correction_limit, dtype=float)
+                nominal_ff = np.clip(end_ff, -neg_cap, pos_cap)
+                ramp_ff = nominal_ff
+            elif z_dir == "down":
+                # 恒定俯角直插（Task 1 式开环）：阶段 A 已在高空停稳。
+                # 只在某轴（尤其是远伸位 F2）计划向上或基本不动（dq <= 0.5°）时保留其已有上抬预紧，
+                # 防止向上轴被强行切向 down；明确下行的轴（dq > 0.5°）直接平滑卸除反向预紧并切入 down 前馈。
+                ff_table = self.cfg["gravity_feedforward_ticks"]
+                if "up" in ff_table and "down" in ff_table:
+                    end_ff = nominal_ff.copy()
+                    for axis in (1, 2):
+                        dq_axis = float(target_q[axis] - start[axis])
+                        if dq_axis <= 0.5 and init_preload[axis] < end_ff[axis]:
+                            up_ff = float(-np.clip(ff_table["up"][axis] * 360. / 4095., -correction_limit, correction_limit))
+                            end_ff[axis] = min(init_preload[axis], up_ff) if dq_axis < -_FF_DIRECTION_DEADBAND_DEG else init_preload[axis]
+                    neg_cap = np.full(5, correction_limit, dtype=float)
+                    if upward_preload_headroom:
+                        neg_cap[1:3] = PLUNGE_PRELOAD_TOL_DEG
+                    pos_cap = np.full(5, correction_limit, dtype=float)
+                    nominal_ff = np.clip(end_ff, -neg_cap, pos_cap)
+                    ramp_ff = nominal_ff
         preload_axes = ""
         lift_clear_z = None
         if lift_preload:
@@ -1023,6 +1075,8 @@ class SO101ServoBus:
                 via = (lead, first, *(q + offset for q in via[1:]))
                 sample_target = target + offset
                 check_path(origin, sample_target)
+        lift_extra_up_deg = 0.0
+        lift_stall_steps = 0
         margin = max_step - quantization / 2
         gripper_has_moved = False
 
@@ -1065,9 +1119,13 @@ class SO101ServoBus:
                     plunge_pos_tol[1] = min(correction_limit, min(motion["fine_step_deg"], max_step) + quantization)
                 for axis in (1, 2):
                     if init_preload[axis] < 0.:
+                        # 阶段 A 停稳后可能带着 F2 静态重力静差进入阶段 B；若阶段 B 仍需抬升 F2/F3
+                        # （如远伸 15°/20° 垂直直插），为突破静摩擦留出 PLUNGE_PRELOAD_TOL_DEG 上抬余量。
+                        planned_up = any(p[axis] < start[axis] - _FF_DIRECTION_DEADBAND_DEG for p in (*via, target))
+                        floor_up = PLUNGE_PRELOAD_TOL_DEG if (upward_preload_headroom and planned_up) else correction_limit
                         plunge_neg_tol[axis] = min(
                             PLUNGE_PRELOAD_TOL_DEG,
-                            max(correction_limit,
+                            max(floor_up,
                                 -init_preload[axis] + PLUNGE_PRELOAD_HEADROOM_DEG + quantization / 2),
                         )
                 plunge_tol_deg = float(np.max(np.maximum(plunge_neg_tol, plunge_pos_tol)))
@@ -1078,7 +1136,11 @@ class SO101ServoBus:
                     pos_limit=np.maximum(0., plunge_pos_tol - quantization / 2),
                     follow_xy_path=plunge_follow_xy_path,
                 )
-            ff_arg = ramp_ff if np.any(ramp_ff) else None
+            if blend_init_ff is not None:
+                ff_delta = ramp_ff - blend_init_ff
+                ff_arg = ff_delta if np.any(ff_delta) else None
+            else:
+                ff_arg = ramp_ff if np.any(ramp_ff) else None
             samples = list(minimum_jerk_samples(origin, sample_target, limits, via=via, extra_arm_delta=ff_arg))
             total_steps = len(samples)
             self._log_motion("smooth_start", label=label, actual=start, origin=origin, target=target,
@@ -1114,7 +1176,13 @@ class SO101ServoBus:
                 if plunge is None:
                     u = step_idx / total_steps
                     ff_scale = u ** 3 * (10.0 + u * (-15.0 + 6.0 * u))
-                    compensation = ff_scale * ramp_ff
+                    if blend_init_ff is not None:
+                        # 前 35% 进度（高空安全区）更快卸除反向旧预紧，避免拖到中段引起 F3/F4 相位错配。
+                        u_rel = min(1.0, u / 0.35) if z_dir == "down" else u
+                        ff_rel = u_rel ** 3 * (10.0 + u_rel * (-15.0 + 6.0 * u_rel))
+                        compensation = (1.0 - ff_rel) * blend_init_ff + ff_rel * ramp_ff
+                    else:
+                        compensation = ff_scale * ramp_ff
                 goal = intended + compensation
                 if lift_clear_z is not None:
                     if self.kin.forward_tcp(actual[:5], self.kin.tcp_offset_mm)[2, 3] >= lift_clear_z:
@@ -1124,6 +1192,15 @@ class SO101ServoBus:
                         # 三个俯仰轴同号，F4 只跟进 F2/F3 已实际抬起的角度。
                         rise = max(0., float(np.sum(start[1:3] - actual[1:3])))
                         goal[axes] = np.minimum(goal[axes], preload[axes])
+                        if rise < 0.15 and np.max(actual[axes] - sent[axes]) >= correction_limit - 0.1:
+                            lift_stall_steps += 1
+                            if lift_stall_steps >= 4:
+                                # 远伸位高静摩擦下，固定 3.08° 上抬预紧可能不足以突破 F2 死区，
+                                # 允许按安全上限逐步追加少量额外上抬突破余量，防止僵持至末步失稳。
+                                lift_extra_up_deg = min(1.5, lift_extra_up_deg + 0.15)
+                                goal[axes] = np.minimum(goal[axes], actual[axes] - (correction_limit + lift_extra_up_deg))
+                        else:
+                            lift_stall_steps = 0
                         goal[3] = min(goal[3], preload[3] + rise)
                 step_goal_bounds = hold_arm_bounds
                 if plunge is not None:
@@ -1200,9 +1277,16 @@ class SO101ServoBus:
             stable_frames = 0
             trim_done = in_place_gripper
             unstable_in_tol_frames = 0
+            upward_neg_tol = np.full(5, correction_limit, dtype=float)
+            upward_pos_tol = np.full(5, correction_limit, dtype=float)
+            if upward_preload_headroom and plunge is None:
+                upward_neg_tol[1:3] = PLUNGE_PRELOAD_TOL_DEG
             if plunge is not None:
                 trim_bounds = (np.maximum(bounds[0], target_q - plunge_neg_tol),
                                np.minimum(bounds[1], target_q + plunge_pos_tol))
+            elif upward_preload_headroom:
+                trim_bounds = (np.maximum(bounds[0], target_q - upward_neg_tol),
+                               np.minimum(bounds[1], target_q + upward_pos_tol))
             else:
                 trim_bounds = (np.maximum(bounds[0], target_q - correction_limit),
                                np.minimum(bounds[1], target_q + correction_limit))
@@ -1212,8 +1296,9 @@ class SO101ServoBus:
             # 最坏情况 12 次微补 × 冷却间隔不会误报超时。
             settle_start = time.monotonic()
             deadline = settle_start + 2.5
-            if plunge is not None:
+            if plunge is not None or check_settle_z_tol_mm is not None:
                 target_z = self.kin.forward_tcp(target_q)[2, 3]
+            if plunge is not None:
                 target_tilt_deg = float(np.rad2deg(self.kin.tilt_and_jacobian(target_q)[0]))
             while time.monotonic() < deadline:
                 if check_cancel is not None and check_cancel():
@@ -1326,8 +1411,17 @@ class SO101ServoBus:
                         )
                     else:
                         arrived = error <= tolerance and preload_ok and z_ok
+                elif plunge is None and upward_preload_headroom:
+                    # 高空预调角或开环垂直直插在远伸位可能携带 >3.5° 重力预紧，允许微调补偿 F2/F3 向上预紧至 5.0°。
+                    arrived = error <= tolerance
+                    if arrived and check_settle_z_tol_mm is not None:
+                        actual_z = float(self.kin.forward_tcp(actual[:5])[2, 3])
+                        arrived = abs(actual_z - target_z) < check_settle_z_tol_mm
                 else:
                     arrived = error <= tolerance
+                    if arrived and check_settle_z_tol_mm is not None:
+                        actual_z = float(self.kin.forward_tcp(actual[:5])[2, 3])
+                        arrived = abs(actual_z - target_z) < check_settle_z_tol_mm
                 trim_pending = not trim_done and trim_steps < max_trim_steps and trim_error > trim_deadband
                 if arrived and opened and trim_pending and not stable and not in_cooldown:
                     unstable_in_tol_frames += 1
@@ -1340,6 +1434,9 @@ class SO101ServoBus:
                     if plunge is not None:
                         self._last_settled_tol_deg = plunge_tol_deg
                         self._last_settled_preload_bounds = (plunge_neg_tol.copy(), plunge_pos_tol.copy())
+                    elif upward_preload_headroom:
+                        self._last_settled_tol_deg = PLUNGE_PRELOAD_TOL_DEG
+                        self._last_settled_preload_bounds = (upward_neg_tol.copy(), upward_pos_tol.copy())
                     else:
                         self._last_settled_tol_deg = PRELOAD_GOAL_TOL_DEG
                         self._last_settled_preload_bounds = None
@@ -1482,10 +1579,14 @@ class SO101ServoBus:
             command = ticks["gripper"]
             # 限力并逐 tick 小步逼近闭合目标，降低单侧活动指突然推块的冲击。
             self.bus.write("Torque_Limit", "gripper", int(cfg["close_torque_limit"]))
+            max_tick_delta = int(cfg.get("holding_max_tick_delta", 1))
+            settle_s = float(cfg.get("holding_settle_s", 0.15))
             count = 0
             start = time.monotonic()
-            deadline = start + 1.8
+            deadline = start + 2.0
             tick, load = command, 0
+            prev_tick: int | None = None
+            goal_reached_s: float | None = None
             closing_started = False
             while time.monotonic() < deadline:
                 stamp = time.monotonic()
@@ -1498,16 +1599,28 @@ class SO101ServoBus:
                         raise MotionCanceled("Observation expired before Goal_Position write")
                     self._write_goals({"gripper": command})
                     closing_started = True
+                if command == goal_tick and goal_reached_s is None:
+                    goal_reached_s = stamp
                 tick = int(self.bus.read("Present_Position", "gripper", normalize=False))
                 load = load_magnitude(self.bus.read("Present_Load", "gripper", normalize=False))
                 self._check_ticks({"gripper": tick})
-                # 持物位置窗口与连续负载门限共同排除空夹和瞬时接触尖峰。
-                loaded = low <= tick <= high and load >= cfg["min_holding_load"]
+                tick_delta = None if prev_tick is None else abs(tick - prev_tick)
+                prev_tick = tick
+                # 仅在抵达闭合目标且指爪速度停稳（|Δtick| <= max_tick_delta）后累计持物帧，
+                # 排除空抓闭合途中阻尼 PWM 引起的假阳性，并在目标到位后驻留 settle_s 确保压紧。
+                settled = (command == goal_tick
+                           and tick_delta is not None and tick_delta <= max_tick_delta)
+                loaded = settled and low <= tick <= high and load >= cfg["min_holding_load"]
                 count = count + 1 if loaded else 0
+                post_goal_s = None if goal_reached_s is None else round(stamp - goal_reached_s, 6)
                 self._log_motion("grip_sample", command_tick=command, tick=tick, load=load,
+                                 tick_delta=tick_delta, settled=settled, post_goal_s=post_goal_s,
                                  loaded_frames=count, elapsed_s=round(stamp - start, 6))
-                if command == goal_tick and (count >= confirm or tick < low):
-                    return count >= confirm, tick, load
+                if command == goal_tick:
+                    if tick < low:
+                        return False, tick, load
+                    if count >= confirm and goal_reached_s is not None and stamp - goal_reached_s >= settle_s:
+                        return True, tick, load
                 time.sleep(max(0.0, 0.025 - (time.monotonic() - stamp)))
             return False, tick, load
         except BaseException as error:

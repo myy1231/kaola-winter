@@ -16,6 +16,7 @@ import sys
 from threading import Condition, Thread
 import time
 from time import perf_counter
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
@@ -35,9 +36,9 @@ from ..core.kinematics import Bounds, SO101Kinematics
 from ..core.servo_bus import PLUNGE_Z_TOL_MM, MotionCanceled, PlungeSafetyStop, SO101ServoBus, load_magnitude
 from ..core.wrist_stream import WristCameraStream
 from ..perception.cube_model_rgbd import (
-    CubePoseEstimate, HandStatus, detect_hand_intrusion_rgbd, detect_held_blue_cube_rgbd, draw_cube_wireframe,
-    fit_cube_pose_rgbd, pick_target_self_occluded, pick_target_visible, project_cube_silhouette,
-    project_fk_exclusion_mask, verify_stacked_cubes_rgbd,
+    CubePoseEstimate, HandStatus, PostLiftVerifyReport, detect_hand_intrusion_rgbd, detect_held_blue_cube_rgbd,
+    draw_cube_wireframe, fit_cube_pose_rgbd, pick_target_self_occluded, pick_target_visible,
+    project_cube_silhouette, project_fk_exclusion_mask, verify_post_lift_grasp_rgbd, verify_stacked_cubes_rgbd,
 )
 from ..perception.gemini305_rgbd import (
     Gemini305Stream, PlaneCheck, build_workspace_roi_mask, color_mask, guarded_shift_mm, measured_table_z_mm,
@@ -141,9 +142,14 @@ def _dry_run(cfg: dict, kin: SO101Kinematics, *, pick_only: bool = False) -> Non
     before[2] = top + settings["pregrasp_clearance_mm"]
     pregrasp = kin.topdown_ik(before, settings["tilt_deg"], 5., seed=search)
     kin.check_step_safety(search, pregrasp, max_step_deg=float(max(abs(pregrasp-search))))
-    pick._plan_plunge(kin.forward_tcp(pregrasp)[:3, 3], top-settings["grasp_depth_mm"], pregrasp, 5.)
+    if pick.plunge_mode != "legacy":
+        pick.z_top_mm = top
+        obs_dry = SimpleNamespace(center_base_mm=np.r_[target[:2], top], base_yaw_deg=5.)
+        pick._plan_pre_tilt_plunge(kin.forward_tcp(pregrasp)[:3, 3], top-settings["grasp_depth_mm"], pregrasp, obs_dry)
+    else:
+        pick._plan_plunge(kin.forward_tcp(pregrasp)[:3, 3], top-settings["grasp_depth_mm"], pregrasp, 5.)
     if pick_only:
-        print(f"离线预检通过 / Offline preflight passed. Grasp {pick.last_grasp_tilt_deg:g}° and lift.")
+        print(f"离线预检通过 / Offline preflight passed. Grasp {pick.last_grasp_tilt_deg:g}° and lift ({pick.plunge_mode}).")
         return
     lift = pick._lift_path[-1]
     controller = _stack_controller(cfg, kin, kin.bounds, pick)
@@ -818,12 +824,25 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             history.clear()
             obs = None
         elif action.kind == PickAction.EXECUTE_GRASP:
-            # 预抓到位后锁定静止块。先沿已规划路径让位，再竖直下探。
+            # 预抓到位后锁定静止块。两段式先在高空预调角与让位，再恒定俯角垂直直插。
             if action.lift_inset_mm:
                 print(f"M2.1 远伸抬升：先垂直抬离，再向底座收回 {action.lift_inset_mm:g} mm", flush=True)
             frame_only = machine.require_external and not machine.check_plunge_shift
+            plunge_mode = getattr(machine, "plunge_mode", "legacy")
+            two_stage = action.pre_tilt_deg is not None
             if frame_only:
-                print(f"M2.1 静止下探，固定指让位 {action.jaw_offset_mm:.2f} mm，保留相机在线检查", flush=True)
+                if two_stage:
+                    print(f"M2.1 两段静止下探({plunge_mode})：高空 Z+{action.pre_tilt_z_mm - machine.z_top_mm:.1f} mm "
+                          f"预调角 {action.grasp_tilt_deg:g}°，让位 {action.jaw_offset_mm:.2f} mm", flush=True)
+                else:
+                    print(f"M2.1 静止下探，固定指让位 {action.jaw_offset_mm:.2f} mm，保留相机在线检查", flush=True)
+            plunge_goal = action.q_deg
+            plunge_via = action.via_deg
+            lift_goal = action.lift_deg
+            lift_via = action.lift_via_deg
+            active_jaw_target = action.jaw_target
+            active_target_xy = None if action.target_xy_mm is None else action.target_xy_mm.copy()
+            active_jaw_offset = action.jaw_offset_mm
             if log is not None:
                 raw_p_diff = getattr(machine, "last_dual_camera_xy_diff_mm", None)
                 plunge_dual_diff = float(raw_p_diff) if isinstance(raw_p_diff, (int, float, np.floating)) and np.isfinite(raw_p_diff) else None
@@ -833,10 +852,12 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 plunge_dual_tool = raw_p_tool if isinstance(raw_p_tool, np.ndarray) else None
                 log({"event": "pick_plunge", "sample_id": sample_id,
                      "check_plunge_shift": not frame_only,
+                     "plunge_mode": plunge_mode if two_stage else "legacy",
+                     "pre_tilt_z_mm": action.pre_tilt_z_mm,
                      "tilt_deg": getattr(machine, "last_grasp_tilt_deg", None),
-                     "lift_inset_mm": action.lift_inset_mm, "jaw_offset_mm": action.jaw_offset_mm,
-                     "target_xy_mm": None if action.target_xy_mm is None else action.target_xy_mm.tolist(),
-                     "fixed_normal_xy": None if action.jaw_target is None else action.jaw_target.fixed_normal_xy.tolist(),
+                     "lift_inset_mm": action.lift_inset_mm, "jaw_offset_mm": active_jaw_offset,
+                     "target_xy_mm": None if active_target_xy is None else active_target_xy.tolist(),
+                     "fixed_normal_xy": None if active_jaw_target is None else active_jaw_target.fixed_normal_xy.tolist(),
                      "dual_camera_xy_diff_mm": None if plunge_dual_diff is None else round(plunge_dual_diff, 3),
                      "dual_camera_delta_xy_mm": None if plunge_dual_delta is None else np.asarray(plunge_dual_delta, float).round(3).tolist(),
                      "dual_camera_tool_delta_xy_mm": None if plunge_dual_tool is None else np.asarray(plunge_dual_tool, float).round(3).tolist()})
@@ -850,9 +871,9 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             blind_max_s = 4.0
 
             def finger_gap(q: np.ndarray) -> float | None:
-                if action.jaw_target is None:
+                if active_jaw_target is None:
                     return None
-                return kin.open_jaw_gaps(q, action.jaw_target).minimum_mm
+                return kin.open_jaw_gaps(q, active_jaw_target).minimum_mm
 
             def check_fingers(q: np.ndarray) -> float | None:
                 gap = finger_gap(q)
@@ -986,7 +1007,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 return False
 
             def closure_z_error(q: np.ndarray) -> float:
-                return float(kin.forward_tcp(q)[2, 3] - kin.forward_tcp(action.q_deg)[2, 3])
+                return float(kin.forward_tcp(q)[2, 3] - kin.forward_tcp(plunge_goal)[2, 3])
 
             def closure_expired() -> bool:
                 # 保持五轴和首次闭爪前都重新读反馈。即使图像未换帧，TCP 也可能继续漂移。
@@ -995,7 +1016,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                     return observation_expired()
                 pose_now, _ = live.arm.motor_snapshot()
                 check_fingers(pose_now[:5])
-                if action.target_xy_mm is not None:
+                if active_target_xy is not None:
                     dz = closure_z_error(pose_now[:5])
                     if not abs(dz) < PLUNGE_Z_TOL_MM:
                         raise PlungeSafetyStop(f"closure TCP Z error {dz:+.2f} mm exceeds tolerance")
@@ -1024,6 +1045,66 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 last_visible_stamp = latest.timestamp_s
                 return False
 
+            pre_tilt_corridor_mm = settings["max_descent_error_mm"]
+            if two_stage and active_target_xy is not None:
+                start_xy = kin.forward_tcp(pose[:5])[:2, 3]
+                # 阶段 A 始终在蓝块顶面以上安全高度（≥ 10 mm 指尖净空）调角，允许大跨度调角时的过渡余量（最低 8 mm），
+                # 同时每步仍严守 check_fingers（双指间隙 > 1.25 mm）；进入阶段 B 前再恢复 5 mm 严通道。
+                pre_tilt_corridor_mm = max(
+                    settings["max_descent_error_mm"] + 3.0,
+                    float(np.linalg.norm(start_xy - active_target_xy)) + 4.0,
+                )
+
+            def cancel_pre_tilt() -> bool:
+                nonlocal observation_deadline, observation_source, observation_q
+                nonlocal observation_self_occluded, last_visible_stamp, plunge_fault
+                observation_deadline = observation_source = observation_q = None
+                observation_self_occluded = False
+                live.poll()
+                image = capture_s = None
+                if machine.require_external:
+                    actual, _ = live.arm.motor_snapshot()
+                    if external_frames is not None:
+                        external, image = gemini.get_latest_detection()
+                    else:
+                        external = None if frame_only else gemini.get_latest_cube()
+                    if frame_only:
+                        capture_s = gemini.get_capture_timestamp_s()
+                    t, wrist_check = time.monotonic(), None
+                else:
+                    t, actual, _, wrist_check, external = observe(.006, show=False)
+                check_fingers(actual[:5])
+                if active_target_xy is not None:
+                    xy_err = float(np.linalg.norm(kin.forward_tcp(actual[:5])[:2, 3] - active_target_xy))
+                    if not xy_err <= pre_tilt_corridor_mm:
+                        plunge_fault = f"Pre-tilt TCP XY error {xy_err:.2f} mm exceeds {pre_tilt_corridor_mm:.1f} mm"
+                        raise PlungeSafetyStop(plunge_fault)
+                if frame_only:
+                    stamp, max_age = capture_s, settings["external_max_age_s"]
+                    ok = stamp is not None and 0. <= t - stamp <= max_age
+                elif machine.require_external:
+                    source = machine._external(t, external)
+                    stamp = None if source is None else source.timestamp_s
+                    max_age = settings["external_max_age_s"]
+                    ok = (source is not None and stamp is not None and 0. <= t - stamp <= max_age
+                          and machine._descent_external is not None
+                          and guarded_shift_mm(source, machine._descent_external) <= settings["push_shift_mm"])
+                else:
+                    source = machine._wrist(t, wrist_check)
+                    stamp = None if source is None else source.timestamp_s
+                    max_age = settings["wrist_max_age_s"]
+                    ok = source is not None and stamp is not None and 0. <= t - stamp <= max_age
+                if ok:
+                    observation_deadline = stamp + max_age
+                    observation_source = external
+                    observation_q = actual[:5].copy()
+                    if machine.require_external and not frame_only:
+                        last_visible_stamp = stamp
+                    plunge_fault = ""
+                else:
+                    plunge_fault = "pre-tilt observation missing, expired or shifted"
+                return not ok
+
             try:
                 live.poll()
                 if frame_only:
@@ -1040,12 +1121,137 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                     live.arm.motor_snapshot()
                     gemini.wait_for_fresh_cube(min(0.18, settings["external_max_age_s"]),
                                                min_remaining_s=0.08, poll=live.poll)
-                live.arm.move_smooth_to(action.q_deg, gripper, live.bounds, fine=True,
-                                        label="M2.1 plunge", z_dir=None,
-                                        check_cancel=cancel_plunge, before_write_cancel=observation_expired,
-                                        via_deg=action.via_deg, plunge_xy_mm=action.target_xy_mm,
-                                        plunge_follow_xy_path=action.jaw_offset_mm > 0.,
-                                        step_guard=finger_step_guard if action.jaw_target is not None else None)
+                if two_stage:
+                    # 阶段 A：在安全高度完成预调角、横向对中/让位和 F2 预紧卸载并停稳。
+                    pre_z_dir = settings.get("pre_tilt_z_dir", "auto")
+                    live.arm.move_smooth_to(
+                        action.pre_tilt_deg, gripper, live.bounds, fine=True,
+                        label="M2.1 pre_tilt", z_dir=None if pre_z_dir == "none" else pre_z_dir,
+                        check_cancel=cancel_pre_tilt, before_write_cancel=observation_expired,
+                        via_deg=action.pre_tilt_via_deg, plunge_xy_mm=None,
+                        step_guard=finger_step_guard if active_jaw_target is not None else None,
+                        upward_preload_headroom=True, blend_preload=True,
+                    )
+                    settled_pre = live.arm.motor_snapshot()[0][:5].copy()
+                    settled_tcp = kin.forward_tcp(settled_pre)[:3, 3]
+                    if log is not None:
+                        log({"event": "pick_pre_tilt_done", "sample_id": sample_id,
+                             "actual": settled_pre.round(3).tolist(),
+                             "tcp_mm": settled_tcp.round(3).tolist(),
+                             "xy_error_mm": round(float(np.linalg.norm(settled_tcp[:2] - active_target_xy)), 3)
+                             if active_target_xy is not None else None,
+                             "z_error_mm": round(float(settled_tcp[2] - action.pre_tilt_z_mm), 3)
+                             if action.pre_tilt_z_mm is not None else None,
+                             "tilt_deg": round(float(np.rad2deg(kin.tilt_and_jacobian(settled_pre)[0])), 2),
+                             "jaw_gap_mm": None if active_jaw_target is None
+                             else round(kin.open_jaw_gaps(settled_pre, active_jaw_target).minimum_mm, 3)})
+                    # 可选增强：阶段 A 停稳后读取 1 帧静态腕部图，扣除调角停稳后的残差再直插（手眼未修妥前默认关闭）。
+                    if (settings.get("pre_tilt_wrist_recheck", False)
+                            and action.cube_xy_mm is not None and action.grasp_tilt_deg is not None
+                            and action.grasp_yaw_deg is not None and action.plunge_final_z_mm is not None
+                            and action.pre_tilt_z_mm is not None):
+                        recheck_delta_mm: float | None = None
+                        recheck_status = "skipped_no_frame"
+                        try:
+                            recheck_frame = wrist.read_latest(.12)
+                        except TimeoutError:
+                            recheck_frame = None
+                        if recheck_frame is not None and machine.z_top_mm is not None:
+                            q_static = live.arm.motor_snapshot()[0][:5].copy()
+                            recheck_obs = tracker.observe(
+                                recheck_frame.bgr, recheck_frame.timestamp_s,
+                                q_static, np.zeros(5), machine.z_top_mm)
+                            if (recheck_obs is not None and not recheck_obs.partial_occlusion
+                                    and recheck_obs.orientation_valid):
+                                new_cube_xy = recheck_obs.center_base_mm[:2].copy()
+                                delta = float(np.linalg.norm(new_cube_xy - action.cube_xy_mm))
+                                recheck_delta_mm = round(delta, 3)
+                                if delta > settings["push_shift_mm"]:
+                                    raise PlungeSafetyStop(
+                                        f"Pre-tilt wrist recheck detected cube shift {delta:.2f} mm")
+                                new_target_xy = new_cube_xy + (
+                                    active_jaw_offset * active_jaw_target.fixed_normal_xy
+                                    if active_jaw_target is not None else np.zeros(2)
+                                )
+                                residual_xy = float(np.linalg.norm(
+                                    kin.forward_tcp(q_static)[:2, 3] - new_target_xy))
+                                if delta <= 3.5 and (delta > 0.3 or residual_xy > 0.6):
+                                    try:
+                                        new_jaw = kin.jaw_target(
+                                            q_static, np.r_[new_cube_xy, machine.z_top_mm],
+                                            action.grasp_yaw_deg)
+                                        q_pre_ref = kin.topdown_ik(
+                                            np.r_[new_target_xy, action.pre_tilt_z_mm],
+                                            action.grasp_tilt_deg, action.grasp_yaw_deg,
+                                            bounds=live.bounds, seed=q_static, single_roll_branch=True)
+                                        if abs(q_pre_ref[4] - q_static[4]) >= 45.:
+                                            raise ValueError("Roll jump during wrist recheck refine")
+                                        new_plunge, new_lift = machine.plan_constant_tilt_plunge(
+                                            q_pre_ref, new_target_xy, action.pre_tilt_z_mm,
+                                            action.plunge_final_z_mm, action.grasp_tilt_deg,
+                                            action.grasp_yaw_deg, new_jaw)
+                                    except ValueError:
+                                        recheck_status = "replan_rejected"
+                                    else:
+                                        active_jaw_target = new_jaw
+                                        active_target_xy = new_target_xy.copy()
+                                        machine._plunge_xy = active_target_xy.copy()
+                                        plunge_goal, plunge_via = new_plunge[-1], new_plunge[:-1]
+                                        lift_goal, lift_via = new_lift[-1], new_lift[:-1]
+                                        machine.last_grasp_q_deg = plunge_goal.copy()
+                                        if residual_xy > 0.5:
+                                            live.arm.move_smooth_to(
+                                                q_pre_ref, gripper, live.bounds, fine=True,
+                                                label="M2.1 pre_tilt_refine",
+                                                z_dir=None if pre_z_dir == "none" else pre_z_dir,
+                                                check_cancel=cancel_pre_tilt,
+                                                before_write_cancel=observation_expired,
+                                                plunge_xy_mm=None,
+                                                step_guard=finger_step_guard,
+                                                upward_preload_headroom=True, blend_preload=True,
+                                            )
+                                        recheck_status = "refined"
+                                else:
+                                    recheck_status = "within_deadband"
+                            else:
+                                recheck_status = "obs_invalid"
+                        if log is not None:
+                            log({"event": "pick_pre_tilt_recheck", "sample_id": sample_id,
+                                 "status": recheck_status, "delta_mm": recheck_delta_mm})
+                    # 阶段 A 完成后，进入阶段 B 前严格核对锁定走廊、指尖间隙和相机在线。
+                    if cancel_plunge():
+                        raise MotionCanceled("Alignment or camera guard failed after pre-tilt")
+                    plunge_step = settings.get("plunge_max_step_deg")
+                    if plunge_mode == "pre_tilt_open_loop":
+                        ol_z_dir = settings.get("plunge_open_loop_z_dir", "down")
+                        live.arm.move_smooth_to(
+                            plunge_goal, gripper, live.bounds, fine=True,
+                            label="M2.1 plunge", z_dir=None if ol_z_dir == "none" else ol_z_dir,
+                            check_cancel=cancel_plunge, before_write_cancel=observation_expired,
+                            via_deg=plunge_via, plunge_xy_mm=None,
+                            max_step_deg=plunge_step,
+                            step_guard=finger_step_guard if active_jaw_target is not None else None,
+                            upward_preload_headroom=True, blend_preload=True,
+                            check_settle_z_tol_mm=PLUNGE_Z_TOL_MM,
+                        )
+                    else:
+                        live.arm.move_smooth_to(
+                            plunge_goal, gripper, live.bounds, fine=True,
+                            label="M2.1 plunge", z_dir=None,
+                            check_cancel=cancel_plunge, before_write_cancel=observation_expired,
+                            via_deg=plunge_via, plunge_xy_mm=active_target_xy,
+                            plunge_follow_xy_path=False,
+                            max_step_deg=plunge_step,
+                            step_guard=finger_step_guard if active_jaw_target is not None else None,
+                            upward_preload_headroom=True,
+                        )
+                else:
+                    live.arm.move_smooth_to(plunge_goal, gripper, live.bounds, fine=True,
+                                            label="M2.1 plunge", z_dir=None,
+                                            check_cancel=cancel_plunge, before_write_cancel=observation_expired,
+                                            via_deg=plunge_via, plunge_xy_mm=active_target_xy,
+                                            plunge_follow_xy_path=active_jaw_offset > 0.,
+                                            step_guard=finger_step_guard if active_jaw_target is not None else None)
                 refresh = getattr(live, "refresh_health_before_window", None)
                 if callable(refresh):
                     refresh(settings["external_max_age_s"] + .10)
@@ -1074,13 +1280,13 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                          "load": load, "holding": grasped, "pre_close_deg": pre_close_q.tolist(),
                          "post_close_deg": None if grasp_q is None else grasp_q.tolist()})
                 if grasp_q is not None:
-                    if action.target_xy_mm is not None:
+                    if active_target_xy is not None:
                         # 使用与闭爪前相同的 open TCP 口径复核，越界时保力矩停机，
                         # 不把偏离后的姿态用作新的净空基准，也不带物重入搜索。
                         dz = closure_z_error(grasp_q)
                         if not machine.plunge_corridor_ok(grasp_q) or not abs(dz) < PLUNGE_Z_TOL_MM:
                             machine.last_grasp_q_deg = None
-                            xy = np.linalg.norm(kin.forward_tcp(grasp_q)[:2, 3] - action.target_xy_mm)
+                            xy = np.linalg.norm(kin.forward_tcp(grasp_q)[:2, 3] - active_target_xy)
                             raise RuntimeError(f"M2.1 pose drift after closure: XY {xy:.2f} mm, Z {dz:+.2f} mm")
                     machine.last_grasp_q_deg = grasp_q
                     control = _stack_controller(cfg, kin, live.bounds, machine)
@@ -1098,11 +1304,11 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
 
                     try:
                         live.poll()
-                        live.arm.move_smooth_to(action.lift_deg, None, live.bounds, fine=True,
+                        live.arm.move_smooth_to(lift_goal, None, live.bounds, fine=True,
                                                 label="M2.1 lift",
                                                 check_cancel=lambda: live.poll() or not live.holding_ok(),
-                                                z_dir="up", via_deg=action.lift_via_deg, step_guard=lift_guard,
-                                                lift_preload=static_descent and bool(action.lift_via_deg),
+                                                z_dir="up", via_deg=lift_via, step_guard=lift_guard,
+                                                lift_preload=static_descent and bool(lift_via),
                                                 preserve_gripper_goal=True)
                     except MotionCanceled as error:
                         machine.last_grasp_q_deg = None
@@ -1587,6 +1793,51 @@ def _run_stack(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini30
     return 0 if result["passed"] else 1
 
 
+def _verify_post_lift_grasp(
+    cfg: dict,
+    kin: SO101Kinematics,
+    live: _LiveArm,
+    gemini: Gemini305Stream,
+    pick: M21StateMachine | None,
+) -> PostLiftVerifyReport:
+    """抬升稳住后采集同步 RGB-D 帧，视觉确认蓝块离桌且持物位姿正常。"""
+    verify_cfg = cfg["state_machine"]["post_lift_verify"]
+    target_frames = int(verify_cfg["frames"])
+    timeout_s = float(verify_cfg["timeout_s"])
+    max_age_s = float(cfg["m22_stack"]["state_machine"]["external_max_age_s"])
+    frames: list[tuple[np.ndarray, np.ndarray, float]] = []
+    last_stamp = float("-inf")
+    deadline = time.monotonic() + timeout_s
+    while len(frames) < target_frames and time.monotonic() < deadline:
+        live.poll()
+        if not live.holding_ok():
+            raise MotionCanceled("Lost grasp during post-lift visual verification")
+        frame = gemini.get_latest_frame(max_age_s=max_age_s)
+        if frame is not None and frame[1] is not None and frame[2] > last_stamp:
+            frames.append(frame)
+            last_stamp = float(frame[2])
+            continue
+        time.sleep(0.015)
+    live.poll()
+    if not live.holding_ok():
+        raise MotionCanceled("Lost grasp during post-lift visual verification")
+    q_now = live.arm.motor_snapshot()[0][:5].copy()
+    control = _stack_controller(cfg, kin, live.bounds, pick)
+    return verify_post_lift_grasp_rgbd(
+        frames,
+        q_now,
+        gemini.K,
+        gemini.dist,
+        gemini.T_base_ext,
+        gemini.roi,
+        kin,
+        cfg,
+        table_z_mm=live.pick_table_z_mm,
+        expected_tilt_R=control.model_tilt_rotation(q_now),
+        bottom_offset_tool_mm=control.nominal_bottom_offset_tool_mm,
+    )
+
+
 def _check_observation_pose(cfg: dict, actual: np.ndarray) -> None:
     error = np.max(abs(actual[:5] - np.asarray(cfg["home_deg"])))
     if not error <= cfg["motion"]["fine_settle_deg"]:
@@ -1733,14 +1984,17 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
         if wrist is not None:
             pick = _run_pick(cfg, kin, live, gemini, wrist, yolo_gate)
             pose_cleanup.close()
-        if args.pick_only:
+        post_lift_enabled = bool(cfg["state_machine"]["post_lift_verify"]["enabled"])
+        pick_done = pick is not None and getattr(pick, "state", None) == PickState.DONE
+        run_post_lift = pick_done and post_lift_enabled and not args.track_only
+        if args.pick_only and not run_post_lift:
             live.completed = True
             return 0
         if yolo_gate is not None:
             yolo_gate.close()
         if wrist is not None:
             wrist.close()
-        if pick_rgb:
+        if pick_rgb and (not args.pick_only or run_post_lift):
             def check_handoff() -> None:
                 live.poll()
                 if not live.holding_ok():
@@ -1749,6 +2003,17 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
             stamp = gemini.resume_rgbd(check_handoff)
             if motion_log is not None:
                 motion_log({"event": "stack_rgbd_ready", "frame_s": stamp})
+        if run_post_lift:
+            report = _verify_post_lift_grasp(cfg, kin, live, gemini, pick)
+            if motion_log is not None:
+                motion_log({"event": "pick_post_lift_verify", **asdict(report)})
+            print("M2.1 抬升视觉复核 / Post-lift grasp verify  "
+                  + json.dumps(asdict(report), allow_nan=False), flush=True)
+            if not report.passed:
+                raise RuntimeError(f"M2.1 post-lift visual verification failed: {report.reason}")
+        if args.pick_only:
+            live.completed = True
+            return 0
         return _run_stack(cfg, kin, live, gemini, pick)
 
 

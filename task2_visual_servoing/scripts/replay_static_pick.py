@@ -188,6 +188,9 @@ class _ResponseBus(PickEncoder):
 
 def run_control(cfg, kin, start, plant, profile, linked):
     """调用实际单抓入口。保留发送、时效、持物和路径检查，仅替代外设、时钟和初态。"""
+    if not start.from_plunge and cfg.get("wrist_tracker", {}).get("fit_3d_cube", False):
+        # render_top 仅绘制顶面 2D 薄片（不含 40 mm 立方体立面），合成回放须关闭 3D 立面轮廓拟合。
+        cfg = {**cfg, "wrist_tracker": {**cfg["wrist_tracker"], "fit_3d_cube": False}}
     hz, delay_ms, jitter = profile
     rng = np.random.default_rng(42)
     clock = _Clock()
@@ -257,8 +260,9 @@ def run_control(cfg, kin, start, plant, profile, linked):
             raise RuntimeError("Unexpected stream command in pregrasp replay")
         if event["event"] == "pick_decision" and event["action"] != "EXECUTE_GRASP":
             clock.sleep(.025)  # 合成从观测到发送的计算耗时
-        if event["event"] in ("pick_plunge", "pick_grip", "smooth_moving", "smooth_settling", "smooth_done"):
-            events.append(event)
+        if event["event"] in ("pick_plunge", "pick_pre_tilt_done", "pick_pre_tilt_recheck",
+                              "pick_grip", "smooth_moving", "smooth_settling", "smooth_done"):
+            events.append({"t_sim": clock.now, **event})
 
     arm._motion_logger = log
     gemini = SimpleNamespace(get_latest_cube=estimate, get_capture_timestamp_s=lambda: clock.now-.03)
@@ -299,12 +303,19 @@ def score_contact(cfg, kin, start, events, close_s):
     if hz != 40 or initial-16*round(hz*close_s) > final:
         raise ValueError("Expected a complete 40 Hz closure schedule")
     poses, ticks, phases = [], [], []
-    for phase in ("plunge", "lift"):
+    # 若存在阶段 A（高空预调角/复核微调），一并交由 MuJoCo 以 "descent" 阶段检验是否提前碰块。
+    stage_map = (
+        ("M2.1 pre_tilt", "descent"),
+        ("M2.1 pre_tilt_refine", "descent"),
+        ("M2.1 plunge", "plunge"),
+        ("M2.1 lift", "lift"),
+    )
+    for label, phase in stage_map:
         for e in events:
-            if e.get("label") == f"M2.1 {phase}" and e["event"] in ("smooth_moving", "smooth_settling"):
+            if e.get("label") == label and e["event"] in ("smooth_moving", "smooth_settling"):
                 poses.append(e["actual"][:5])
                 phases.append(phase)
-                ticks.append(initial if phase == "plunge" else final)
+                ticks.append(initial if phase != "lift" else final)
         if phase == "plunge":
             for _ in range(round(hz*close_s)):
                 poses.append(poses[-1])
@@ -326,17 +337,25 @@ def score_contact(cfg, kin, start, events, close_s):
     checks = dict(lifted=rise > kin.cube_edge_mm, close_bilateral=states["close"]["bilateral"],
                   lift_bilateral=contact["bilateral_fraction"] == 1., tick_window=low <= min(ticks) <= max(ticks) <= high,
                   calibrated=lo <= min(ticks) <= max(ticks) <= hi, allowed_contacts="forbidden" not in contact["first"])
+    close_shift_xy = float(np.linalg.norm(
+        np.subtract(states["close"]["blue"]["center_mm"][:2], states["initial"]["blue"]["center_mm"][:2])))
     return dict(close_s=close_s, rise_mm=rise, checks=checks, longest_gap_s=contact["longest_gap_s"],
                 close_blue_tool_mm=states["close"]["blue_tool_mm"], lift_blue_tool_mm=states["lift"]["blue_tool_mm"],
-                max_slip_mm=contact["max_slip_mm"], tick_range=[min(ticks), max(ticks)],
+                close_blue_tilt_deg=states["close"]["blue"]["tilt_deg"],
+                lift_blue_tilt_deg=states["lift"]["blue"]["tilt_deg"],
+                close_shift_xy_mm=close_shift_xy,
+                max_slip_mm=contact["max_slip_mm"], max_slip_deg=contact["max_slip_deg"],
+                tick_range=[min(ticks), max(ticks)],
                 first_forbidden=contact["first"].get("forbidden"))
 
 
-def trial(job, *, linked, close_times, green_pose):
+def trial(job, *, linked, close_times, green_pose, sm_overrides=None):
     from ..sim.response import EncoderPlant, Response
 
     start, profile, model, scales = job
     cfg = load_config()
+    if sm_overrides:
+        cfg["state_machine"].update(sm_overrides)
     kin = SO101Kinematics(cfg)
     scaled = {key: np.asarray(model[key]) * scale for key, scale in zip(RESPONSE_KEYS, scales, strict=True)}
     plant = EncoderPlant(kin, start.q, Response.parse(model | scaled))
@@ -348,14 +367,36 @@ def trial(job, *, linked, close_times, green_pose):
     except (RuntimeError, ValueError) as exc:
         return dict(result, failure=str(exc))
     plunge = next(e for e in events if e["event"] == "pick_plunge")
-    steps = [e for e in events if e.get("plunge_xy_error_mm") is not None]
-    peak = max(e["plunge_xy_error_mm"] for e in steps)
+    target_xy = np.asarray(plunge["target_xy_mm"], dtype=float)
+    plunge_steps = [e for e in events if e.get("label") == "M2.1 plunge" and e["event"] == "smooth_moving"]
+    pre_tilt_steps = [e for e in events if e.get("label") in ("M2.1 pre_tilt", "M2.1 pre_tilt_refine")
+                      and e["event"] in ("smooth_moving", "smooth_settling")]
+    plunge_all = [e for e in events if e.get("label") == "M2.1 plunge"
+                  and e["event"] in ("smooth_moving", "smooth_settling")]
+    # 对开环和带守卫直插采用同一口径计算 M2.1 plunge 运动期实测最大横偏。
+    if plunge_steps and all(e.get("plunge_xy_error_mm") is not None for e in plunge_steps):
+        peak = max(e["plunge_xy_error_mm"] for e in plunge_steps)
+    else:
+        peak = max((float(np.linalg.norm(kin.forward_tcp(np.asarray(e["actual"][:5]))[:2, 3] - target_xy))
+                    for e in plunge_steps), default=0.)
+    recheck = next((e for e in events if e["event"] == "pick_pre_tilt_recheck"), None)
+    pre_done = next((e for e in events if e["event"] == "pick_pre_tilt_done"), None)
+    lift_done = next((e for e in reversed(events) if e["event"] == "smooth_done" and e.get("label") == "M2.1 lift"), None)
+    grasp_dur_s = (round(lift_done["t_sim"] - plunge["t_sim"], 3)
+                   if lift_done is not None and "t_sim" in lift_done and "t_sim" in plunge else None)
     if green_pose is not None:
         result["transit"] = check_transit(cfg, kin, machine, events, green_pose)
-    return dict(result, done=True, tilt_deg=plunge["tilt_deg"], lift_inset_mm=plunge["lift_inset_mm"],
+    return dict(result, done=True, plunge_mode=plunge.get("plunge_mode", "legacy"),
+                pre_tilt_z_mm=plunge.get("pre_tilt_z_mm"),
+                tilt_deg=plunge["tilt_deg"], lift_inset_mm=plunge["lift_inset_mm"],
                 jaw_offset_mm=plunge["jaw_offset_mm"], target_xy_mm=plunge["target_xy_mm"],
-                peak_xy_mm=peak, plunge_moving_writes=len(steps),
-                shoulder_down_lead_deg=round(max(0., max(e["sent"][1] - e["actual"][1] for e in steps)), 2),
+                peak_xy_mm=round(peak, 3), plunge_moving_writes=len(plunge_steps),
+                pre_tilt_writes=len(pre_tilt_steps), plunge_total_writes=len(plunge_all),
+                grasp_duration_s=grasp_dur_s,
+                pre_tilt_xy_err_mm=None if pre_done is None else pre_done["xy_error_mm"],
+                recheck_status=None if recheck is None else recheck["status"],
+                recheck_delta_mm=None if recheck is None else recheck["delta_mm"],
+                shoulder_down_lead_deg=round(max(0., max((e["sent"][1] - e["actual"][1] for e in plunge_steps), default=0.)), 2),
                 contact=[score_contact(cfg, kin, start, events, t) for t in close_times])
 
 
@@ -385,6 +426,18 @@ def main(argv=None):
     parser.add_argument("--sweep", action="store_true", help="运行全部六组时延和噪声条件")
     parser.add_argument("--response-sweep", action="store_true", help="标称五轴响应与九组参数扰动")
     parser.add_argument("--close-s", nargs="+", type=float, default=[], help="另做 P2 评分，例 0.8 0.85")
+    parser.add_argument("--plunge-mode", choices=("legacy", "pre_tilt_open_loop", "pre_tilt_guarded"),
+                        help="覆盖 state_machine.plunge_mode")
+    parser.add_argument("--pre-tilt-clearance-mm", type=float, help="高空预调角净空高度（mm，相对蓝块顶面）")
+    parser.add_argument("--pre-tilt-policy", choices=("min", "nearest"), help="选角顺序：优先小角度或优先近预抓角")
+    parser.add_argument("--pre-tilt-z-dir", choices=("auto", "hold", "none"), help="阶段 A 重力前馈模式")
+    parser.add_argument("--plunge-open-loop-z-dir", choices=("down", "hold", "auto", "keep", "none"),
+                        help="变体 1 开环直插重力前馈模式")
+    parser.add_argument("--pre-tilt-wrist-recheck", action="store_true", help="阶段 A 停稳后启用 1 帧静态腕部二次复核")
+    parser.add_argument("--preferred-fixed-gap-mm", type=float, help="固定指侧期望让位间隙（mm）")
+    parser.add_argument("--plunge-max-step-deg", type=float, help="阶段 B 垂直直插单步上限（deg，默认用 fine_step_deg）")
+    parser.add_argument("--max-dual-camera-xy-diff-mm", type=float,
+                        help="覆盖双相机 XY 门卫阈值（仅用于回放未重标历史实录的控制力学对照）")
     parser.add_argument("--jobs", type=int, default=1)
     args = parser.parse_args(argv)
     if args.near_grid == bool(args.logs):
@@ -404,10 +457,30 @@ def main(argv=None):
         model = json.loads(response.read_text(encoding="utf-8"))["model"]
     except (ValueError, KeyError, OSError) as exc:
         parser.error(str(exc))
+    sm_overrides = {}
+    if args.plunge_mode is not None:
+        sm_overrides["plunge_mode"] = args.plunge_mode
+    if args.pre_tilt_clearance_mm is not None:
+        sm_overrides["pre_tilt_clearance_mm"] = args.pre_tilt_clearance_mm
+    if args.pre_tilt_policy is not None:
+        sm_overrides["pre_tilt_tilt_policy"] = args.pre_tilt_policy
+    if args.pre_tilt_z_dir is not None:
+        sm_overrides["pre_tilt_z_dir"] = args.pre_tilt_z_dir
+    if args.plunge_open_loop_z_dir is not None:
+        sm_overrides["plunge_open_loop_z_dir"] = args.plunge_open_loop_z_dir
+    if args.pre_tilt_wrist_recheck:
+        sm_overrides["pre_tilt_wrist_recheck"] = True
+    if args.preferred_fixed_gap_mm is not None:
+        sm_overrides["preferred_fixed_gap_mm"] = args.preferred_fixed_gap_mm
+    if args.plunge_max_step_deg is not None:
+        sm_overrides["plunge_max_step_deg"] = args.plunge_max_step_deg
+    if args.max_dual_camera_xy_diff_mm is not None:
+        sm_overrides["max_dual_camera_xy_diff_mm"] = args.max_dual_camera_xy_diff_mm
     scales = RESPONSE_SCALES if args.response_sweep else RESPONSE_SCALES[:1]
     profiles = PROFILES if args.sweep else PROFILES[:1]
     jobs = [(start, profile, model, scale) for start in starts for profile in profiles for scale in scales]
-    execute = partial(trial, linked=args.linked, close_times=args.close_s, green_pose=args.green_pose)
+    execute = partial(trial, linked=args.linked, close_times=args.close_s, green_pose=args.green_pose,
+                      sm_overrides=sm_overrides or None)
     with ProcessPoolExecutor(max_workers=args.jobs, initializer=attach_sim, initargs=(args.sim_root,)) as pool:
         rows = list(pool.map(execute, jobs))
     done = sum(row["done"] for row in rows)

@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any
 
 CONFIG_DIR = Path(__file__).resolve().parent
+PLUNGE_MODES = ("legacy", "pre_tilt_open_loop", "pre_tilt_guarded")
+PRE_TILT_POLICIES = ("min", "nearest")
+PRE_TILT_Z_DIRS = ("auto", "hold", "none")
+OPEN_LOOP_Z_DIRS = ("down", "hold", "auto", "keep", "none")
 _SPEED_LIMITS = {"control_hz": 60., "track_speed_deg_s": 60., "descent_speed_deg_s": 40.,
                  "max_accel_deg_s2": 400., "descent_speed_mm_s": 40.}
 
@@ -49,6 +54,11 @@ def _validate_gripper(gripper: dict) -> None:
     ):
         if type(value) is not int or not 1 <= value <= maximum:
             raise ValueError(f"Invalid gripper_ticks.{name}: {value!r}")
+    max_delta = gripper.setdefault("holding_max_tick_delta", 1)
+    if type(max_delta) is not int or not 0 <= max_delta <= 10:
+        raise ValueError(f"Invalid gripper_ticks.holding_max_tick_delta: {max_delta!r}")
+    settle_s = gripper.setdefault("holding_settle_s", 0.15)
+    _number(settle_s, "gripper_ticks.holding_settle_s", 0.0, 0.8)
 
 
 def _validate_hsv(ranges: list, name: str) -> None:
@@ -118,6 +128,29 @@ def _validate_descent_speed_review(state_machine: dict, default_sm: dict) -> Non
             0.0, state_machine["push_speed_mm_s"])
     _number(review["max_sample_span_s"], "state_machine.descent_speed_review.max_sample_span_s",
             0.1, 1.0)
+
+
+def _validate_post_lift_verify(state_machine: dict, default_sm: dict) -> None:
+    verify = state_machine.get("post_lift_verify")
+    if verify is None:
+        verify = dict(default_sm["post_lift_verify"])
+        state_machine["post_lift_verify"] = verify
+    if not isinstance(verify, dict):
+        raise ValueError("Invalid state_machine.post_lift_verify")
+    for key, value in default_sm["post_lift_verify"].items():
+        verify.setdefault(key, value)
+    if type(verify["enabled"]) is not bool:
+        raise ValueError("Invalid state_machine.post_lift_verify.enabled")
+    if type(verify["frames"]) is not int or not 1 <= verify["frames"] <= 10:
+        raise ValueError("Invalid state_machine.post_lift_verify.frames")
+    if type(verify["min_valid_frames"]) is not int or not 1 <= verify["min_valid_frames"] <= verify["frames"]:
+        raise ValueError("Invalid state_machine.post_lift_verify.min_valid_frames")
+    _number(verify["timeout_s"], "state_machine.post_lift_verify.timeout_s", 0.1, 5.0)
+    _number(verify["min_lift_height_mm"], "state_machine.post_lift_verify.min_lift_height_mm", 5.0, 80.0)
+    _number(verify["max_offset_mm"], "state_machine.post_lift_verify.max_offset_mm", 2.0, 35.0)
+    _number(verify["max_tilt_diff_deg"], "state_machine.post_lift_verify.max_tilt_diff_deg", 2.0, 45.0)
+    _number(verify["max_yaw_diff_deg"], "state_machine.post_lift_verify.max_yaw_diff_deg", 2.0, 45.0)
+    _number(verify["min_confidence"], "state_machine.post_lift_verify.min_confidence", 0.05, 1.0)
 
 
 def _validate_stack(cfg: dict, table_z_mm: float) -> None:
@@ -209,12 +242,59 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     if type(cfg["state_machine"].setdefault("check_plunge_shift", True)) is not bool:
         raise ValueError("state_machine.check_plunge_shift must be a boolean")
     sm = cfg["state_machine"]
+    default_sm = defaults["state_machine"]
     if "static_pregrasp_min_tilt_deg" in sm:
         _number(sm["static_pregrasp_min_tilt_deg"], "state_machine.static_pregrasp_min_tilt_deg",
                 0., sm["tilt_deg"])
+    env_mode = os.environ.get("TASK2_PLUNGE_MODE")
+    if env_mode:
+        sm["plunge_mode"] = env_mode.strip()
+    env_clear = os.environ.get("TASK2_PRE_TILT_CLEARANCE_MM")
+    if env_clear:
+        sm["pre_tilt_clearance_mm"] = float(env_clear)
+    env_policy = os.environ.get("TASK2_PRE_TILT_POLICY")
+    if env_policy:
+        sm["pre_tilt_tilt_policy"] = env_policy.strip()
+    env_pre_zdir = os.environ.get("TASK2_PRE_TILT_Z_DIR")
+    if env_pre_zdir:
+        sm["pre_tilt_z_dir"] = env_pre_zdir.strip()
+    env_ol_zdir = os.environ.get("TASK2_PLUNGE_OPEN_LOOP_Z_DIR")
+    if env_ol_zdir:
+        sm["plunge_open_loop_z_dir"] = env_ol_zdir.strip()
+    env_recheck = os.environ.get("TASK2_PRE_TILT_WRIST_RECHECK")
+    if env_recheck:
+        sm["pre_tilt_wrist_recheck"] = env_recheck.strip().lower() in ("1", "true", "yes", "on")
+    env_fgap = os.environ.get("TASK2_PREFERRED_FIXED_GAP_MM")
+    if env_fgap:
+        sm["preferred_fixed_gap_mm"] = float(env_fgap)
+    env_pstep = os.environ.get("TASK2_PLUNGE_MAX_STEP_DEG")
+    if env_pstep:
+        sm["plunge_max_step_deg"] = float(env_pstep)
+    plunge_mode = sm.setdefault("plunge_mode", default_sm.get("plunge_mode", "pre_tilt_guarded"))
+    if plunge_mode not in PLUNGE_MODES:
+        raise ValueError(f"Invalid state_machine.plunge_mode: {plunge_mode!r}")
+    pre_clear = sm.setdefault("pre_tilt_clearance_mm", float(default_sm.get("pre_tilt_clearance_mm", sm["pregrasp_clearance_mm"])))
+    _number(pre_clear, "state_machine.pre_tilt_clearance_mm", float(sm["pregrasp_clearance_mm"]), 50.0)
+    tilt_policy = sm.setdefault("pre_tilt_tilt_policy", default_sm.get("pre_tilt_tilt_policy", "min"))
+    if tilt_policy not in PRE_TILT_POLICIES:
+        raise ValueError(f"Invalid state_machine.pre_tilt_tilt_policy: {tilt_policy!r}")
+    pre_zdir = sm.setdefault("pre_tilt_z_dir", default_sm.get("pre_tilt_z_dir", "auto"))
+    if pre_zdir not in PRE_TILT_Z_DIRS:
+        raise ValueError(f"Invalid state_machine.pre_tilt_z_dir: {pre_zdir!r}")
+    ol_zdir = sm.setdefault("plunge_open_loop_z_dir", default_sm.get("plunge_open_loop_z_dir", "down"))
+    if ol_zdir not in OPEN_LOOP_Z_DIRS:
+        raise ValueError(f"Invalid state_machine.plunge_open_loop_z_dir: {ol_zdir!r}")
+    if type(sm.setdefault("pre_tilt_wrist_recheck", default_sm.get("pre_tilt_wrist_recheck", False))) is not bool:
+        raise ValueError("state_machine.pre_tilt_wrist_recheck must be a boolean")
+    pref_gap = sm.setdefault("preferred_fixed_gap_mm", float(default_sm.get("preferred_fixed_gap_mm", 5.5)))
+    _number(pref_gap, "state_machine.preferred_fixed_gap_mm", 2.0, 8.0)
+    pstep = sm.setdefault("plunge_max_step_deg", None)
+    if pstep is not None:
+        _number(pstep, "state_machine.plunge_max_step_deg", 0.12, float(cfg["motion"]["fine_step_deg"]))
     tol = cfg["state_machine"].setdefault("blue_height_tol_mm", defaults["state_machine"]["blue_height_tol_mm"])
     _number(tol, "state_machine.blue_height_tol_mm", 1e-9, cfg["state_machine"]["push_shift_mm"])
     _validate_descent_speed_review(cfg["state_machine"], defaults["state_machine"])
+    _validate_post_lift_verify(cfg["state_machine"], defaults["state_machine"])
     recovery = cfg["wrist_tracker"].setdefault("rgbd_recovery", defaults["wrist_tracker"]["rgbd_recovery"])
     if not isinstance(recovery, dict):
         raise ValueError("Invalid wrist_tracker.rgbd_recovery")

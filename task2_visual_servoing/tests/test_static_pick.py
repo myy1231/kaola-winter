@@ -230,7 +230,10 @@ class StaticPickTest(unittest.TestCase):
                         self.assertEqual(action.kind, ActionType.STREAM_JOINTS)
                 if ready:
                     self.assertEqual(action.kind, ActionType.EXECUTE_GRASP)
-                    np.testing.assert_allclose(action.target_xy_mm, self.kin.forward_tcp(q)[:2, 3])
+                    expected_xy = self.kin.forward_tcp(q)[:2, 3]
+                    if action.jaw_target is not None:
+                        expected_xy = expected_xy + action.jaw_offset_mm * action.jaw_target.fixed_normal_xy
+                    np.testing.assert_allclose(action.target_xy_mm, expected_xy)
                     self.assertAlmostEqual(self.kin.forward_tcp(action.q_deg)[2, 3], 22., delta=.1)
                 else:
                     self.assertEqual(action.kind, ActionType.STREAM_JOINTS)
@@ -259,7 +262,7 @@ class StaticPickTest(unittest.TestCase):
                     if t < .13:
                         self.assertEqual(action.kind, ActionType.STREAM_JOINTS)
                 self.assertEqual(action.kind, ActionType.EXECUTE_GRASP)
-                self.assertAlmostEqual(m.last_grasp_tilt_deg, 15.)
+                self.assertAlmostEqual(m.last_grasp_tilt_deg, 10. if m.plunge_mode != "legacy" else 15.)
                 self.assertAlmostEqual(self.kin.forward_tcp(action.q_deg)[2, 3], cube[2]-18., delta=.1)
                 self.assertIsNotNone(action.lift_deg)
 

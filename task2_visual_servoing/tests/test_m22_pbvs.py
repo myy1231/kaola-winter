@@ -2329,12 +2329,18 @@ class TestM22(unittest.TestCase):
     def test_close_gripper_respects_configured_consecutive_load_frames(self):
         for confirm in (2, 5):
             with self.subTest(confirm=confirm):
-                cfg = {**self.cfg, "gripper_ticks": {**self.cfg["gripper_ticks"], "holding_confirm_frames": confirm}}
+                cfg = {**self.cfg, "gripper_ticks": {
+                    **self.cfg["gripper_ticks"],
+                    "holding_confirm_frames": confirm,
+                    "holding_settle_s": 0.0,
+                }}
                 bus = EncoderBus(self.q)
                 arm = bus.arm(cfg, self.kin)
                 q = arm.motor_snapshot()[0][:5]
                 read = bus.read
-                loads = iter([65, 0] + [65]*confirm)
+                # 首拍 command=1802 未达 goal_tick（不计入）；抵达 1792 后经历 [65, 0] 重置再连续 confirm 帧确认。
+                expected_loads = [65, 65, 0] + [65] * confirm
+                loads = iter(expected_loads)
                 observed_loads = []
 
                 def read_gripper(register, motor, *, normalize):
@@ -2349,7 +2355,7 @@ class TestM22(unittest.TestCase):
                       patch.object(bus, "read", side_effect=read_gripper)):
                     result = arm.close_gripper_and_verify(q, self.kin.bounds)
                 self.assertEqual(result, (True, 1818, 65))
-                self.assertEqual(observed_loads, [65, 0] + [65]*confirm)
+                self.assertEqual(observed_loads, expected_loads)
 
     def test_close_gripper_blocks_expired_write_and_freezes(self):
         bus = EncoderBus(self.q, gripper_tick=2150)

@@ -56,6 +56,8 @@
       1830
     ],
     "min_holding_load": 35,
+    "holding_max_tick_delta": 1,
+    "holding_settle_s": 0.15,
     "open_tcp_offset_delta_mm": [
       -3.75,
       0.0,
@@ -472,7 +474,25 @@
       80.0
     ],
     "pregrasp_clearance_mm": 25.0,
+    "plunge_mode": "pre_tilt_guarded",
+    "pre_tilt_clearance_mm": 25.0,
+    "pre_tilt_tilt_policy": "min",
+    "pre_tilt_z_dir": "auto",
+    "plunge_open_loop_z_dir": "down",
+    "pre_tilt_wrist_recheck": false,
+    "preferred_fixed_gap_mm": 5.5,
     "grasp_tilt_deg": null,
+    "post_lift_verify": {
+      "enabled": true,
+      "frames": 3,
+      "min_valid_frames": 2,
+      "timeout_s": 1.2,
+      "min_lift_height_mm": 20.0,
+      "max_offset_mm": 15.0,
+      "max_tilt_diff_deg": 15.0,
+      "max_yaw_diff_deg": 15.0,
+      "min_confidence": 0.35
+    },
     "descent_speed_review": {
       "enabled": true,
       "window_frames": 3,
