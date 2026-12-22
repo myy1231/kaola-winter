@@ -3,6 +3,7 @@
 ## 共享进度 · 实机与 P0（2026-12-22）
 
 - **12 月 22 日 [两段式预调角直插（变体 2）、F6 停稳防空抓与抬升视觉复核合入（仅离线通过）](#pre-tilt-plunge-v2)**　按组长确认直接合入三项精度与防误判加固：① `task2.json` 默认启用 `plunge_mode="pre_tilt_guarded"`（`pre_tilt_clearance_mm=25.0`、`pre_tilt_tilt_policy="min"`、`preferred_fixed_gap_mm=5.5`、`pre_tilt_wrist_recheck=false`），阶段 A 在高空安全区完成最小可行俯角切换与固定指让位并停稳，阶段 B 恒定俯角垂直直插并保留 `_PlungeFeedback` 轻守卫；② 加固 `servo_bus.close_gripper_and_verify`（`holding_max_tick_delta=1`、`holding_settle_s=0.15`），要求指令抵达闭合目标且指爪速度停稳后连续确认并驻留 `0.15 s`，彻底消除空抓闭合途中 PWM 假阳性与小角度起升接触微抖；③ 新增 `verify_post_lift_grasp_rgbd`（`state_machine.post_lift_verify`，默认开启，3 帧同步 RGB-D 至少 2 帧确认离桌 `≥ 20 mm`、偏心 `≤ 15 mm`、倾角/偏航差 `≤ 15°` 且桌面无残留蓝块），全流程与 `--pick-only` 均在抬升后切回 RGB-D 复核，未通过则保夹爪目标原地冻结中止。离线验证（`codex/task2-sim@0a271f7` 只读）：全量单测 **375/375**、两种 `--dry-run`、IBVS `4/4`、实录预抓 `--from-plunge` **100/100**（`0.85s/0.95s` 零碰块，最大滑移 `1.97/1.81 mm`）、近中区 `--near-grid` **48/48**（`0.85s/0.95s` 零碰块，最大滑移 `1.49 mm`、最大写步 `151` 远优于原 `651`），`preferred_fixed_gap_mm=5.5` 下 `+1/+2 mm` 固定指正向偏置零提前碰块。未连接真机，未修改 Task 1 或仿真树。
+- **12 月 22 日 [组长决策 · 手眼验收](#handeye-task-criteria)**　后续按独立实录的定位精度和碰块风险评价外参。PCB 中心 X、固定指投影吻合率只作诊断，不单独否决候选。现行脚本仍执行原三门，未写回。保留实际夹指余量、遮挡检查和 2.5 mm 双机门卫。
 - **12 月 22 日 [固定指网格与分档空爪实测](#jaw-opening)**　仅 F6 实测四档往返，已回全开 2146 tick。原凸包截取会丢轮廓。双指网格自由解在独立低位棋盘上的 XY 差中位 0.80 mm，但 PCB 与跨腕角实录超限。[支架孔组中心](#mount-center) −10.40 mm 仅在模型中确认，实物光轴偏心待测。未改外参或验收，暂停实抓。
 - **12 月 22 日 [low338 独立复核](#low338-review)**　[当天 12＋3 姿](#low338-combined)完整，默认净空 43.6 mm 已复核。删除第 13 姿仍拒绝。旧两参数修正使棋盘 XY 差中位数从 3.64 降到 1.02 mm，但固定指实拍 0/15 达标。保留外参与 2.5 mm 双机门卫，暂停实抓，先分离机械重复性和安装位姿误差。
 - **12 月 22 日 [19:12 碰块归因复核](#contact-338)**　旧腕部外参偏差很可能显著侵蚀固定指余量，立面偏心主要影响该帧切向。无法证明 FK 与 Gemini 在接触时各自无误或修外参即可消除碰撞。两参数仅作离线对照。
@@ -36,7 +37,7 @@
 - **早期测速修复**　基于 `7711a4d` 的[三项复现](Task2腕部时序与缓降对照.md#p0-review)，启用复核时，趋势有效且达标才累计下探稳定期。连续同向确认只比较相邻两个超速步。换态前保留当次测速结论。[边界回归](Task2腕部时序与缓降对照.md#p0-fixes)及全量单测 230/230、IBVS 4/4、抓取到叠放全链路和两种离线预检通过。30 组时序对照结果不变，棋盘格仍有 1 次联合判据误报。
 - **测速复核**　[按接收间隔分组](Task2腕部时序与缓降对照.md#speed-counts)后，固定棋盘格在 56 ms 补偿下仍有 20/676 次伪超速，19 次间隔短于 30 ms。旧版蓝块日志中 5/124 次有效测速超限，打断 5 次缓降。两组均不能估计新版抓取失败率。
 - **共用接口变更（供 `codex/task2-sim` 同步）**　① `task2.json` 新增 `state_machine.descent_speed_review`、`plunge_mode`（默认 `pre_tilt_guarded`）、`pre_tilt_clearance_mm`、`pre_tilt_tilt_policy`、`pre_tilt_z_dir`、`plunge_open_loop_z_dir`、`pre_tilt_wrist_recheck`（默认 `false`）、`preferred_fixed_gap_mm`（默认 `5.5`）、`post_lift_verify` 与 `gripper_ticks.holding_max_tick_delta` / `holding_settle_s`（旧 JSON 缺省均自动回退默认值）；② `StateAction` 新增可选 `pre_tilt_* / grasp_tilt_deg / grasp_yaw_deg / plunge_final_z_mm / cube_xy_mm` 字段，`move_smooth_to` 新增可选 `upward_preload_headroom / blend_preload / check_settle_z_tol_mm` 关键字参数；③ `cube_model_rgbd.py` 新增 `PostLiftVerifyReport` 与 `verify_post_lift_grasp_rgbd`；④ `motion.jsonl` 新增 `pick_pre_tilt_done / pick_pre_tilt_recheck / pick_post_lift_verify` 事件及 `grip_sample` 停稳字段（`tick_delta / settled / post_goal_s`），既有签名与 25 mm/s、7.5 mm、5 mm 硬门限向后兼容。
-- **下一步**　保持实机暂停。**第一优先级重点待修对象**：后续专项排查 `T_tool_cam` 跨姿态手眼偏差与固定指实拍轮廓（同姿反向接近 + 肩肘分离对照，独立新姿态三重验收通过后再 `apply`）；手眼修妥后再受监护实机依次复测 `check → pick --track-only → pick --pick-only`（含两段式预调角、F6 停稳与抬升后 RGB-D 复核）及全链路叠放。仿真树 `42d3e3b` 未合并，撤离 F5 与夹指干涉仍待专责复核。
+- **下一步**　保持实机暂停。按[组长决策](#handeye-task-criteria)先离线做多源联合标定，以 B2 为对照，独立留出低位和跨腕角实录，复核固定指法向偏差和碰块轨迹。验收程序尚待同步。手眼修妥后再受监护实机依次复测 `check → pick --track-only → pick --pick-only`（含两段式预调角、F6 停稳与抬升后 RGB-D 复核）及全链路叠放。仿真树 `42d3e3b` 未合并，撤离 F5 与夹指干涉仍待专责复核。
 
 ---
 
@@ -60,6 +61,7 @@
 | [`#low338-capture`](#low338-capture) | 2026-12-22 第 13 姿转腕量化拒绝、12 姿原图复核及停止后状态 |
 | [`#low338-resume`](#low338-resume) | 2026-12-22 净空拒绝复现、跨段校核、35 mm 预检及现场抬高后上力矩 |
 | [`#low338-combined`](#low338-combined) | 2026-12-22 高位转腕补齐三姿、合并数据、分组留一与三门验收 |
+| [`#handeye-task-criteria`](#handeye-task-criteria) | 组长关于两项 CAD 指标的决策、同组实录对照、现行程序与待验证事项 |
 | [`#low338-review`](#low338-review) | 2026-12-22 低位数据独立复核、第 13 姿影响、两参数假设与跨日对照 |
 | [`#jaw-opening`](#jaw-opening) | 2026-12-22 原始指爪网格、四档空爪往返、Gemini 静止对照与独立验证 |
 | [`#mount-center`](#mount-center) | 支架四孔中心、PCB 与光轴关系及轴向距离敏感性 |
@@ -390,6 +392,27 @@ Task 2 旨在将系统从 Task 1 的 **“静态开环规划 + 悬停精修（Lo
 - 实机空爪在 Home 起步，先到 01/15 的高位过渡，再于高位转 F5 至第 13 姿角度，随后走原 13→14→15→Home。补采进程内用 35 mm 守卫，本次运行脚本快照 `capture_supplement.py` 随实采数据保留。运动日志按记录角复算最低约 46.45 mm，零净空拒绝。第 13/14/15 姿采样时最低包络分别为 49.16/65.59/95.04 mm。结束 Home 最大误差 0.225°，夹爪 2146 tick，保持力矩并释放串口。补采进程退出后以独立进程复核默认守卫为 43.6 mm。
 - 合并 `outputs/wrist-handeye-calib/low338-combined-20261222-162551` 保留两段来源及两次 Gemini 锚定。逐文件验证腕图和关节记录与来源一致，`solve --redetect` 重检 15/15 姿各 40 点，最小边距 109.60 px，采样窗口最大漂移 0.000°。结果标记 `diagnostic_only`，按 12 个目标组留一。自由解/分组留一/Gemini 锚定解 RMSE 为 1.868/2.764/2.659 px。06→08 的 F1 差 −0.176°，角点差 3.210 px，扣除模型预测的编码器变化后为 1.606 px。01→15 为跨时段配对，原始/扣除后分别为 2.434/4.709 px。
 - `verify --solution` 三门均拒绝。Gate 1 分组留一 2.764 px 超过 2.5 px。Gate 2 PCB X −6.00 mm（CAD −10.40±1.00 mm），固定指覆盖 p95 16.09 px，实拍 15/15 可测、0/15 达标。Gate 3 的 3 份跨 F5 实录中位差分别 4.31/3.32/3.29 mm，均超过 1.5 mm。保留 `solution.json`、`verify_report.json`、`gate2_jaw_tips_zoom.png` 和运动记录，未写回外参。原对话可结合高位实录作最终判断。
+
+<a id="handeye-task-criteria"></a>
+
+### 2026-12-22 组长决策与手眼验收复核
+
+**组长决策**　组长质疑固定指和支架模型对实物的代表性。后续判断腕部手眼外参时，以实际任务中的空间定位精度和固定指碰块风险为主。推算 PCB 中心 X（−10.40 ± 1.00 mm）和固定指 CAD 投影与实拍轮廓同时达标的照片比例（≥80%，15 张中至少 12 张）保留为辅助诊断。任一项不符时记录差异、检查模型和安装，避免仅凭该项淘汰候选，也不因两项通过就批准实抓。无需为贴合 CAD 标称值强行调整外参。
+
+**同组对照**　四套外参统一使用 [12 月 22 日低位 15 张腕图](#low338-review)和同一套原 Gate 2 照片判据。低位 XY 列为每姿 40 点在 Gemini 棋盘平面上的平均偏差向量长度的中位数。历史蓝块列为三组不同 F5 实录各自 XY 差中位数的最大值。两列都以 Gemini 为参照，未独立测定绝对真值。
+
+| 候选 | 推算 PCB X（mm） | 固定指照片通过 | 低位 XY（mm） | 历史蓝块最大组中位差（mm） |
+|---|---:|---:|---:|---:|
+| 当前配置 | −14.435 | 0/15 | 3.641 | 5.488 |
+| 12 月 21 日第二轮高位自由解 | −9.440 | 15/15 | 2.293 | 2.676 |
+| B2 工具系平移 (+4.002,+2.231,0) mm | −10.433 | 0/15 | 1.024 | 1.443 |
+| 12 月 22 日低位自由解 | −5.997 | 0/15 | 4.022 | 4.311 |
+
+高位第二轮解的两项 CAD 指标都通过，实际定位差仍大于 B2。另见[支架孔组中心与光轴假设](#mount-center)、[凸包遗漏局部轮廓及原始网格对照](#jaw-opening)。这些证据支持降低两项指标的决策权重，未证明实物支架一定偏移。低位自由解自身还存在分组留一 2.764 px 和跨腕角超限，不能据此放行。复算见本机 `outputs/wrist-handeye-calib/low338-review-20261222/results.txt` 中的 `current/high2/B2/lowFree`，脚本见[低位复核](#low338-review)。
+
+**现行程序与保护**　截至 `task2@a6303e3`，两项仍参与 `calibrate_wrist_handeye.py` 的 Gate 2、整体验收与常规写回判断，实机闭环不读取这两项评分。实际夹指侧向和高度余量、桌面净空、腕部遮挡掩膜、双机 XY 差 2.5 mm 拦截继续保留。此次仅同步记忆，未改代码、未写回、未放行实抓，low338 仍仅供诊断。
+
+**建议的后续验证**　先划分拟合与独立留出数据，再比较不强制 PCB 中心的多源联合解、CAD 约束解和 B2。分别报告低位预抓、跨 F5 和跨日期的 XY 差、沿固定指法向的有符号差，回放[第 338 帧及后续轨迹](#contact-338)检查最小余量。棋盘重投影和分组留一继续记录。B2 已使用第 338 帧等部分历史数据，相关回放只能作故障复现。后续若将今日棋盘纳入求解，须另留独立验证组。B2 是对照候选，尚未选定生产外参。
 
 <a id="low338-review"></a>
 
