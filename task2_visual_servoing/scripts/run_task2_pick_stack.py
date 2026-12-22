@@ -1643,7 +1643,7 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
 
     try:
         if not touchdown:
-            move_z_dir = "up" if action.retreat_xy_mm is not None else None
+            move_z_dir = "up" if action.retreat_xy_mm is not None else "auto"
             for q, floor in zip((*action.via_deg, action.q_deg), action.path_floors_mm, strict=True):
                 live.poll()
                 arm.move_smooth_to(q, None, bounds, fine=True, check_cancel=guard,

@@ -742,7 +742,7 @@ class PickStackHandoffTests(unittest.TestCase):
         self.assertEqual(act_climb.kind, ActionType.SMOOTH_MOVE, msg=act_climb.reason)
         self.assertIsNotNone(act_climb.retreat_xy_mm)
 
-        # _execute_stack_move 执行分段回抬爬升时必须使用 z_dir="up"，普通搬运保持 z_dir=None。
+        # _execute_stack_move 执行分段回抬爬升使用 z_dir="up"，普通搬运使用力矩缩放的 z_dir="auto"。
         recorded_z_dirs: list[str | None] = []
         fake_arm = Mock()
         fake_arm.move_smooth_to.side_effect = lambda *_a, **kw: recorded_z_dirs.append(kw.get("z_dir"))
@@ -752,13 +752,35 @@ class PickStackHandoffTests(unittest.TestCase):
             StateAction(ActionType.SMOOTH_MOVE, q_sagged, (), floor_z_mm=machine._retreat_floor,
                         carried=machine._retreat_carried, reason="Segmented climb",
                         path_floors_mm=(machine._retreat_floor,), retreat_xy_mm=act_climb.retreat_xy_mm),
-            StateAction(ActionType.SMOOTH_MOVE, q_sagged, (), floor_z_mm=machine._retreat_floor,
+            StateAction(ActionType.SMOOTH_MOVE, q_sagged, (q_enter,), floor_z_mm=machine._retreat_floor,
                         carried=machine._retreat_carried, reason="Carried cube transit",
-                        path_floors_mm=(machine._retreat_floor,), retreat_xy_mm=None),
+                        path_floors_mm=(machine._retreat_floor, machine._retreat_floor), retreat_xy_mm=None),
         ):
             machine._pending = sample_action
             runner._execute_stack_move(fake_live, machine, fake_vision, sample_action)
-        self.assertEqual(recorded_z_dirs, ["up", None])
+        self.assertEqual(recorded_z_dirs, ["up", "auto", "auto"])
+
+        # _plan_transit 首段抬升与平移段都应保留重力下垂余量，且绝不低于物理底面 max(clearance_z_mm, top + 0.5)。
+        q_transit = np.array([-41.802, -1.363, -1.582, 85.758, -124.879])
+        transit_green = CubePoseEstimate(
+            np.array([257.38, -20.48, 38.28]), 33.82, 0.95, 0.5, 0.95,
+            timestamp_s=52.0, measured_top_z_mm=38.28,
+        )
+        transit_blue = ctrl.blue_pose(q_transit)
+        transit_action = machine._plan_transit(q_transit, transit_green, transit_blue)
+        self.assertIsNotNone(transit_action)
+        start_low = ctrl.lowest_bottom_z(q_transit, transit_blue)
+        physical_floor = max(self.kin.clearance_z_mm, transit_green.top_z_mm + 0.5)
+        self.assertAlmostEqual(transit_action.path_floors_mm[0], max(physical_floor, start_low - 3.0), places=5)
+        self.assertGreaterEqual(transit_action.path_floors_mm[0], physical_floor)
+        expected_transit_floor = max(physical_floor, transit_green.top_z_mm + self.cfg["m22_stack"]["transit_clearance_mm"] - 5.0)
+        for seg_floor in transit_action.path_floors_mm[1:]:
+            self.assertAlmostEqual(seg_floor, expected_transit_floor, places=5)
+        # 复现实机 F2 下垂 2 ticks (+0.176°, -0.53 mm)：首段 step_guard 不应再误锁死。
+        q_sagged_2ticks = q_transit + np.array([0.0, 0.176, 0.0, 0.0, 0.0])
+        runner._carried_guard(self.kin, self.kin.bounds, transit_action, transit_action.path_floors_mm[0])(
+            q_sagged_2ticks, q_sagged_2ticks
+        )
 
         # 物理底面保护不可突破：若实际底面已低于 physical_floor = max(clearance_z_mm, green_top + 0.5)，
         # _retreat_floor 绝不向下退让。

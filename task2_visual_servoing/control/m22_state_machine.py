@@ -345,6 +345,10 @@ class M22StateMachine:
             raise ValueError("No reachable hover tilt")
         if skip_transit:
             return None
+        physical_floor = max(self.kin.clearance_z_mm, top + .5)
+        lift_floor = (max(physical_floor, start_low - 3.) if start_low >= physical_floor
+                      else max(self.kin.clearance_z_mm, start_low - 1.5))
+        transit_floor = max(physical_floor, floor - 5.)
         for tilt in stack["hover_tilt_candidates_deg"]:
             self._poll()
             try:
@@ -352,9 +356,9 @@ class M22StateMachine:
                 rx, ry = blue.xyz_mm[:2]
                 raised = self._ik_bottom(np.r_[rx, ry, transit_z], tilt, blue.yaw_deg, q,
                                          blue, lowest_z=True)
-                self._plan_step(q, raised, blue, start_low - .4)
+                self._plan_step(q, raised, blue, lift_floor)
                 path = [raised]
-                floors = [start_low - .4]
+                floors = [lift_floor]
                 prev = raised
                 segments = max(1, int(np.ceil(np.linalg.norm(xy - [rx, ry]) / 24.)))
                 for fraction in np.linspace(0., 1., segments+1)[1:]:
@@ -365,7 +369,7 @@ class M22StateMachine:
                                                 blue, lowest_z=True)
                     self._plan_step(prev, prev_goal, blue, floor)
                     path.append(prev_goal)
-                    floors.append(floor)
+                    floors.append(transit_floor)
                     prev = prev_goal
                 # 悬停 IK 同时作为缓慢 PBVS 降至悬停的可达性检查。
                 self._plan_step(prev, hover, blue, top + stack["hover_clearance_mm"] - 1.5)
@@ -404,7 +408,10 @@ class M22StateMachine:
         if final_error > self.cfg["settle_xy_mm"]:
             raise ValueError("Touchdown IK does not preserve XY alignment")
         opened = self.kin.forward_tcp(touchdown)[:3, 3]
-        extraction_floor = min(stack_top, self.kin.gripper_height_over_stack(touchdown, xy, yaw) - .3)
+        extraction_floor = min(
+            stack_top,
+            max(self.kin.clearance_z_mm, self.kin.gripper_height_over_stack(touchdown, xy, yaw) - 1.),
+        )
         for retreat_tilt in dict.fromkeys((self.place_tilt_deg, *self.stack["hover_tilt_candidates_deg"],
                                          30., 35., 40.)):
             self._poll()
