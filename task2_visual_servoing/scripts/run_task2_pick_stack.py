@@ -58,7 +58,7 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
         ("dry-run", "Offline IK and clearance preflight"),
         ("track-only", "Track at hover without initiating grasp or release"),
         ("relax-hover-xy", "Pick only: allow an extra 0.5 mm XY error to start descent for this run"),
-        ("disable-hand-guard", "Disable RGB-D hand intrusion detection (only with --dry-run or --pick-only)"),
+        ("disable-hand-guard", "Disable RGB-D hand intrusion detection in M2.2"),
         ("no-yolo-gate", "Disable wrist YOLO-Seg semantic gate and fall back to HSV + polygon + workspace filtering"),
         ("show", "Show live overlay, Esc/Q to stop"),
     ):
@@ -107,8 +107,6 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
         parser.error("Frame recording requires --motion-log and a live run")
     if args.sync_frames and args.wrist_frames is not None:
         parser.error("Use --wrist-frames for wrist PNG alone, or --sync-frames for both cameras")
-    if args.disable_hand_guard and not (args.dry_run or args.pick_only):
-        parser.error("--disable-hand-guard is only allowed with --dry-run or --pick-only")
     if args.save_overlay is not None and args.save_overlay.suffix.lower() != ".png":
         parser.error("--save-overlay requires a .png file")
     return args
@@ -1720,9 +1718,8 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
 
 
 def _validate_live_hand_guard(cfg: dict, args: argparse.Namespace) -> None:
-    if not (getattr(args, "pick_only", False) or getattr(args, "dry_run", False)) and (
-            args.disable_hand_guard or not cfg["m22_stack"]["state_machine"]["hand_intrusion_enabled"]):
-        raise ValueError("M2.2 live motion requires the depth hand guard")
+    """保留兼容入口；按组长要求允许 M2.2 关闭深度人手守卫运行。"""
+    del cfg, args
 
 
 def _run_stack(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305Stream,

@@ -592,7 +592,15 @@ class PickStackHandoffTests(unittest.TestCase):
         from ..control.m22_state_machine import M22StateMachine
         from ..control.pbvs_controller import LookAtBothPBVSController
 
-        cfg, kin = self.cfg, self.kin
+        cfg = {
+            **self.cfg,
+            "m22_stack": {
+                **self.cfg["m22_stack"],
+                "state_machine": {**self.cfg["m22_stack"]["state_machine"], "hand_intrusion_enabled": True},
+            },
+        }
+        kin = self.kin
+        self.assertFalse(self.cfg["m22_stack"]["state_machine"]["hand_intrusion_enabled"])
         cam = cfg["gemini305"]["offline_camera_models"]["848x530"]
         K, dist = np.asarray(cam["K"], float), np.asarray(cam["dist"], float)
         T = np.asarray(
@@ -604,6 +612,10 @@ class PickStackHandoffTests(unittest.TestCase):
         roi = np.ones((530, 848), np.uint8)
         gemini = Mock(K=K, dist=dist, T_base_ext=T, roi=roi)
         gemini.get_latest_frame.return_value = (rgb, depth, 10.0)
+        default_machine = M22StateMachine(self.cfg, kin, LookAtBothPBVSController(self.cfg, kin))
+        default_vision = runner._StackVision(self.cfg, kin, gemini, default_machine, clock=lambda: 10.01)
+        self.assertFalse(default_machine.hand_guard)
+        self.assertIsNone(default_vision.hand_roi)
         ctrl = LookAtBothPBVSController(cfg, kin)
         machine = M22StateMachine(cfg, kin, ctrl)
         vision = runner._StackVision(cfg, kin, gemini, machine, clock=lambda: 10.01)

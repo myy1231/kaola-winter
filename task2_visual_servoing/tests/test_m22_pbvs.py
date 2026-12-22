@@ -968,19 +968,10 @@ class TestM22(unittest.TestCase):
         self.assertEqual(machine._clearance, 9.)
 
     def test_hand_disable_cli_and_cached_staleness(self):
-        with (patch.object(runner, "Gemini305Stream") as gemini,
-              patch.object(runner, "WristCameraStream") as wrist,
-              patch.object(runner, "SO101ServoBus") as arm):
-            for flags in ([], ["--track-only"], ["--m22-only"], ["--m22-only", "--track-only"]):
-                with self.subTest(flags=flags), redirect_stderr(io.StringIO()) as error:
-                    with self.assertRaises(SystemExit) as rejected:
-                        runner.main([*flags, "--disable-hand-guard"])
-                    self.assertEqual(rejected.exception.code, 2)
-                    self.assertIn("only allowed with --dry-run or --pick-only", error.getvalue())
-        for device in (gemini, wrist, arm):
-            device.assert_not_called()
-        for flag in ("--dry-run", "--pick-only"):
-            self.assertTrue(runner._arguments([flag, "--disable-hand-guard"]).disable_hand_guard)
+        for flags in ([], ["--track-only"], ["--m22-only"], ["--m22-only", "--track-only"],
+                      ["--dry-run"], ["--pick-only"]):
+            with self.subTest(flags=flags):
+                self.assertTrue(runner._arguments([*flags, "--disable-hand-guard"]).disable_hand_guard)
         machine, ctrl, q = self._release_machine()
         clock = self._clock()
         camera = GeminiRenderer(self.cfg)
@@ -1426,23 +1417,16 @@ class TestM22(unittest.TestCase):
                     estimate = estimate_pose(*render(10.2, azimuth))
                     self.assertFalse(machine.release_pose_ok(self.green, estimate))
 
-    def test_disabled_hand_guard_fails_before_device_construction(self):
+    def test_disabled_hand_guard_is_permitted_for_live_m22(self):
         cfg = load_config()
-        cfg["m22_stack"]["state_machine"]["hand_intrusion_enabled"] = False
-        with (patch.object(runner, "load_config", return_value=cfg),
-              patch.object(runner, "Gemini305Stream") as gemini,
-              patch.object(runner, "WristCameraStream") as wrist,
-              patch.object(runner, "SO101ServoBus") as arm):
-            for flags in ([], ["--track-only"], ["--m22-only", "--track-only"]):
-                with self.subTest(flags=flags), redirect_stderr(io.StringIO()) as error:
-                    self.assertEqual(runner.main(flags), 1)
-                    self.assertIn("M2.2 live motion requires the depth hand guard", error.getvalue())
-                    with self.assertRaisesRegex(ValueError, "M2.2 live motion requires the depth hand guard"):
-                        runner._run_live(cfg, self.kin, runner._arguments(flags))
-        for flag in ("--dry-run", "--pick-only"):
-            runner._validate_live_hand_guard(cfg, runner._arguments([flag, "--disable-hand-guard"]))
-        for device in (gemini, wrist, arm):
-            device.assert_not_called()
+        self.assertFalse(cfg["m22_stack"]["state_machine"]["hand_intrusion_enabled"])
+        for flags in ([], ["--track-only"], ["--m22-only"], ["--m22-only", "--track-only"],
+                      ["--dry-run", "--disable-hand-guard"], ["--pick-only", "--disable-hand-guard"]):
+            with self.subTest(flags=flags):
+                runner._validate_live_hand_guard(cfg, runner._arguments(flags))
+        machine = M22StateMachine(cfg, self.kin, StackedPBVSController(cfg, self.kin))
+        self.assertFalse(machine.hand_guard)
+        self.assertTrue(machine._clear(1.0))
 
     def test_powered_motor_in_wrong_mode_disconnects_without_goal_writes(self):
         bus = EncoderBus(self.q)

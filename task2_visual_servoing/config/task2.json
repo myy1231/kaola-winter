@@ -599,7 +599,7 @@
       "descent_max_yaw_deg": 4.0,
       "target_shift_abort_mm": 4.5,
       "target_yaw_abort_deg": 5.0,
-      "hand_intrusion_enabled": true,
+      "hand_intrusion_enabled": false,
       "hand_min_height_above_green_mm": 22.0,
       "hand_max_height_base_mm": 300.0,
       "hand_min_area_px": 220,

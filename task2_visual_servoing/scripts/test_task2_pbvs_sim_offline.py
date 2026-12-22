@@ -321,6 +321,8 @@ def run_scenario(name: str) -> ScenarioResult:
     if name.startswith("quantized_sts3215_") or name == "production_executor_quantized":
         return run_production_scenario(name)
     cfg = load_config()
+    if name == "hand_intrusion_retreat":
+        cfg["m22_stack"]["state_machine"]["hand_intrusion_enabled"] = True
     kin = SO101Kinematics(cfg)
     camera = GeminiRenderer(cfg)
     top = camera.table_z + camera.edge
@@ -498,6 +500,8 @@ def run_production_scenario(name: str) -> ScenarioResult:
 
     clock.sleep = sleep
     inject_faults = name == "production_executor_quantized"
+    if inject_faults:
+        cfg["m22_stack"]["state_machine"]["hand_intrusion_enabled"] = True
     fault_phases = {"transit", "descent", "touchdown", "opening", "retreat_hover", "extraction", "home"}
     stream_fault_frames = {"descent": 0, "retreat_hover": 0}
     slip = np.array([4. if name.endswith("tool_x_slip") else 0., 0., 0.])
