@@ -72,6 +72,40 @@ class EncoderTestCase(unittest.TestCase):
 
 
 class ServoGravityTrimTest(EncoderTestCase):
+    def test_carried_transit_013402_stable_elbow_under_slow_vision(self):
+        # 01:34:02 第八段末帧。视觉守卫约 67 ms，肘轴已在 1.2° 内，原实现仍微调至超时。
+        self.q = np.array([-.48, -24.75, 12.40, 89.45, -45.32])
+        target = np.array([-.50, -24.55, 13.02, 89.46, -45.55])
+        for mode in ("stable", "drift", "outside"):
+            with self.subTest(mode=mode):
+                bus, arm, start = self.encoder(frozen=True)
+                events = []
+                arm._motion_logger = events.append
+                elbow = bus.position["elbow_flex"]
+
+                def guard():
+                    self.advance(.067)
+                    if mode == "drift" and events[-1]["event"] == "smooth_settling":
+                        bus.position["elbow_flex"] = elbow + (4 if bus.position["elbow_flex"] == elbow else 0)
+                    return False
+
+                def move():
+                    goal = target if mode != "outside" else start + [0., 0., 1.5, 0., 0.]
+                    arm.move_smooth_to(goal, None, self.bounds, fine=True, preserve_gripper_goal=True,
+                                       step_guard=lambda a, b: None, check_cancel=guard, z_dir="auto",
+                                       carried_transit=True)
+
+                if mode == "stable":
+                    move()
+                    self.assertEqual(events[-1]["event"], "smooth_done")
+                    self.assertEqual(events[-1]["trim_steps"], 0)
+                    self.assertEqual(sum(e["event"] == "smooth_settling" for e in events),
+                                     self.cfg["motion"]["precise_settle_frames"])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "failed to settle"):
+                        move()
+                    self.assertTrue(arm.freeze_confirmed)
+
     def test_auto_scales_each_axis_by_torque_and_motion_direction(self):
         bus, arm, start = self.encoder()
         table = self.cfg["gravity_feedforward_ticks"]

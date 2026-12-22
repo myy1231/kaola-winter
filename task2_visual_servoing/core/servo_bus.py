@@ -59,6 +59,7 @@ def minimum_jerk_samples(start: np.ndarray, target: np.ndarray, limits: np.ndarr
 
     起点、终点、可选途经点和步长统一使用前五轴 deg、夹爪开度百分比。
     extra_arm_delta 可传入叠加在同 S 曲线进度上的前五轴前馈增量，防止峰值步长被截断。
+    可在开度后追加同步插值的指令角及其步长，使物理参考与前馈指令共用同一进度。
     """
     path = np.vstack((start, *via, target))
     spans = np.diff(path, axis=0)
@@ -1119,6 +1120,7 @@ class SO101ServoBus:
                        lift_preload: bool = False,
                        upward_preload_headroom: bool = False,
                        blend_preload: bool = False,
+                       carried_transit: bool = False,
                        check_settle_z_tol_mm: float | None = None) -> None:
         """按 Minimum-Jerk 时间律执行悬停、恢复、下探或抬升的分段轨迹。
 
@@ -1127,8 +1129,13 @@ class SO101ServoBus:
         M2.1 下探传入锁定的 base 系 plunge_xy_mm 启用反馈，静止让位时沿途经点跟踪 XY。
         到位后返回，取消或异常时尝试保力矩冻结。
         持物时 lift_preload 仅提前预紧首段计划向上运动的肩轴或肘轴。
+        carried_transit 仅供 M2.2 起升与横移，按路段方向补偿，整窗到位即交给下一段或 PBVS。
         低位单肩起身只在 shoulder_lift_start 首写核验通过后接管目标，此前拒绝时不改写原预紧。
         """
+        if carried_transit and (not fine or not preserve_gripper_goal or step_guard is None
+                                or gripper_opening is not None or z_dir != "auto" or blend_preload
+                                or plunge_xy_mm is not None):
+            raise ValueError("Carried transit requires fine, guarded auto motion with closed gripper")
         if lift_preload and (not preserve_gripper_goal or z_dir != "up" or step_guard is None
                              or gripper_opening is not None or plunge_xy_mm is not None or not via_deg):
             raise ValueError("Lift preload requires a closed, guarded lift path")
@@ -1259,15 +1266,31 @@ class SO101ServoBus:
         tolerance = motion["fine_settle_deg" if fine else "transit_settle_deg"]
         correction_limit = motion["gravity_feedforward_limit_deg"]
         target_q = physical_target_q if in_place_gripper else target[:5]
-        # 按整段起止姿态选前馈，途经点和短插值步沿用同一个补偿向量。
-        if z_dir == "keep":
+        # 横移中肩、肘可能各自反向。逐路点求前馈，沿同一时间律连续过渡，避免用首尾方向覆盖整段。
+        transit_path = []
+        if carried_transit and via:
+            if origin is not start:
+                check_path(start)
+            transit_path.append(np.r_[start, sent])
+            previous = start[:5]
+            for point in (*via, target):
+                q = point[:5]
+                command = self._gravity_goal(q, z_dir, correction_limit, start=previous)
+                try:
+                    step_guard(command, q)
+                except ValueError:
+                    command = q
+                transit_path.append(np.r_[point, command])
+                previous = q
+            nominal_ff = transit_path[-1][6:] - target_q
+        elif z_dir == "keep":
             if not blend_preload or plunge_xy_mm is not None or in_place_gripper:
                 raise ValueError("z_dir='keep' requires blend_preload=True on an open-loop arm move")
             nominal_ff = np.zeros_like(target_q)
         else:
             nominal_ff = (np.zeros_like(target_q) if in_place_gripper
                           else self._gravity_goal(target_q, z_dir, correction_limit, start=start[:5]) - target_q)
-        if z_dir == "auto" and step_guard is not None and np.any(nominal_ff):
+        if not transit_path and z_dir == "auto" and step_guard is not None and np.any(nominal_ff):
             # 单向回抬通道可能禁止对过补的终点反向微调，须在起步前排除这种前馈。
             try:
                 step_guard(target_q + nominal_ff, target_q)
@@ -1409,10 +1432,16 @@ class SO101ServoBus:
                 ff_arg = ff_delta if np.any(ff_delta) else None
             else:
                 ff_arg = ramp_ff if np.any(ramp_ff) else None
-            samples = list(minimum_jerk_samples(origin, sample_target, limits, via=via, extra_arm_delta=ff_arg))
+            if transit_path:
+                samples = list(minimum_jerk_samples(
+                    transit_path[0], transit_path[-1], np.r_[limits, limits[:5]],
+                    via=tuple(transit_path[1:-1])))
+            else:
+                samples = list(minimum_jerk_samples(origin, sample_target, limits, via=via, extra_arm_delta=ff_arg))
             total_steps = len(samples)
             self._log_motion("smooth_start", label=label, actual=start, origin=origin, target=target,
                              ff=nominal_ff, steps=total_steps,
+                             **({"transit_waypoints": count} if carried_transit else {}),
                              **({"lift_preload": preload_axes} if preload_axes else {}))
             next_tick = last_sample = time.monotonic()
             step_idx = 0
@@ -1441,7 +1470,9 @@ class SO101ServoBus:
                         f"on {JOINTS[idx]} (error={diff[idx]:+.2f}°, actual={actual[idx]:.2f}°, "
                         f"sent={sent[idx]:.2f}°, intended={intended[idx]:.2f}°, "
                         f"step {step_idx}/{total_steps}, tick_ms={tick_ms:.2f})")
-                if plunge is None:
+                if transit_path:
+                    compensation = reference[6:] - intended
+                elif plunge is None:
                     u = step_idx / total_steps
                     ff_scale = u ** 3 * (10.0 + u * (-15.0 + 6.0 * u))
                     if blend_init_ff is not None:
@@ -1530,14 +1561,15 @@ class SO101ServoBus:
                 pace()
 
             needed = motion["precise_settle_frames" if fine else "transit_settle_frames"]
-            plunge_window = deque(maxlen=needed)
+            settle_window = deque(maxlen=needed)
             # 连续多帧满足腕臂关节和夹爪的到位容差后才回报完成。
             seen = 0
             prev_actual = None
             trim_steps = 0
             unchanged_since_trim = 0
             max_trim_steps = 12
-            trim_deadband = 0.25 if fine else min(tolerance, 0.5)
+            # 转运到位后由下一段或视觉伺服接管。窗内继续追 0.25° 会反复拉扯并耗尽停稳时间。
+            trim_deadband = tolerance if carried_transit else (0.25 if fine else min(tolerance, 0.5))
             # 静摩擦滞后保护：每次微补后冷却 100 ms，再要求连续 2 帧稳定才补下一步，避免二次越补。
             trim_gain = 0.45
             trim_step_cap = min(margin, 0.40)
@@ -1694,7 +1726,7 @@ class SO101ServoBus:
                                 self._write_goals(ticks)
                                 sent = next_sent
                                 trim_steps += 1
-                                plunge_window.clear()
+                                settle_window.clear()
                                 unstable_in_tol_frames = 0
                                 stable_frames = 0
                                 seen = 0
@@ -1708,15 +1740,15 @@ class SO101ServoBus:
                     if unstable_in_tol_frames >= 8:
                         trim_done = True
                         trim_pending = False
-                if plunge is not None and fine:
-                    # 22:01 实录中 F3 连续移动两格仍在到位容差内。末次写入后的
-                    # 冷却期不计入确认，整个确认窗每个轴的峰峰值最多一格。
+                if (plunge is not None and fine) or carried_transit:
+                    # 末次微调冷却后再确认整窗停稳。下探最多一格，转运沿用微调稳定判据 0.20°。
                     if not arrived or not opened or trim_pending or in_cooldown:
-                        plunge_window.clear()
+                        settle_window.clear()
                     else:
-                        plunge_window.append(actual[:5].copy())
-                    seen = len(plunge_window)
-                    if seen >= needed and np.max(np.ptp(plunge_window, axis=0)) > quantization + 1e-8:
+                        settle_window.append(actual[:5].copy())
+                    seen = len(settle_window)
+                    span_limit = .20 if carried_transit else quantization
+                    if seen >= needed and np.max(np.ptp(settle_window, axis=0)) > span_limit + 1e-8:
                         seen = 0
                 else:
                     seen = seen + 1 if arrived and opened and not trim_pending else 0

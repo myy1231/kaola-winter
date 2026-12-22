@@ -701,7 +701,7 @@ class PickStackHandoffTests(unittest.TestCase):
             obs = replace(anchor, measured_top_z_mm=anchor.top_z_mm + dz)
             self.assertTrue(machine._shifted(obs, anchor), msg=f"dz={dz}")
 
-    def test_retreat_hover_recovers_from_gravity_sag_with_1mm_margin_and_upward_climb_z_dir(self):
+    def test_retreat_hover_and_continuous_transit_with_guarded_feedforward(self):
         from ..control.m22_state_machine import ActionType, M22StateMachine, State, StateAction
         from ..control.pbvs_controller import LookAtBothPBVSController
 
@@ -742,23 +742,26 @@ class PickStackHandoffTests(unittest.TestCase):
         self.assertEqual(act_climb.kind, ActionType.SMOOTH_MOVE, msg=act_climb.reason)
         self.assertIsNotNone(act_climb.retreat_xy_mm)
 
-        # _execute_stack_move 执行分段回抬爬升使用 z_dir="up"，普通搬运使用力矩缩放的 z_dir="auto"。
-        recorded_z_dirs: list[str | None] = []
+        # 回抬和搬运均核验过补能否回正。只合并同底线横移，起升与净空切换处仍停车。
         fake_arm = Mock()
-        fake_arm.move_smooth_to.side_effect = lambda *_a, **kw: recorded_z_dirs.append(kw.get("z_dir"))
         fake_live = Mock(arm=fake_arm, bounds=self.kin.bounds, poll=lambda: None)
         fake_vision = Mock(released=False)
         for sample_action in (
             StateAction(ActionType.SMOOTH_MOVE, q_sagged, (), floor_z_mm=machine._retreat_floor,
                         carried=machine._retreat_carried, reason="Segmented climb",
                         path_floors_mm=(machine._retreat_floor,), retreat_xy_mm=act_climb.retreat_xy_mm),
-            StateAction(ActionType.SMOOTH_MOVE, q_sagged, (q_enter,), floor_z_mm=machine._retreat_floor,
+            StateAction(ActionType.SMOOTH_MOVE, q_sagged, (q_enter, q_sagged, q_enter),
+                        floor_z_mm=machine._retreat_floor,
                         carried=machine._retreat_carried, reason="Carried cube transit",
-                        path_floors_mm=(machine._retreat_floor, machine._retreat_floor), retreat_xy_mm=None),
+                        path_floors_mm=(50., 50., 50., 51.), retreat_xy_mm=None),
         ):
             machine._pending = sample_action
             runner._execute_stack_move(fake_live, machine, fake_vision, sample_action)
-        self.assertEqual(recorded_z_dirs, ["up", "auto", "auto"])
+        calls = fake_arm.move_smooth_to.call_args_list
+        self.assertEqual([c.kwargs["z_dir"] for c in calls], ["auto"] * 4)
+        self.assertEqual([c.kwargs["carried_transit"] for c in calls], [False, True, True, True])
+        self.assertEqual([len(c.kwargs["via_deg"]) for c in calls], [0, 0, 1, 0])
+        np.testing.assert_array_equal(calls[2].kwargs["via_deg"][0], q_sagged)
 
         # _plan_transit 首段抬升与平移段都应保留重力下垂余量，且绝不低于物理底面 max(clearance_z_mm, top + 0.5)。
         q_transit = np.array([-41.802, -1.363, -1.582, 85.758, -124.879])

@@ -1643,14 +1643,25 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
 
     try:
         if not touchdown:
-            move_z_dir = "up" if action.retreat_xy_mm is not None else "auto"
-            for q, floor in zip((*action.via_deg, action.q_deg), action.path_floors_mm, strict=True):
+            transit = action.retreat_xy_mm is None
+            points = (*action.via_deg, action.q_deg)
+            floors = action.path_floors_mm
+            if len(points) != len(floors):
+                raise ValueError("Each carried waypoint requires a clearance floor")
+            # 起升后先确认到位。横移中仅在净空约束改变时再停车，回抬仍按原通道逐段执行。
+            start = 0
+            for i, (q, floor) in enumerate(zip(points, floors, strict=True)):
+                if transit and 0 < i < len(points) - 1 and floors[i + 1] == floor:
+                    continue
                 live.poll()
+                # 回抬只允许上行。auto 会先核验过补后能否退回目标，避免越过目标后反向微调被拒。
                 arm.move_smooth_to(q, None, bounds, fine=True, check_cancel=guard,
-                                   label=f"M2.2 {action.reason}", z_dir=move_z_dir,
+                                   label=f"M2.2 {action.reason}", z_dir="auto",
+                                   via_deg=points[start:i], carried_transit=transit,
                                    before_write_cancel=observation_expired,
                                    step_guard=_carried_guard(kin, bounds, action, floor),
                                    preserve_gripper_goal=True)
+                start = i + 1
         else:
             step_guard = _carried_guard(kin, bounds, action)
             live.poll()

@@ -54,6 +54,8 @@ class TestM22(unittest.TestCase):
     def setUpClass(cls):
         cv2.setNumThreads(1)
         cls.cfg = load_config()
+        # 入侵、深度空洞、释放暂停等用例需要显式启用守卫，关闭状态另读现场配置验证。
+        cls.cfg["m22_stack"]["state_machine"]["hand_intrusion_enabled"] = True
         cls.kin = SO101Kinematics(cls.cfg)
         cls.cam = GeminiRenderer(cls.cfg)
         cls.gem = cls.cfg["gemini305"]
@@ -120,6 +122,7 @@ class TestM22(unittest.TestCase):
         self.assertGreater(np.count_nonzero(robot_and_cube), np.count_nonzero(mask))
         estimate = detect_held_blue_cube_rgbd(
             rgb, depth, *self.camera_args(), self.kin, self.q, self.gem["blue_hsv"],
+            grasp_depth_mm=self.cfg["state_machine"]["grasp_depth_mm"],
             expected_tilt_R=ctrl.model_tilt_rotation(self.q), workspace_xy_mm=self.kin.workspace)
         self.assertIsNotNone(estimate)
         self.assertLess(np.linalg.norm(estimate.center_xyz_base_mm[:2]-blue.center_xyz_base_mm[:2]), 1.5)
@@ -366,8 +369,10 @@ class TestM22(unittest.TestCase):
     def test_m21_vertical_and_legacy(self):
         q = self.kin.topdown_ik(np.array([221., -40., 62.6]), 25., 8., seed=self.q)
         tcp = self.kin.forward_tcp(q)[:3, 3]
-        pick = runner._pick_machine(self.cfg, self.kin, self.kin.bounds, False)
-        legacy = M21StateMachine(self.cfg, self.kin, pick.controller)
+        # 该历史对照固定从 62.6 mm 降至 19.6 mm，顶面 37.6 mm。
+        cfg = {**self.cfg, "state_machine": {**self.cfg["state_machine"], "grasp_depth_mm": 18.}}
+        pick = runner._pick_machine(cfg, self.kin, self.kin.bounds, False)
+        legacy = M21StateMachine(cfg, self.kin, pick.controller)
         old = legacy._plan_plunge(tcp, 19.6, q)
         path = pick._plan_plunge(tcp, 19.6, q, 8.)
         self.assertIsNone(legacy.last_grasp_tilt_deg)
@@ -1392,6 +1397,7 @@ class TestM22(unittest.TestCase):
         def estimate_pose(rgb, depth, hint=None):
             estimate = detect_held_blue_cube_rgbd(
                 rgb, depth, *self.camera_args(), self.kin, q, self.gem["blue_hsv"],
+                grasp_depth_mm=self.cfg["state_machine"]["grasp_depth_mm"],
                 expected_tilt_R=ctrl.model_tilt_rotation(q), workspace_xy_mm=self.kin.workspace,
                 tracking_hint=hint)
             self.assertIsNotNone(estimate)
@@ -2281,6 +2287,75 @@ class TestM22(unittest.TestCase):
         sent = np.stack([arm._decode(values) for reg, values in bus.writes])
         self.assertLessEqual(np.max(abs(np.diff(sent, axis=0))), self.cfg["motion"]["fine_step_deg"]+1e-8)
         self.assertLess(sent[:, 1].min(), target[1]-1.2)
+
+    def test_transit_013402_waypoints_and_encoder_residuals(self):
+        # run-20261223-013402-XEkeIP。实录各段目标和首个停稳样本的 actual - sent（tick）。
+        path = np.array([
+            [-45.23, -11.47, 10.02, 83.65, -103.96],
+            [-44.94, -16.89, 3.45, 90., -103.93],
+            [-39.32, -21.32, 8.32, 90., -96.29],
+            [-33.32, -24.79, 12.15, 90., -88.20],
+            [-27.04, -27.45, 14.87, 90., -79.75],
+            [-20.48, -28.99, 16.33, 90., -71.03],
+            [-13.73, -28.88, 16.37, 90., -62.27],
+            [-7., -27.10, 14.96, 90., -53.74],
+            [-.50, -24.55, 13.02, 89.46, -45.55],
+        ])
+        residuals = np.array([
+            [0, 0, 0, 0, 0], [-3, 28, 29, -4, 0], [-5, 34, 2, -4, -6],
+            [-7, 25, 2, -2, -8], [-5, 28, 3, -2, -4], [-8, 26, 3, -2, -7],
+            [-4, 0, 2, -2, -6], [-9, -1, 33, -2, -5], [-5, 0, 32, 4, -9],
+        ])
+        cfg = load_config()
+        cfg["state_machine"]["grasp_depth_mm"] = 8.
+        ctrl = StackedPBVSController(cfg, self.kin, grasp_yaw_deg=24.01,
+                                     grasp_q_deg=np.array([-46.02, 10.51, 11.78, 73.89, -105.01]))
+        green = observation([257.154, -20.497, 37.575], 33.04)
+        blue = ctrl.blue_pose(path[0])
+        floor = green.top_z_mm + cfg["m22_stack"]["transit_clearance_mm"] - 5.
+        lift_floor = max(green.top_z_mm + .5, ctrl.lowest_bottom_z(path[0], blue) - 3.)
+        action = StateAction(ActionType.SMOOTH_MOVE, path[-1], tuple(path[1:-1]), carried=blue,
+                             floor_z_mm=floor, path_floors_mm=(lift_floor,) + (floor,) * 7)
+
+        for biased in (False, True):
+            with self.subTest(biased=biased):
+                machine = M22StateMachine(cfg, self.kin, ctrl, disable_hand_guard=True)
+                machine.locked_green = green
+                machine._issue(action)
+                bus = EncoderBus(path[0])
+                arm = bus.arm(cfg, self.kin)
+                events = []
+                arm._motion_logger = events.append
+                clock = self._clock()
+
+                def observe(stamp, q):
+                    clock.sleep(.067)
+                    return runner._StackFrame(None, stamp, replace(green, timestamp_s=stamp),
+                                              None, None, q, None, q)
+
+                def write(register, values, **kwargs):
+                    EncoderBus.sync_write(bus, register, values, **kwargs)
+                    if biased and register == "Goal_Position":
+                        # 肩回转在该路径单调，按它插值残差，仅用于命令回归。
+                        pan = arm._decode(bus.position)[0]
+                        for name, error in zip(JOINTS, residuals.T, strict=True):
+                            bus.position[name] += round(np.interp(pan, path[:, 0], error))
+
+                bus.sync_write = write
+                live = SimpleNamespace(arm=arm, bounds=self.kin.bounds, poll=lambda: None, holding_ok=lambda t: True)
+                with patch.object(runner, "time", clock), patch.object(servo_module, "time", clock):
+                    runner._execute_stack_move(live, machine, SimpleNamespace(observe=observe), action)
+                self.assertEqual(machine.state, State.TRACK_HOVER)
+                starts = [e for e in events if e["event"] == "smooth_start"]
+                self.assertEqual([e["transit_waypoints"] for e in starts], [1, 7])
+                # 肘轴净变化为正，末段反向，必须对应上行补偿。
+                self.assertLess(starts[-1]["ff"][2], -2.)
+                writes = [values for _, values in self._goal_writes(bus)]
+                self.assertTrue(all("gripper" not in values for values in writes))
+                sent = np.vstack([path[0], *(arm._decode(v)[:5] for v in writes)])
+                self.assertLessEqual(np.abs(np.diff(sent, axis=0)).max(), cfg["motion"]["fine_step_deg"])
+                if biased:
+                    self.assertEqual([e["trim_steps"] for e in events if e["event"] == "smooth_done"], [0, 0])
 
     def test_quantized_retreat_stall_uses_guarded_vertical_climb(self):
         machine, ctrl, q = self._release_machine()

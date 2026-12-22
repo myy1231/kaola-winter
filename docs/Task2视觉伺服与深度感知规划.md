@@ -2,6 +2,8 @@
 
 ## 共享进度 · 实机与 P0（2026-12-23）
 
+- **12 月 23 日 [M2.2 连续搬运](#m22-transit-0134)**　01:34 实机在第八段停稳超时，未开爪。起升与横移分开，同净空横移连续执行，转运按四帧整窗停稳。实录目标离线重放两组进入悬停跟踪，9 个离线场景全部回家，8 个通过全部判据。零滑移偏航 0.607° 超过仿真 0.5°。现场守卫配置未变，待监护复测。仿真树无需改动。
+
 - **12 月 23 日 [裸桌自检与薄框边缘](#table-edges)**　双块和橙框在场时，精修降低高反差边缘及邻点权重。历史启动重放 80 → 84/84，当前摆位独立开流 5/5 通过，同窗旧版 0/5。保留 1°、3 mm、40% 和标定。待清空工作区及换摆位复核，未启臂，仿真树无需改动。
 
 - **12 月 22 日 23:33 [WSL 从臂串口恢复](#wsl-serial)**　Windows 显示已挂载，Ubuntu 未枚举 USB 总线。加载 USB/IP 驱动并重新挂载从臂与 Gemini 后，裸桌自检、8 周期实机只读采样与双路原图保存均通过。抓取留待现场监护复测。
@@ -75,6 +77,7 @@
 | [四、两阶段里程碑与模块设计](#四两阶段里程碑与模块设计) | M2.1 追抓与 M2.2 叠放流水线、7 态状态机、3 态深度人手守卫与实机入口 |
 | [五、独立代码基线与 Task 1 迁移规范](#五独立代码基线与-task-1-迁移规范) | `task2_visual_servoing/` 隔离边界与只读复用资产 |
 | [六、前置依赖与已封板标定基线](#六前置依赖与已封板标定基线) | 2026-12-11 封板指标、2026-12-19 实机事故排查（掉高/误锁/自检/自臂遮挡） |
+| [M2.2 连续搬运与停稳](#m22-transit-0134) | 01:34 末段误停、转运和回抬前馈、量化重放及偏航遗留 |
 | [裸桌自检与薄框边缘](#table-edges) | 12 月 23 日法向超限复现、边缘距离加权、历史窗口与现场独立开流 |
 | [`#table-replay`](#table-replay) | 2026-12-20 裸桌自检实录复查、质量加权精修与跨日期重放 |
 | [`#contact-338`](#contact-338) | 19:12 碰块的外参、投影与轨迹余量复核 |
@@ -264,6 +267,25 @@ Task 2 旨在将系统从 Task 1 的 **“静态开环规划 + 悬停精修（Lo
       2. **线程安全位姿反馈、防缓存复活与 3D/遮挡守卫**：[servo_bus.py](../task2_visual_servoing/core/servo_bus.py) 新增 `set_pose_listener` 在每次 `motor_snapshot()` 上报读写中点时刻与 5 轴实测角；[task2.json](../task2_visual_servoing/config/task2.json) / [loader.py](../task2_visual_servoing/config/loader.py) 新增 `gemini305.{max_cube_top_z_mm=115.0, max_cube_footprint_mm=85.0, robot_mask_dilate_px=4, robot_pose_max_age_s=0.5}`；[gemini305_rgbd.py](../task2_visual_servoing/perception/gemini305_rgbd.py) 实现 `enable_robot_exclusion` / `disable_robot_exclusion` / `update_robot_pose`、以 `q_now` 为基并在 `max|q_now - q_lat| > 0.8°` 时并集 `q_lat` 的按分辨率缩放遮罩、位姿过期/断档时清空 `_latest` 并推进 `_exclusion_generation` 与 `_pose_epoch_s`（采集前采样代数并拦截旧纪元帧回写）；`detect_blue_cube_from_rgbd` 增加 `ignore_mask`、`max_top_z_mm`、实测 XY `ptp` `max_footprint_mm`、周长比例单侧遮挡边锚定，以及对四周包围、双侧夹逼、旋转/斜向遮挡（含 `minAreaRect` 旋转不变短边校验）与遮挡边界缺深度的模糊候选拒绝。
       3. **状态机 Z 边界、写前实时缓存复核与叠加图防溢出**：[m21_state_machine.py](../task2_visual_servoing/control/m21_state_machine.py) `_external()` 过滤非有限值与越界顶高；[run_task2_pick_stack.py](../task2_visual_servoing/scripts/run_task2_pick_stack.py) `_run_live()` 用独立 `ExitStack` 挂接/清理 M2.1 位姿监听与张爪自臂遮挡（切入 M2.2 或异常时立即解除），并在 `_run_pick` 的 `STREAM_JOINTS (IBVS_DESCENT)`、`SMOOTH_MOVE (external，含 3D XYZ 锚点)`、`EXECUTE_GRASP` 下探与首次闭爪 `before_write_cancel` 中加入零串口 I/O 的实时 `gemini.get_latest_cube()` 复核；[run_m21_ibvs_pick.py](../task2_visual_servoing/scripts/run_m21_ibvs_pick.py) `_draw_marker_safe()` 拦截非有限值及越界畸变投影并显式转 Python `int`。
     - **离线与真实录像回放验证**：Task 2 全量单测 `185/185`（覆盖张爪包络、位姿断档采集/检测竞态、四侧/旋转斜切/缺深度对抗遮挡、4 阶段含 Z 偏移写前缓存复核与 `drawMarker` 溢出）、`--dry-run`、`--dry-run --pick-only` 与 IBVS 4 场景仿真全过；配对真实录像 `rec-20261219-014300` + `run-20261219-014443-X7TMnQ/motion.jsonl` 生产链路回放结果：`1280×800` 与 `848×530` 在 `f=1100..1310` 均为 **`211/211`** 连续命中、`0` 机械臂误锁、下探段 `f=1296..1310` 最大漂移 **`5.309 mm`（`vsRef 4.755 mm`）/ `5.429 mm`（`vsRef 4.519 mm`）`< 7.5 mm`**，腕部相机物理遮埋蓝块顶面的 `f=1315..1330` 均安全拒绝 **`0/16`**。**待验证项**：受监护实机依次复测 `task2-so101-save check` → `task2-so101-save pick --track-only --show`（确认 `Initial hover` 一次到位切入 `IBVS_TRACK` 且无反复取消/崩溃）→ `task2-so101-save pick` → 全流程叠放。
+
+<a id="m22-transit-0134"></a>
+
+### 2026-12-23 M2.2 连续搬运与末段停稳
+
+**实录**　`run-20261223-013402-XEkeIP` 的 `motion.jsonl` 记录了完整流程交接，`stack_start.from_m21=true`，抬升视觉复核未执行。48.327 s 开始搬运，78.932 s 保持夹爪目标冻结。共 8 次起停、267 个运动周期（中位 66.97 ms）、191 帧停稳反馈，后者五轴误差均在 1.2° 内。第八段肘轴实测 12.40°、目标 13.02°，微调 11 次后耗尽 2.5 s。未到跟踪、触地、开爪或回家，无原始双机帧，无法判定实际滑移。此前 01:25 的首段量化失败和 01:09 的回抬规划失败需分别看待。
+
+**改动**　`_execute_stack_move` 保留起升确认，再把同底线的横移路点交给一次 `move_smooth_to`。仅起升和横移启用 `carried_transit=True`。物理角和带前馈的指令角按同一条最小加加速度时间曲线插值，肩肘按每段方向和力矩计算补偿。逐步保留 0.55° 限步、持物、净空、绿块位移和写前时效检查。转运按 1.2° 决定是否微调，微调后冷却，连续 4 帧都到位且各轴峰峰值 ≤0.20° 才交接。超时、冻结和触地精调不变。分段回抬仍逐段确认，改用 `auto` 在过补会要求向下回正时取消该前馈。旧固定上行补偿在无下垂编码器上曾造成肩轴过冲 3.06°，反向纠偏被垂直通道拒绝。
+
+**离线复现**　工作树抓深 8 mm，含本地运动学修正。仓库根运行以下命令。
+
+```bash
+.venv-arm/bin/python -m unittest task2_visual_servoing.tests.{test_m22_pbvs,test_pick_stack_handoff,test_servo_gravity_trim}
+.venv-arm/bin/python -m task2_visual_servoing.scripts.test_task2_pbvs_sim_offline --output /tmp/task2-m22.json
+.venv-arm/bin/python -m task2_visual_servoing.scripts.run_task2_pick_stack --dry-run
+```
+
+- `test_transit_013402_waypoints_and_encoder_residuals` 固定实录八个目标、67 ms 视觉周期及近似夹持几何。理想反馈和按肩回转插值原各段首帧停稳偏差两组均分两次运动进入 `TRACK_HOVER`，最大指令步长约 0.527°。插值组只用 8 帧停稳、无微调。另测稳定残差通过，窗内持续摆动、窗外卡死均冻结。测试中入侵用例显式开启守卫，合成持物检测与生成共用抓深，历史纵向下探对照固定 18 mm。未修改实机配置。
+- 相关单测 131/131 通过，预检通过。9 个场景均到 `DONE`、回家并通过图像验收，严格判据 8/9。无滑移量化场景释放偏心 0.240 mm、偏航 0.607°，超过脚本要求 0.5°，脚本返回 1。同配置仅换回 `93eebab` 的执行器和舵机代码测得 0.695°。保留判据，后续核对释放前视觉偏航与实际编码器角。上述均为离线结果，实机待按[复测清单](Task2实机调试与协作学习手册.md#m22-transit-0134)验证。
 
 <a id="table-edges"></a>
 
