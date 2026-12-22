@@ -85,8 +85,9 @@ class ReplayPickTest(unittest.TestCase):
     def test_pregrasp_runs_real_motion_with_measured_wrist_without_rendering_or_streaming(self):
         cfg = load_config()
         kin = SO101Kinematics(cfg)
-        blue = np.array([322.354, 148.325, 38.892])
         q = np.array([-35.82418, 24.04396, -17.49451, 69.23077, -49.53846])
+        tcp = kin.forward_tcp(q)[:3, 3]
+        blue = np.array([322.354, 148.325, float(tcp[2] - cfg["state_machine"]["pregrasp_clearance_mm"])])
         start = replay.Start("191214", 338, q, q, blue, None, 70.505, False, from_plunge=True)
 
         class Ideal:

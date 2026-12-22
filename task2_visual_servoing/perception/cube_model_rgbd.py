@@ -684,6 +684,12 @@ def fit_cube_pose_rgbd(rgb_bgr: np.ndarray, depth_corr_mm: np.ndarray, K: np.nda
         core = cv2.erode(component, kernel) != 0
         depths = depth_corr_mm[crop][patch]
         valid = core & np.isfinite(depths) & (depths > 0)
+        if valid.sum() < 22 and erode_px > 2 and expected_tilt_R is not None and ignore_mask is not None:
+            # 持物竖直下降时可见蓝块带可窄至 7–8 px，7×7 腐蚀易抽空；退到 2 px（5×5）仍保留内腐蚀边距。
+            core2 = cv2.erode(component, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) != 0
+            valid2 = core2 & np.isfinite(depths) & (depths > 0)
+            if valid2.sum() >= 22:
+                core, valid = core2, valid2
         ratio = np.count_nonzero(valid) / max(1, np.count_nonzero(core))
         if ratio < .28 or valid.sum() < 22:
             continue

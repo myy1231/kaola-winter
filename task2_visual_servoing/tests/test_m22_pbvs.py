@@ -1310,7 +1310,7 @@ class TestM22(unittest.TestCase):
                         denied = check_cancel()
                         if not denied and (phase == "opening") == (gripper is not None):
                             guard_passes += 1
-                            stall_pending = guard_passes == (1 if phase == "opening" else 4)
+                            stall_pending = guard_passes == (1 if phase == "opening" else 6)
                         return denied
 
                     return original_move(goal, gripper, bounds, check_cancel=guard, **kwargs)

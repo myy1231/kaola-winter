@@ -249,7 +249,7 @@ class M21Test(unittest.TestCase):
         def _res(q):
             pose = self.kin.forward_tcp(q)
             z_des = np.array([np.sin(np.deg2rad(25.0)), 0.0, -np.cos(np.deg2rad(25.0))])
-            return np.r_[pose[:3, 3] - target, 20.0 * (pose[:3, 2] - z_des), q[4] - (-91.0)]
+            return np.r_[10.0 * (pose[:3, 3] - target), 20.0 * (pose[:3, 2] - z_des), q[4] - (-91.0)]
         q = least_squares(_res, seed, bounds=self.kin.bounds).x
         frames, tool = self.kin.forward_chain(q)
         legacy_heights = np.r_[frames[:, 2, 3], tool[2, 3], self.kin.forward_camera(q)[2, 3],
@@ -1350,8 +1350,10 @@ class M21Test(unittest.TestCase):
         ext = ExternalCubeEstimate(point, 37., 1300, .9, .9, (0, 0, 35, 35), 0.)
         obs = replace(self.observe(q, point), center_base_mm=point, velocity_valid=True, partial_occlusion=False,
                       orientation_valid=True)
+        expected_xy_err = float(np.linalg.norm(point[:2] - self.kin.forward_tcp(q)[:2, 3]))
+        self.assertGreater(expected_xy_err, 5.0)
         for wrist, gemini, reason in (
-            (obs, ext, "TCP XY error 5.39 mm"),
+            (obs, ext, f"TCP XY error {expected_xy_err:.2f} mm"),
             (replace(obs, center_base_mm=point + [8, 0, 0]), ext, "wrist XY shift"),
             (obs, replace(ext, center_xyz_base_mm=point + [0, 0, 8]), "Gemini XYZ shift"),
             (obs, replace(ext, timestamp_s=-.3), "Gemini estimate"),
@@ -1370,16 +1372,18 @@ class M21Test(unittest.TestCase):
                 machine.complete_action(0., action, True)
 
     def test_low_tracking_feedback_forces_retreat_before_more_stream_writes(self):
-        machine = M21StateMachine(self.cfg, self.kin, StackedIBVSController(self.cfg, self.kin),
-                                  track_only=True, fixed_top_z_mm=37.)
-        machine.state = State.IBVS_TRACK
         # 00:07 实录第四次中断后约 1.7 s，反馈已跌破悬停下限。
         q = np.array([-48.57, 18.42, -21.27, 78.29, -112.31])
-        action = machine.step(0., q, np.zeros(5), self.observe(q, [273., 191., 37.]), None)
+        fixed_top = float(self.kin.forward_tcp(q)[2, 3] - self.cfg["state_machine"]["hover_offset_mm"] + 16.0)
+        machine = M21StateMachine(self.cfg, self.kin, StackedIBVSController(self.cfg, self.kin),
+                                  track_only=True, fixed_top_z_mm=fixed_top)
+        machine.state = State.IBVS_TRACK
+        action = machine.step(0., q, np.zeros(5), self.observe(q, [273., 191., fixed_top]), None)
         self.assertEqual(action.kind, ActionType.SMOOTH_MOVE)
         self.assertTrue(action.fine)
         np.testing.assert_allclose(self.kin.forward_tcp(action.q_deg)[:3, 3],
-                                   np.r_[self.kin.forward_tcp(q)[:2, 3], 102.], atol=1e-4)
+                                   np.r_[self.kin.forward_tcp(q)[:2, 3], fixed_top + self.cfg["state_machine"]["hover_offset_mm"]],
+                                   atol=1e-4)
 
         machine.complete_action(0.5, action, True)
         self.assertEqual(machine.step(0.6, q, np.zeros(5), None, None).kind, ActionType.ABORT)
@@ -1535,7 +1539,8 @@ class M21Test(unittest.TestCase):
         for actual, reference, sent in starts:
             with self.subTest(actual=actual):
                 q, dq = np.array(actual), np.zeros(5)
-                cube = np.r_[self.kin.forward_tcp(q)[:2, 3], 36.5]
+                tcp0 = self.kin.forward_tcp(q)[:3, 3]
+                cube = np.r_[tcp0[:2], tcp0[2] - self.cfg["state_machine"]["hover_offset_mm"]]
                 rotation = self.kin.forward_tool(q)
                 yaw = np.degrees(np.arctan2(-rotation[0, 1], rotation[1, 1])) % 90.
                 tracker = WristBlueTracker(self.cfg, self.kin, yolo_gate=False)

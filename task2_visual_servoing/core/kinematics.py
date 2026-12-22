@@ -94,6 +94,44 @@ def _load_inertials(path: Path) -> tuple[np.ndarray, np.ndarray]:
     return np.asarray(masses, dtype=float), np.asarray(coms, dtype=float)
 
 
+def _validate_joint_axis_tilt_deg(raw_tilt) -> np.ndarray:
+    """校验可选五轴关节非正交静态倾角 (5, 2)（单位 deg，绕各关节局部 X/Y 轴）。"""
+    if raw_tilt is None:
+        return np.zeros((5, 2), dtype=float)
+    if isinstance(raw_tilt, np.ndarray):
+        if raw_tilt.dtype == bool or raw_tilt.shape != (5, 2):
+            raise ValueError("joint_axis_tilt_deg requires a (5, 2) array of finite numbers")
+        tilts = raw_tilt.astype(float, copy=True)
+    else:
+        if (not isinstance(raw_tilt, (list, tuple)) or len(raw_tilt) != 5
+                or any(not isinstance(row, (list, tuple)) or len(row) != 2 for row in raw_tilt)):
+            raise ValueError("joint_axis_tilt_deg requires a (5, 2) array of finite numbers")
+        for row in raw_tilt:
+            for value in row:
+                if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
+                    raise ValueError("joint_axis_tilt_deg requires a (5, 2) array of finite numbers")
+        tilts = np.asarray(raw_tilt, dtype=float)
+    if not np.isfinite(tilts).all() or np.any(np.abs(tilts) > 10.0):
+        raise ValueError("joint_axis_tilt_deg values must be finite and within [-10, 10] deg")
+    return tilts
+
+
+def _apply_joint_axis_tilts(base_chain: tuple, tilts_deg: np.ndarray) -> tuple:
+    """将各关节绕局部 X/Y 轴的静态非正交倾角右乘到串联链副本（绝不修改 lru_cache 原对象）。"""
+    if not np.any(tilts_deg != 0.0):
+        return base_chain
+    tilted = []
+    for index, (origin, axis, bounds) in enumerate(base_chain):
+        if index < 5 and np.any(tilts_deg[index] != 0.0):
+            rx, ry = np.deg2rad(tilts_deg[index])
+            origin_copy = origin.copy()
+            origin_copy[:3, :3] = origin_copy[:3, :3] @ Rotation.from_rotvec([rx, ry, 0.0]).as_matrix()
+            tilted.append((origin_copy, axis, bounds))
+        else:
+            tilted.append((origin, axis, bounds))
+    return tuple(tilted)
+
+
 def _validate_rigid_transform(matrix, name: str) -> np.ndarray:
     T = np.asarray(matrix, dtype=float)
     if T.shape != (4, 4) or not np.isfinite(T).all():
@@ -132,7 +170,8 @@ class SO101Kinematics:
     def __init__(self, cfg: dict):
         geometry = cfg["geometry"]
         urdf_path = Path(geometry["urdf_file"])
-        self.chain = _load_chain(urdf_path)
+        self.joint_axis_tilt_deg = _validate_joint_axis_tilt_deg(geometry.get("joint_axis_tilt_deg"))
+        self.chain = _apply_joint_axis_tilts(_load_chain(urdf_path), self.joint_axis_tilt_deg)
         self._masses, self._coms_m = _load_inertials(urdf_path)
         self._local_axes = np.asarray([joint[1] for joint in self.chain[:5]], dtype=float)
         self.sign = np.asarray(geometry["model_sign"], dtype=float)

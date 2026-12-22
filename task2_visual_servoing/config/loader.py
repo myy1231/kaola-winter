@@ -337,6 +337,14 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
             raise ValueError("Invalid geometry.gravity_compliance_deg_per_nm")
         for idx, value in enumerate(compliance):
             _number(value, f"geometry.gravity_compliance_deg_per_nm[{idx}]", -15.0, 15.0)
+    if "joint_axis_tilt_deg" in geometry:
+        tilts = geometry["joint_axis_tilt_deg"]
+        if (not isinstance(tilts, list) or len(tilts) != 5
+                or any(not isinstance(row, list) or len(row) != 2 for row in tilts)):
+            raise ValueError("Invalid geometry.joint_axis_tilt_deg")
+        for j_idx, row in enumerate(tilts):
+            for a_idx, value in enumerate(row):
+                _number(value, f"geometry.joint_axis_tilt_deg[{j_idx}][{a_idx}]", -10.0, 10.0)
     if "base_mount_transform" in geometry:
         mount = geometry["base_mount_transform"]
         if (not isinstance(mount, list) or len(mount) != 4

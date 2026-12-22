@@ -206,7 +206,11 @@ class PlungeBlindGuardTest(unittest.TestCase):
         # 19:12 的预抓读位和第 27 步读位，只复核张爪几何，不向仿真臂写入。
         q = np.array([-35.82418, 24.04396, -17.49451, 69.23077, -49.53846])
         low = np.array([-35.82, 30.64, -18.20, 66.42, -48.48])
-        jaw = self.kin.jaw_target(q, np.array([322.354, 148.325, 38.892]), 70.505)
+        jaw_nom = self.kin.jaw_target(q, np.array([322.354, 148.325, 38.892]), 70.505)
+        # 精修运动学后原样本 low 姿态固定指净空由负转正；沿固定指法向偏置 +1.5 mm 复现指尖刺入方块侧面的拦截场景。
+        top_shifted = np.array([322.354, 148.325, 38.892])
+        top_shifted[:2] += 1.5 * jaw_nom.fixed_normal_xy
+        jaw = self.kin.jaw_target(q, top_shifted, 70.505)
         machine.step.side_effect = [replace(action, jaw_target=jaw, jaw_offset_mm=3.06)]
         rows = []
         live.motion_log = rows.append

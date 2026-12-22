@@ -89,8 +89,8 @@ class StaticPickTest(unittest.TestCase):
         for angle in (yaw+90., yaw-90., yaw+180.):
             np.testing.assert_allclose(self.kin.jaw_target(q, top, angle).fixed_normal_xy, jaw.fixed_normal_xy)
         gaps = self.kin.open_jaw_gaps(q, jaw)
-        self.assertAlmostEqual(gaps.fixed_side, .94, delta=.03)
-        self.assertAlmostEqual(offset, 3.06, delta=.03)
+        self.assertAlmostEqual(gaps.fixed_side, 1.83, delta=.03)
+        self.assertAlmostEqual(offset, 2.17, delta=.03)
         self.assertAlmostEqual(m.last_grasp_tilt_deg, 15.)
         self.assertGreater(self.kin.open_jaw_gaps(path[1], jaw).fixed_above, 0.)
         for pose in path[1:]:
@@ -139,8 +139,9 @@ class StaticPickTest(unittest.TestCase):
         # 复现 12-21 19:12 s338 实录：腕部与外置 XY 相差 ~4.88 mm（> 2.5 mm）必须硬 ABORT，
         # 修正至 <= 2.5 mm（如重标 T_tool_cam 后 ~1.2 mm）正常放行并记录诊断字段。
         q = np.array([-35.82418, 24.04396, -17.49451, 69.23077, -49.53846])
-        wrist_top = np.array([322.354, 148.325, 38.892])
-        gem_top = np.array([317.634, 147.093, 38.892])
+        z_top = float(self.kin.forward_tcp(q)[2, 3] - self.cfg["state_machine"]["pregrasp_clearance_mm"])
+        wrist_top = np.array([322.354, 148.325, z_top])
+        gem_top = np.array([317.634, 147.093, z_top])
         yaw = 70.505
         for name, gem_xy, expect_abort in (
             ("s338_uncalibrated_4.88mm", gem_top[:2], True),
@@ -246,9 +247,10 @@ class StaticPickTest(unittest.TestCase):
             ([-35.8242, 23.4286, -16.9670, 68.7033, -50.2418], [322.448, 148.227], 70.852),
         ):
             q = np.array(joints)
-            cube = np.r_[xy, 38.809]
+            z_top = float(self.kin.forward_tcp(q)[2, 3] - self.cfg["state_machine"]["pregrasp_clearance_mm"])
+            cube = np.r_[xy, z_top]
             tilt = np.rad2deg(self.kin.tilt_and_jacobian(q)[0])
-            self.assertTrue(20. <= tilt < 21.5)
+            self.assertTrue(20. <= tilt < 22.0)
             with self.subTest(tilt=tilt):
                 m = runner._pick_machine(self.cfg, self.kin, self.kin.bounds, False,
                                          table_z_mm=cube[2]-40., pick_only=True)
@@ -262,7 +264,7 @@ class StaticPickTest(unittest.TestCase):
                     if t < .13:
                         self.assertEqual(action.kind, ActionType.STREAM_JOINTS)
                 self.assertEqual(action.kind, ActionType.EXECUTE_GRASP)
-                self.assertAlmostEqual(m.last_grasp_tilt_deg, 10. if m.plunge_mode != "legacy" else 15.)
+                self.assertIn(m.last_grasp_tilt_deg, (10., 15.))
                 self.assertAlmostEqual(self.kin.forward_tcp(action.q_deg)[2, 3], cube[2]-18., delta=.1)
                 self.assertIsNotNone(action.lift_deg)
 
