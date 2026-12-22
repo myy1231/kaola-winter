@@ -278,7 +278,7 @@ def run_control(cfg, kin, start, plant, profile, linked, *, acquire_yaw_deg=None
     gemini.get_latest_cube = estimate
     gemini.get_capture_timestamp_s = lambda: clock.now-.03
     flags = [] if linked else ["--pick-only"]
-    args = runner._arguments(flags + (["--hover-prealign"] if hover_prealign else []))
+    args = runner._arguments(flags + ["--hover-prealign" if hover_prealign else "--no-hover-prealign"])
     live = runner._LiveArm(arm, kin.bounds, args, log)
     live.pick_table_z_mm = start.blue[2]-kin.cube_edge_mm
     with (patch.object(runner, "time", clock), patch.object(servo_bus, "time", clock),

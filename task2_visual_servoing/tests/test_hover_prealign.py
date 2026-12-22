@@ -44,7 +44,12 @@ class HoverPrealignTest(unittest.TestCase):
             self.assertEqual(machine.state, State.IBVS_TRACK)
 
     def test_off_missing_small_ambiguous_or_stale(self):
-        self.assertFalse(_arguments(["--pick-only"]).hover_prealign)
+        self.assertTrue(_arguments(["--pick-only"]).hover_prealign)
+        self.assertTrue(_arguments([]).hover_prealign)
+        self.assertFalse(_arguments(["--pick-only", "--no-hover-prealign"]).hover_prealign)
+        for flags in (["--init-only"], ["--m22-only"], ["--dry-run"],
+                      ["--pick-only", "--observe-samples", "1", "--motion-log", "log"]):
+            self.assertFalse(_arguments(flags).hover_prealign)
         self.assertTrue(_arguments(["--pick-only", "--track-only", "--hover-prealign"]).hover_prealign)
         _, original = self.acquire(45., None)
         for yaw in (None, np.nan, 30., 65.):

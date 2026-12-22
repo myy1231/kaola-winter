@@ -57,13 +57,14 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
     for key, help_text in (
         ("dry-run", "Offline IK and clearance preflight"),
         ("track-only", "Track at hover without initiating grasp or release"),
-        ("hover-prealign", "Use Gemini yaw to prealign the wrist during initial hover"),
         ("relax-hover-xy", "Pick only: allow an extra 0.5 mm XY error to start descent for this run"),
         ("disable-hand-guard", "Disable RGB-D hand intrusion detection (only with --dry-run or --pick-only)"),
         ("no-yolo-gate", "Disable wrist YOLO-Seg semantic gate and fall back to HSV + polygon + workspace filtering"),
         ("show", "Show live overlay, Esc/Q to stop"),
     ):
         parser.add_argument("--" + key, action="store_true", help=help_text)
+    parser.add_argument("--hover-prealign", action=argparse.BooleanOptionalAction, default=None,
+                        help="Prealign wrist using Gemini yaw during initial hover (default for live M2.1)")
     parser.add_argument("--save-overlay", type=Path, metavar="PNG")
     parser.add_argument("--save-plane", type=Path, metavar="NPZ", help="Save sparse startup samples before fitting")
     parser.add_argument("--wrist-frames", type=Path, metavar="NEW_DIR",
@@ -85,7 +86,10 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
         or args.compare_frames or args.show
     ):
         parser.error("--init-only cannot be combined with dry-run, camera/frame recording, observe or tracking flags")
-    if args.hover_prealign and (args.init_only or args.m22_only or args.observe_samples is not None or args.dry_run):
+    live_pick = not (args.init_only or args.m22_only or args.observe_samples is not None or args.dry_run)
+    if args.hover_prealign is None:
+        args.hover_prealign = live_pick
+    if args.hover_prealign and not live_pick:
         parser.error("--hover-prealign requires a live M2.1 run")
     if args.relax_hover_xy and (not args.pick_only or args.track_only or args.observe_samples is not None
                                 or args.dry_run):
