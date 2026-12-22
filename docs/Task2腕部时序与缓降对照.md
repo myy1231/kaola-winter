@@ -2,6 +2,8 @@
 
 ## 当前摘要与记录导航
 
+- **12 月 22 日 [下探微调](#plunge-trim)**　`M2.1 plunge` 的 `smooth_done.trim_plateau` 记录是否提前停调。已见实机触发，待同摆位对照闭爪和抬升。
+
 - **12 月 22 日 [双机缓降回放](#dual-replay)**　新增离线 `--dual-camera`，5 段 453 帧均生成计划。记录原图与 Gemini 同周期估计，实机日志格式不变。待同中心分角度实机复测。
 
 - **12 月 22 日 [Gemini 遮挡定位](#partial-edges)**　新增仅供观察的坐标与边缘误差，19:30 实录按原图去重共 1 张常规、26 张遮挡。离线通过，待实机核对显示与停等。
@@ -24,6 +26,7 @@
 
 | 锚点 / 章节 | 涵盖内容 |
 | --- | --- |
+| [下探微调](#plunge-trim) | 停调标志、微调次数和停稳耗时 |
 | [Gemini 遮挡定位](#partial-edges) | 原图时间、常规与遮挡坐标、移动目标回放 |
 | [两段预调角、F6 停稳与抬升复核日志](#pre-tilt-plunge-v2) | `pick_pre_tilt_done`、`grip_sample` 停稳字段与 `pick_post_lift_verify` 报告字段 |
 | [3D 拟合与双机一致日志](#wrist-calib-3dfit) | 腕部 3D 轮廓拟合耗时、H1 回归与 `dual_camera_*` 新增日志字段 |
@@ -48,6 +51,14 @@
 | [`#p0-review`](#p0-review) / [`#p0-fixes`](#p0-fixes) | `452a3df` 默认启用复核、冻结双层防护与三项边界修复回归 |
 
 ---
+
+<a id="plunge-trim"></a>
+
+## 2026-12-22 下探微调次数与停稳时间
+
+在同一轮下探内筛选 `label="M2.1 plunge"`。带反馈的 `smooth_done` 新增布尔字段 `trim_plateau`，为真表示连续三次微调后五轴编码器读数没有变化，较严的到位条件也已通过。为假时沿用原有停稳路径，实际微调次数仍看 `trim_steps`。旧日志、开环动作可缺该字段。
+
+停稳耗时（秒）取 `smooth_done.t` 减首条 `smooth_settling.t`。同一次微调后会多次读位，用 `trim_steps` 区分写入。按[现场复测](Task2实机调试与协作学习手册.md#plunge-trim)联合核对持物结果。
 
 <a id="dual-replay"></a>
 

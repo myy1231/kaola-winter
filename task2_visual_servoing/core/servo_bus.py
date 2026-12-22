@@ -29,6 +29,11 @@ SMOOTH_RELATIVE_LIMIT_DEG = 9.0
 PRELOAD_GOAL_TOL_DEG = 3.5
 PLUNGE_PAUSE_Z_MM = 3.5  # 下探途中相对上一参考点的双向暂停线
 PLUNGE_Z_TOL_MM = 3.0  # 终点微调与闭爪前验收
+# 仅精细下探：小残差下连续三次微补均未改变五轴读数，才允许提前进入停稳确认。
+PLUNGE_NO_RESPONSE_TRIMS = 3
+PLUNGE_TRIM_XY_MM = 1.5
+PLUNGE_TRIM_Z_MM = 2.25
+PLUNGE_TRIM_JOINT_DEG = 0.50
 PLUNGE_RELEASE_STEP_DEG = (0.16, 0.10)  # F2 卸载、F3 反向跟随时各自的名义步长
 STREAM_FEEDBACK_LIMIT_DEG = 4.5
 PLUNGE_PRELOAD_TOL_DEG = STREAM_FEEDBACK_LIMIT_DEG + 0.5
@@ -1528,6 +1533,7 @@ class SO101ServoBus:
             seen = 0
             prev_actual = None
             trim_steps = 0
+            unchanged_since_trim = 0
             max_trim_steps = 12
             trim_deadband = 0.25 if fine else min(tolerance, 0.5)
             # 静摩擦滞后保护：每次微补后冷却 100 ms，再要求连续 2 帧稳定才补下一步，避免二次越补。
@@ -1602,6 +1608,9 @@ class SO101ServoBus:
                 trim_error = np.max(abs(err))
                 opened = gripper_opening is None or abs(actual[-1] - gripper_opening) <= 2.0
                 stable = prev_actual is not None and np.max(abs(actual[:5]-prev_actual)) <= .20
+                # 冷却期内也要观察反馈。用实际写入次数计数，轮询次数和等待时长不能替代微调。
+                if plunge is not None and not np.array_equal(prev_actual, actual[:5]):
+                    unchanged_since_trim = trim_steps
                 prev_actual = actual[:5].copy()
                 in_cooldown = time.monotonic() < trim_cooldown_until
                 if in_cooldown or not stable:
@@ -1609,7 +1618,45 @@ class SO101ServoBus:
                 else:
                     stable_frames += 1
                 trim_ready = not in_cooldown and stable_frames >= trim_stable_frames
-                if trim_ready and opened and not trim_done and trim_steps < max_trim_steps and trim_error > trim_deadband:
+                if in_place_gripper:
+                    # 原地松爪后卸载回弹可向预紧目标移动，保留预紧不微调，仅确认手臂静稳且在预紧容差内。
+                    in_place_tol = max(tolerance, PRELOAD_GOAL_TOL_DEG)
+                    arrived = (error <= in_place_tol
+                               and np.max(abs(actual[:5] - sent)) <= in_place_tol)
+                elif plunge is not None:
+                    preload_ok = (np.all(actual[:5] - sent <= plunge_neg_tol + 1e-8)
+                                  and np.all(sent - actual[:5] <= plunge_pos_tol + 1e-8))
+                    z_ok = abs(tcp[2] - target_z) < PLUNGE_Z_TOL_MM
+                    if plunge_saturated:
+                        tilt_err = abs(float(np.rad2deg(tilt_rad)) - target_tilt_deg)
+                        arrived = (
+                            xy_err < .6 * plunge.limit_mm
+                            and z_ok
+                            and tilt_err <= self.kin.tilt_tol_deg
+                            and abs(target_q[0] - actual[0]) <= tolerance
+                            and abs(target_q[4] - actual[4]) <= tolerance
+                            and preload_ok
+                        )
+                    else:
+                        arrived = error <= tolerance and preload_ok and z_ok
+                else:
+                    arrived = error <= tolerance
+                    if arrived and check_settle_z_tol_mm is not None:
+                        actual_z = float(self.kin.forward_tcp(actual[:5])[2, 3])
+                        arrived = abs(actual_z - target_z) < check_settle_z_tol_mm
+
+                trim_pending = not trim_done and trim_steps < max_trim_steps and trim_error > trim_deadband
+                # 到位后仍有大残差时可能正在卸除肩轴预紧（19:29 第 9 次后才起动）。
+                # 每帧重新判定，确认期间只要反馈变化或离开窗口，就恢复正常微调。
+                trim_plateau = (
+                    plunge is not None and fine and trim_pending and trim_ready and arrived and opened
+                    and not plunge_saturated and error <= PLUNGE_TRIM_JOINT_DEG
+                    and xy_err <= PLUNGE_TRIM_XY_MM and abs(tcp[2] - target_z) <= PLUNGE_TRIM_Z_MM
+                    and trim_steps - unchanged_since_trim >= PLUNGE_NO_RESPONSE_TRIMS
+                )
+                if trim_plateau:
+                    trim_pending = False
+                if trim_ready and opened and trim_pending:
                     step_delta = np.where(abs(err) > trim_deadband,
                                           np.clip(trim_gain * err, -trim_step_cap, trim_step_cap), 0.0)
                     active_mask = step_delta != 0.0
@@ -1652,39 +1699,7 @@ class SO101ServoBus:
                                 pace()
                                 continue
                     trim_done = True
-                if in_place_gripper:
-                    # 原地松爪后卸载回弹可向预紧目标移动，保留预紧不微调，仅确认手臂静稳且在预紧容差内。
-                    in_place_tol = max(tolerance, PRELOAD_GOAL_TOL_DEG)
-                    arrived = (error <= in_place_tol
-                               and np.max(abs(actual[:5] - sent)) <= in_place_tol)
-                elif plunge is not None:
-                    preload_ok = (np.all(actual[:5] - sent <= plunge_neg_tol + 1e-8)
-                                  and np.all(sent - actual[:5] <= plunge_pos_tol + 1e-8))
-                    z_ok = abs(tcp[2] - target_z) < PLUNGE_Z_TOL_MM
-                    if plunge_saturated:
-                        tilt_err = abs(float(np.rad2deg(tilt_rad)) - target_tilt_deg)
-                        arrived = (
-                            xy_err < .6 * plunge.limit_mm
-                            and z_ok
-                            and tilt_err <= self.kin.tilt_tol_deg
-                            and abs(target_q[0] - actual[0]) <= tolerance
-                            and abs(target_q[4] - actual[4]) <= tolerance
-                            and preload_ok
-                        )
-                    else:
-                        arrived = error <= tolerance and preload_ok and z_ok
-                elif plunge is None and upward_preload_headroom:
-                    # 高空预调角或开环垂直直插在远伸位可能携带 >3.5° 重力预紧，允许微调补偿 F2/F3 向上预紧至 5.0°。
-                    arrived = error <= tolerance
-                    if arrived and check_settle_z_tol_mm is not None:
-                        actual_z = float(self.kin.forward_tcp(actual[:5])[2, 3])
-                        arrived = abs(actual_z - target_z) < check_settle_z_tol_mm
-                else:
-                    arrived = error <= tolerance
-                    if arrived and check_settle_z_tol_mm is not None:
-                        actual_z = float(self.kin.forward_tcp(actual[:5])[2, 3])
-                        arrived = abs(actual_z - target_z) < check_settle_z_tol_mm
-                trim_pending = not trim_done and trim_steps < max_trim_steps and trim_error > trim_deadband
+                    trim_pending = False
                 if arrived and opened and trim_pending and not stable and not in_cooldown:
                     unstable_in_tol_frames += 1
                     if unstable_in_tol_frames >= 8:
@@ -1702,7 +1717,8 @@ class SO101ServoBus:
                     else:
                         self._last_settled_tol_deg = PRELOAD_GOAL_TOL_DEG
                         self._last_settled_preload_bounds = None
-                    self._log_motion("smooth_done", label=label, actual=actual, sent=sent, trim_steps=trim_steps)
+                    self._log_motion("smooth_done", label=label, actual=actual, sent=sent, trim_steps=trim_steps,
+                                     **({"trim_plateau": bool(trim_plateau)} if plunge is not None else {}))
                     return
                 pace()
             idx = int(np.argmax(abs(target_q - actual[:5])))

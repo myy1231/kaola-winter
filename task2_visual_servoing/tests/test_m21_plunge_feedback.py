@@ -342,6 +342,68 @@ class PlungeFeedbackTest(unittest.TestCase):
             self.plunge(check_cancel=sag_at_end)
         self.assertEqual(self.events[-1]["event"], "freeze")
 
+    def _plunge_with_stiction(self, offsets, *, release_after=None, drift_at_confirmation=False):
+        """只在轨迹末步之后模拟静摩擦，保留总线量化、写前保护和冷却时钟。"""
+        target = self.bus.ticks(self.path[-1])
+        held = target.copy()
+        for joint, ticks in offsets.items():
+            held[joint] += ticks
+        writes_before_trim = None
+        third_trim_s = None
+
+        def feedback():
+            nonlocal writes_before_trim, third_trim_s
+            if writes_before_trim is None:
+                if not self.events or self.events[-1].get("step") != self.events[0]["steps"]:
+                    return False
+                writes_before_trim = len(self.bus.writes)
+            trim_count = len(self.bus.writes) - writes_before_trim
+            if release_after is not None and trim_count >= release_after:
+                self.bus.position.update(target)
+                return False
+            self.bus.position.update(held)
+            if drift_at_confirmation and trim_count == 3:
+                if third_trim_s is None:
+                    third_trim_s = self.now
+                if self.now - third_trim_s >= .15:
+                    self.bus.position["wrist_roll"] += 1
+            return False
+
+        self.plunge(check_cancel=feedback)
+        return self.events[-1]
+
+    def test_plunge_stops_after_three_unanswered_trims_and_confirms_preload(self):
+        done = self._plunge_with_stiction({"elbow_flex": 4})
+        self.assertTrue(done["trim_plateau"])
+        self.assertEqual(done["trim_steps"], 3)
+        final_reads = [e for e in self.events if e["event"] == "smooth_settling" and e["trim_steps"] == 3]
+        self.assertGreaterEqual(len(final_reads), 4 + self.cfg["motion"]["precise_settle_frames"])
+        sent, measured = self.arm._last_settled_goal
+        np.testing.assert_allclose(sent, self.arm._decode(self.bus.goal)[:5])
+        np.testing.assert_allclose(measured, self.arm.motor_snapshot()[0][:5])
+
+    def test_plunge_late_response_still_corrects_large_residual(self):
+        # 关节误差约 0.59°，XY/Z 都很小。模拟第九次写入后才突破静摩擦。
+        done = self._plunge_with_stiction({"wrist_roll": 7}, release_after=9)
+        self.assertFalse(done["trim_plateau"])
+        self.assertEqual(done["trim_steps"], 9)
+
+    def test_plunge_plateau_requires_small_tcp_error(self):
+        done = self._plunge_with_stiction({"shoulder_pan": 4})
+        self.assertFalse(done["trim_plateau"])
+        self.assertEqual(done["trim_steps"], 12)
+
+    def test_plunge_plateau_requires_tighter_height_than_closure(self):
+        # 两轴各自都在 0.5° 内，合成掉高约 2.4 mm。
+        done = self._plunge_with_stiction({"shoulder_lift": 5, "elbow_flex": 1})
+        self.assertFalse(done["trim_plateau"])
+        self.assertEqual(done["trim_steps"], 12)
+
+    def test_plunge_encoder_change_during_confirmation_resumes_trim(self):
+        done = self._plunge_with_stiction({"wrist_roll": 4}, drift_at_confirmation=True)
+        self.assertTrue(done["trim_plateau"])
+        self.assertGreater(done["trim_steps"], 3)
+
     def test_recorded_violation_freezes_even_after_guard_snapshot(self):
         error = np.linalg.norm(self.kin.forward_tcp(self.last)[:2, 3] - self.tcp[:2])
         self.assertAlmostEqual(error, 5.200320, places=5)

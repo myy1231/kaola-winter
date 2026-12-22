@@ -4,6 +4,8 @@
 > **编写原则**：与即将开展的真机调试、参数微调、异常排障强相关的内容**结合当前代码逐层讲透**；纯数学推导和外围理论**只讲工程直觉并附优质外部链接**。  
 > **适用代码基线**：独立目录 [task2_visual_servoing/](../task2_visual_servoing/)（不改动 Task 1 的 `src/` 与 `config/local.json`）及 2026-12-11 重固机位封板标定 [gemini305_calibration.json](../task2_visual_servoing/config/gemini305_calibration.json)。
 >
+> **12 月 22 日 [闭爪前微调](#plunge-trim)**　低位精细下探可在稳定后提前结束微调。21:29 实录触发后持物复核未通过，待同摆位对照。
+>
 > **12 月 22 日 [蓝块同中心多角度复测](#local-pan-check)**　肩回转局部补偿已配置，5 段双机离线回放均生成计划。尚未实机复测。双机门限仍为 2.5 mm。
 >
 > **12 月 22 日 [初始悬停等待](#acquire-wait)**　遮挡坐标仅作观察，常规定位连续缺测 7 s 中止，重获清零。19:30 离线回放通过，待受监护复测。
@@ -43,6 +45,7 @@
 ## 目录
 
 - [第 0 章：全局地图与四步渐进式真机开跑](#第-0-章全局地图与四步渐进式真机开跑)
+  - [闭爪前微调复测](#plunge-trim)
   - [斜放蓝块与同中心复测](#local-pan-check)
   - [初始悬停、遮挡定位与连续缺测复测](#acquire-wait)
   - [两段式预调角直插（变体 2）、F6 停稳防空抓与抬升视觉复核](#pre-tilt-plunge-v2)
@@ -99,6 +102,12 @@ flowchart TD
 ### 0.2 四步渐进式真机开跑（强烈建议按顺序过关）
 
 先验证桌面蓝块单抓，再联动叠放。**所有实机联调统一使用已加固的主入口 [run_task2_pick_stack.py](../task2_visual_servoing/scripts/run_task2_pick_stack.py)**（内含启动模式校验门控、写前观测时效保护、目标驱动平滑轨迹断流取消与量化限速）；原独立脚本 [run_m21_ibvs_pick.py](../task2_visual_servoing/scripts/run_m21_ibvs_pick.py) 冻结保留作历史 M2.1 归档基线，不再用于实机联调（其 `--no-gemini --fixed-top-z-mm` 仅作离线/归档对照）。
+
+<a id="plunge-trim"></a>
+
+### 12 月 22 日闭爪前微调复测
+
+沿用下方受监护的单抓步骤。对同一机位、标定、蓝块中心和朝向，比较基线和新版本的[微调次数与停稳耗时](Task2腕部时序与缓降对照.md#plunge-trim)。优先复核 21:29 的近中区摆位，核对指尖是否提前接触、闭爪前 XY/Z 残差和夹后是否推块。记录 `pick_grip.holding` 与 `pick_post_lift_verify.passed`，两项都通过才计成功。比较配对耗时及成功数，若出现新碰块、滑移或持物失败，保留该轮日志和原图，先排查再继续。见[微调条件与离线对照](Task2视觉伺服与深度感知规划.md#plunge-trim)。
 
 <a id="local-pan-check"></a>
 
