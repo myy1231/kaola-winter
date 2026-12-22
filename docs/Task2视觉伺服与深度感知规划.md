@@ -2,6 +2,7 @@
 
 ## 共享进度 · 实机与 P0（2026-12-22）
 
+- **12 月 22 日 [19:30 悬停中止复盘](#hover-hand-193056)**　手指移块遮挡轮廓，末帧仅 57 ms，拟合未通过。两次运动均计入初始悬停的 7 s，第二次取消后缺测即中止。实录离线复现，保留门限，下一步区分记录取消原因和缺测时长。
 - **12 月 22 日晚 [腕部 YOLO-Seg LetterBox 掩膜裁边根因修复与 18:21 近中区双机差排查（离线全过，待受监护复测）](#yolo-letterbox-fix)**　排查近中区蓝块 `(285, +48)` 实机中止 `run-20261222-182140-eHDA54`（双机差 `4.09 mm > 2.5 mm`）：确认 Gemini 机位（静态背景 `< 0.6 px`）与腕部支架（零 FK 固定指 `p95_out=0.00 px`）均未松动，定位两项叠加根因：① **软件根因（`+1.57 mm` 假偏差）**：经 1 轮 Codex `gpt-6.3-astra (high)` 独立对抗审查指出，`YoloBlueGate.predict_masks` 对 `retina_masks=False` 输出的 `384×640` LetterBox 掩膜直接 `cv2.resize` 到 `1280×720` 未扣除上下各 `12 px` 居中填充，导致图像上下部蓝块边缘被向中心纵横压缩 `13–16 px`（实测帧 1001 切掉底边 `8 px`、向 `+X` 拽偏 `+1.57 mm`）；已在 `wrist_tracker.py` 落地 `_unpad_and_resize_mask`（与 `ultralytics.utils.ops.letterbox_span` 逐像素等价）并保持原有严格逐像素 HSV 交集（零干扰外泄、零延迟增量），5 组实录 `139/139` 帧（CUDA Graph）与原生 HSV 中心差全部降至 **`0.0000 mm`**（`obs_med 16.5–17.5 ms`，帧 1001 双机差 `4.09 → 3.00 mm`，IoU `0.934 → 0.966`）；② **遗留系统差（`~3.0 mm`）**：新 `T_tool_cam` 写回后未同步重对齐 12-18 绑旧外参标定的 `T_base_ext`/P1-1，导致近中区 `(285, +48)` 仍留 `~3.0 mm` 空间残差（保持 `2.5 mm` 门卫不放宽），下一步先离线重对齐 `T_base_ext` 排查。
 - **12 月 22 日晚 [无限制观察位 1 初始化全入口落地 + 新外参首次受监护单抓通过]**　① 新多源外参首次实机单抓 `run-20261222-175539-gVWZyi`（`pick`，无回抬、一次闭环成功）：裸桌自检 `0.24° / -0.48 mm / 78.4%`，两段下探 `pre_tilt_guarded` 实测固定指净空 `6.80 mm`（对 Gemini）/ `6.22 mm`（对腕部），F6 停稳 `tick=1816, load=108`，抬升视觉复核 `3/3` 通过（离桌 `84.7 mm`、偏心 `3.54 mm`、偏航 `1.52°`）；记录两个待多角度复测的边际点：极端腕角 `F5=-68.5°` 末段双机差 `2.482 mm / 2.500 mm`（法向仅 `+0.64 mm`、切向 `2.40 mm`）及抬升倾角差 `12.77° / 15.0°`（`q4=89.8°` 工具自带 `16.73°` 倾角）。② 按组长要求在全部 Task 2 真机代码统一接入无业务限制初始化（`SO101ServoBus.open_gripper_smoothly` + `move_joints_unrestricted` + `observation_start.initialize_observation_start`）：所有非持物流程（`pick`、完整流程、`calibrate_wrist_handeye.py capture`、`calibrate_wrist_latency.py`、`run_m21_ibvs_pick.py`）启动时自动先原地平滑张开夹爪至 `open_tick=2150`，再平滑回观察位 1 `home_deg`，不再报 `Observation 1 requires an empty open gripper` 或低位/工作区拦截，仅保留舵机健康、校准/软限位单调收敛、慢速平滑与堵转冻结保护；同步新增独立 `scripts/task2-so101 init`、`scripts/task2-so101-save init`、`--init-only` 与 `calibrate_wrist_handeye.py init`，以及 `--save-frames`（等价 `--sync-frames`）；持物 `stack`（`--m22-only`）与只读 `check`/`observe`/`dry-run` 保持跳过。
 - **12 月 22 日 [多源联合手眼重标、任务导向验收与原子写回（离线全过，待受监护实测）](#handeye-multisource-apply)**　按组长决策落地三源自由联合求解（`calibrate_wrist_handeye.py solve-multisource`：16:46 零 FK 双指原始 STL 网格留出 1 档 + 12 月 21 日两轮高位 30 姿 + 12 月 22 日低位 `low338` 15 姿，权重 `jaw=2.0 / high=0.6 / low=1.0`，不强制 PCB X）及任务导向 `verify`（`task_oriented_v2`：Gate 1 校验零 FK 活动指留出 `≤ 3.0 px` 与多姿棋盘格证据完备性；Gate 2 仅以固定指落入 `exclude_polygons[0]` `p95 ≤ 3.0 px` 为硬门限，PCB X 与旧凸包照片降为诊断；Gate 3 扩展至 8 组跨 `F5` `74.8°` 实录，强制组中位 `< 2.2 mm`、单帧 `< 2.5 mm`、固定指外法向 `∈ [-2.1, +2.0] mm` 且 `≥ 2` 组/`≥ 45°` 跨度）。正式求解产出 `t = [-10.530, 70.016, -95.992] mm`（相对旧配置 `dt = (+3.52, +5.48, +1.29) mm`、`drot = (-0.92, +0.01, +0.27)°`，零 FK 活动指留出 `1.72 px`、低位棋盘 XY `1.05 mm`、8 组跨 `F5` 蓝块最大中位 `1.99 mm` / 最大单帧 `2.13 mm` / 固定指法向 `[-1.79, +0.38] mm`、诊断 PCB X `-10.91 mm`），已通过三门验收并原子写回 Task 2 `wrist_camera.json`（旧配置已备份至 `outputs/wrist-handeye-calib/multisource-20261222/`，Task 1 `config/`、`src/` 及 `task2.json` 安全门限未改）。完成 1 轮 Codex（`gpt-6.3-astra high`）独立只读对抗审查并全部修复其指出的 5 项验收/写回边界缺陷（缺棋盘证据、单帧 `0°` F5 绕过、`apply` 未查 Gate 2/3 `skipped` 与 `rtol=0`、Task 1 `--out` 防护、`low338`-only `diagnostic_only` 保留）。离线回归：全量单测 **378/378**、两种 `--dry-run`、IBVS `4/4`、`capture --dry-run`、`codex/task2-sim@0a271f7` 近中区 `--near-grid` **48/48**（`0.85s/0.95s` 零碰块）及 6 组实录预抓点对抗 P2 回放 **6/6**（双机门卫全通、零碰块、最大双机差 `2.12 mm`、最大滑移 `1.12 mm`）。未连接真机，保持 `pre_tilt_wrist_recheck=false` 与 `2.5 mm` 双机门卫，下一步进入受监护渐进实测。
@@ -50,6 +51,7 @@
 
 | 章节 / 锚点 | 内容概要 |
 | --- | --- |
+| [19:30 悬停中止复盘](#hover-hand-193056) | Gemini 原图、蓝块轮廓拒绝与初始悬停累计计时 |
 | [一、任务定位与学习目标](#一任务定位与学习目标) | Task 2 双流派学习目标与离线验证分工说明 |
 | [二、硬件基线与轻量新增道具](#二硬件基线与轻量新增道具) | 现有硬件、`40×40×40 mm` 绿块与桌面蓝块的现行摆放要求 |
 | [三、本机物理与运动学实算结论](#三本机物理与运动学实算结论为何采用上-ibvs--下-pbvs) | 为什么采用“上 IBVS + 下 Model-Based PBVS（无神经网络）” |
@@ -397,6 +399,15 @@ Task 2 旨在将系统从 Task 1 的 **“静态开环规划 + 悬停精修（Lo
 - 实机空爪在 Home 起步，先到 01/15 的高位过渡，再于高位转 F5 至第 13 姿角度，随后走原 13→14→15→Home。补采进程内用 35 mm 守卫，本次运行脚本快照 `capture_supplement.py` 随实采数据保留。运动日志按记录角复算最低约 46.45 mm，零净空拒绝。第 13/14/15 姿采样时最低包络分别为 49.16/65.59/95.04 mm。结束 Home 最大误差 0.225°，夹爪 2146 tick，保持力矩并释放串口。补采进程退出后以独立进程复核默认守卫为 43.6 mm。
 - 合并 `outputs/wrist-handeye-calib/low338-combined-20261222-162551` 保留两段来源及两次 Gemini 锚定。逐文件验证腕图和关节记录与来源一致，`solve --redetect` 重检 15/15 姿各 40 点，最小边距 109.60 px，采样窗口最大漂移 0.000°。结果标记 `diagnostic_only`，按 12 个目标组留一。自由解/分组留一/Gemini 锚定解 RMSE 为 1.868/2.764/2.659 px。06→08 的 F1 差 −0.176°，角点差 3.210 px，扣除模型预测的编码器变化后为 1.606 px。01→15 为跨时段配对，原始/扣除后分别为 2.434/4.709 px。
 - `verify --solution` 三门均拒绝。Gate 1 分组留一 2.764 px 超过 2.5 px。Gate 2 PCB X −6.00 mm（CAD −10.40±1.00 mm），固定指覆盖 p95 16.09 px，实拍 15/15 可测、0/15 达标。Gate 3 的 3 份跨 F5 实录中位差分别 4.31/3.32/3.29 mm，均超过 1.5 mm。保留 `solution.json`、`verify_report.json`、`gate2_jaw_tips_zoom.png` 和运动记录，未写回外参。原对话可结合高位实录作最终判断。
+
+<a id="hover-hand-193056"></a>
+
+### 2026-12-22 19:30 初始悬停移块遮挡与超时
+
+- 实录 `outputs/task2-so101-runs/run-20261222-193056-aa2J8H`，M2.1 静止抓取，裸桌自检通过，运动期 Gemini 848×530 单 RGB，桌面 Z −2.200 mm。两次初始悬停分别在停稳阶段和第 101/115 步后取消，均确认冻结。未进入腕部跟踪。运动内没有保存触发取消的逐拍判据，无法区分瞬时缺测、目标位移或超龄。
+- 用 `task2@5a69ea0` 离线复算。按 `motion.jsonl` 的 `sample_id` 配对 `pick_sample` 和 `pick_decision`，用 `decision_s - gemini_frame_s` 计算决策时帧龄。沿用 `scripts/replay_pick_rgb.py` 的相机模型与工作区，取本轮 `pick_table.table_z_mm`，将各 `gemini_npz` 的 `bgr` 和 `robot_mask` 送入 `detect_blue_cube_from_rgb`，在 `fit_pick_patch` 返回前检查拟合指标。首拍无图，余下 28 次采样共 27 张不同图，帧龄 32.6–120.2 ms，检测有无与实录 28/28 一致。
+- 样本 2、28 定位成功，两次中心相距 32.8 mm。原图可见手指移动蓝块，样本 3–27 和 29 的边缘 RMSE 为 2.59–6.02 px，均超过 2 px，另有 10 次 IoU 低于 0.76。样本 28 误差降至 1.65 px 后重新规划，样本 29 手指再次遮角，帧龄 57.3 ms、IoU 0.865、可见边比例 0.896、误差 3.05 px，故无估计。检测失败时采集线程清空旧坐标。
+- `control/m21_state_machine.py` 的 `complete_action` 在初始悬停中断后保留 `ACQUIRE_HOVER` 和 `_entered`。末次决策距首次 8.91 s，距上次有效决策仅 2.61 s。`_advance` 在缺测且状态累计超过 `recovery_timeout_s=7` 时报告 `No fresh Gemini cube estimate for acquisition`，不能据此推断连续断流 7 s。保留 `external_max_age_s=0.25` 与轮廓门限。建议后续分别记录运动取消分支、最近有效检测时刻和状态耗时。未改实机逻辑，未现场复测。
 
 <a id="yolo-letterbox-fix"></a>
 
