@@ -1,0 +1,521 @@
+"""离线验证 M2.1 → M2.2 端到端衔接、日志/存图闭环与 task2-so101(-save) 启动入口。"""
+
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+import numpy as np
+
+from ..config.loader import load_config
+from ..control.m21_state_machine import State as PickState
+from ..core.kinematics import SO101Kinematics
+from ..perception.cube_model_rgbd import CubePoseEstimate, PostLiftVerifyReport, StackVerificationReport
+from ..scripts import run_task2_pick_stack as runner
+from ..scripts.test_task2_pbvs_sim_offline import held_cube
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+class PickStackHandoffTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = load_config()
+        self.kin = SO101Kinematics(self.cfg)
+        self.home = np.asarray(self.cfg["home_deg"], dtype=float)
+        self.top = self.cfg["geometry"]["table_z_mm"] + self.cfg["m22_stack"]["cube_edge_mm"]
+        self.green = CubePoseEstimate(
+            np.array([239.0, -27.0, self.top]), 12.0, 0.95, 0.4, 0.96, measured_top_z_mm=self.top
+        )
+        self.lift_q = self.kin.topdown_ik(np.array([228.0, -35.0, self.top + 66.0]), 20.0, 8.0, seed=self.home)
+        self.grasp_q = self.kin.topdown_ik(
+            np.array([228.0, -35.0, self.top - self.cfg["state_machine"]["grasp_depth_mm"]]),
+            0.0,
+            8.0,
+            seed=self.lift_q,
+        )
+
+    def _clock(self, start: float = 10.0):
+        class Clock:
+            def __init__(self):
+                self.now = start
+
+            def monotonic(self):
+                return self.now
+
+            def sleep(self, duration):
+                self.now += duration
+
+        return Clock()
+
+    def test_full_run_live_chains_m21_handoff_post_lift_and_m22_with_logs_and_frames(self):
+        cfg, kin = self.cfg, self.kin
+        clock = self._clock()
+        events: list[str] = []
+        rgb = np.full((64, 80, 3), 90, np.uint8)
+        depth = np.full((64, 80), 550.0, np.float32)
+        mask = np.zeros((64, 80), np.uint8)
+        hold_tick = int(np.mean(cfg["gripper_ticks"]["holding_tick_range"]))
+        open_tick = int(cfg["gripper_ticks"]["open_tick"])
+        state = {"q": self.home.copy(), "tick": open_tick, "load": 0}
+        post_lift = PostLiftVerifyReport(
+            passed=True,
+            reason="ok",
+            captured_frames=3,
+            held_valid_frames=3,
+            table_blue_frames=0,
+            median_offset_mm=1.8,
+            median_lift_height_mm=66.0,
+            median_tilt_diff_deg=1.5,
+            median_yaw_diff_deg=1.1,
+            median_confidence=0.92,
+        )
+        stack_report = StackVerificationReport(True, 0.3, -0.2, 0.36, 0.25, 40.0, 10, 10, 10)
+
+        class FakeGemini:
+            K = np.eye(3)
+            dist = np.zeros(5)
+            T_base_ext = np.eye(4)
+            roi = np.ones((64, 80), np.uint8)
+            width, height, fps = 80, 64, 30
+            plane_report = Mock(passed=True, offset_error_mm=-0.5)
+
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def start(self, **kwargs):
+                events.append(f"gemini_start:pick_rgb={kwargs.get('pick_rgb', False)}")
+
+            def enable_robot_exclusion(self, *_a, **_kw):
+                events.append("gemini_excl_on")
+
+            def disable_robot_exclusion(self):
+                events.append("gemini_excl_off")
+
+            def update_robot_pose(self, *_a, **_kw):
+                pass
+
+            def resume_rgbd(self, poll):
+                poll()
+                events.append("gemini_resume_rgbd")
+                return clock.now
+
+            def get_latest_frame(self, max_age_s=None):
+                clock.sleep(0.02)
+                return rgb, depth, clock.now
+
+            def close(self):
+                events.append("gemini_close")
+
+        class FakeWrist:
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def start(self):
+                events.append("wrist_start")
+
+            def read_latest(self, *_a, **_kw):
+                return Mock(bgr=rgb, timestamp_s=clock.now, seq=1, fps=30.0)
+
+            def close(self):
+                events.append("wrist_close")
+
+        class FakeYolo:
+            device = "cpu"
+            imgsz = 640
+            conf = 0.45
+            graph_active = False
+
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def warmup(self, *_a, **_kw):
+                events.append("yolo_warmup")
+
+            def close(self):
+                events.append("yolo_close")
+
+        class FakeBus:
+            def read(self, register, motor, *, normalize=False):
+                if register == "Present_Position":
+                    return state["tick"]
+                if register == "Present_Load":
+                    return state["load"]
+                raise KeyError(register)
+
+        class FakeArm:
+            def __init__(self, c, k, motion_logger=None, sync_health=False):
+                self.cfg = c
+                self.kin = k
+                self.bus = FakeBus()
+                self.freeze_confirmed = False
+                self.pose_listener = None
+
+            def connect(self):
+                events.append("arm_connect")
+
+            def disconnect(self):
+                events.append("arm_disconnect")
+
+            def read_joint_bounds(self):
+                return kin.bounds
+
+            def set_pose_listener(self, cb):
+                self.pose_listener = cb
+
+            def check_servo_health(self):
+                pass
+
+            def motor_snapshot(self):
+                return np.r_[state["q"], 45.0], {"gripper": state["tick"]}
+
+            def open_gripper_percent(self):
+                return 65.0
+
+            def send_stream_goal(self, q_deg, *_a, **_kw):
+                state["q"] = np.asarray(q_deg, float).copy()
+                clock.sleep(0.03)
+
+            def move_smooth_to(self, q_deg, gripper, *_a, check_cancel=None, before_write_cancel=None,
+                               step_guard=None, via_deg=(), on_gripper_write=None, **_kw):
+                waypoints = (*via_deg, np.asarray(q_deg, float))
+                for wp in waypoints:
+                    if check_cancel is not None:
+                        self.assertFalse(check_cancel())
+                    if before_write_cancel is not None:
+                        self.assertFalse(before_write_cancel())
+                    if step_guard is not None:
+                        step_guard(state["q"], wp)
+                    state["q"] = np.asarray(wp, float).copy()
+                    if gripper is not None:
+                        if on_gripper_write is not None:
+                            on_gripper_write(open_tick)
+                        state["tick"] = open_tick
+                        state["load"] = 0
+                    clock.sleep(0.02)
+
+            def hold_current_pose(self, *_a, **_kw):
+                pass
+
+            def soft_brake(self):
+                pass
+
+            assertFalse = self.assertFalse
+
+        def fake_init(_cfg, _kin, _arm, _bounds, *, on_before_motion=None, **_kw):
+            if on_before_motion is not None:
+                on_before_motion()
+            state["q"] = self.home.copy()
+            state["tick"] = open_tick
+            state["load"] = 0
+            events.append("init_obs1")
+            return {"actual_deg": self.home.copy(), "gripper_tick": open_tick, "moved": False, "gripper_moved": False}
+
+        def fake_run_pick(_cfg, _kin, _live, _gemini, _wrist, _yolo):
+            events.append("m21_pick")
+            state["q"] = self.lift_q.copy()
+            state["tick"] = hold_tick
+            state["load"] = 110
+            return Mock(
+                state=PickState.DONE,
+                last_grasp_q_deg=self.grasp_q.copy(),
+                last_grasp_yaw_deg=8.0,
+                last_grasp_tilt_deg=0.0,
+            )
+
+        class FakeVision:
+            released = False
+
+            def __init__(self, _c, _k, _g, machine):
+                self.machine = machine
+
+            def observe(self, stamp, q):
+                blue = None if self.released else held_cube(kin, q, self.machine.controller, np.zeros(3), 0.0, 40.0, stamp)
+                return runner._StackFrame(rgb, stamp, replace(self.green, timestamp_s=stamp), blue, "clear", q, mask, q, depth)
+
+            def overlay(self, _frame):
+                return rgb.copy()
+
+            green = self.green
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            log_path = run_dir / "motion.jsonl"
+            report_path = run_dir / "report.json"
+            overlay_path = run_dir / "overlay.png"
+            args = runner._arguments([
+                "--save-frames",
+                "--motion-log", str(log_path),
+                "--report-json", str(report_path),
+                "--save-overlay", str(overlay_path),
+            ])
+            buf = io.StringIO()
+            with (
+                redirect_stdout(buf),
+                patch.multiple(
+                    runner,
+                    time=clock,
+                    Gemini305Stream=FakeGemini,
+                    WristCameraStream=FakeWrist,
+                    YoloBlueGate=FakeYolo,
+                    SO101ServoBus=FakeArm,
+                    initialize_observation_start=fake_init,
+                    _run_pick=fake_run_pick,
+                    _verify_post_lift_grasp=lambda *_a, **_kw: (events.append("post_lift_verify"), post_lift)[1],
+                    _StackVision=FakeVision,
+                    verify_stacked_cubes_rgbd=lambda *_a, **_kw: (events.append("stack_verify"), stack_report)[1],
+                ),
+            ):
+                code = runner._run_live(cfg, kin, args)
+            self.assertEqual(code, 0)
+            # 确认执行顺序：初始化 -> 裸桌/单RGB -> M2.1 -> 释放腕部与YOLO -> 切回RGB-D -> 抬升复核 -> M2.2验收
+            self.assertLess(events.index("init_obs1"), events.index("gemini_start:pick_rgb=True"))
+            self.assertLess(events.index("m21_pick"), events.index("yolo_close"))
+            self.assertLess(events.index("wrist_close"), events.index("gemini_resume_rgbd"))
+            self.assertLess(events.index("gemini_resume_rgbd"), events.index("post_lift_verify"))
+            self.assertLess(events.index("post_lift_verify"), events.index("stack_verify"))
+
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertTrue(report["passed"])
+            self.assertEqual(report["captured_frames"], cfg["m22_stack"]["state_machine"]["verify_frames"])
+            self.assertTrue(report["m21_post_lift"]["passed"])
+            self.assertAlmostEqual(report["m21_post_lift"]["median_lift_height_mm"], 66.0)
+            self.assertTrue(overlay_path.exists())
+
+            records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+            names = [rec["event"] for rec in records]
+            for expected in ("stack_rgbd_ready", "pick_post_lift_verify", "stack_start",
+                             "stack_sample", "stack_verify_frame", "stack_verify"):
+                self.assertIn(expected, names)
+            start_rec = next(rec for rec in records if rec["event"] == "stack_start")
+            self.assertTrue(start_rec["from_m21"])
+            self.assertTrue(start_rec["post_lift_passed"])
+            self.assertEqual(start_rec["grasp_tilt_deg"], 0.0)
+            done_samples = [rec for rec in records if rec["event"] == "stack_sample" and rec["state"] == "DONE"]
+            self.assertTrue(done_samples)
+            self.assertTrue(all(rec["holding"] is None for rec in done_samples))
+            verify_frames = [rec for rec in records if rec["event"] == "stack_verify_frame"]
+            self.assertEqual(len(verify_frames), cfg["m22_stack"]["state_machine"]["verify_frames"])
+            for rec in verify_frames:
+                self.assertFalse(rec["gemini_queue_full"])
+                self.assertIsNotNone(rec["gemini_npz"])
+                npz_path = Path(rec["gemini_npz"])
+                self.assertTrue(npz_path.exists())
+                with np.load(npz_path) as saved:
+                    self.assertIn("depth_mm", saved.files)
+                    self.assertAlmostEqual(float(saved["timestamp_s"]), rec["gemini_frame_s"], places=6)
+            self.assertIn("M2.1 → M2.2 交接", buf.getvalue())
+
+    def test_post_lift_verify_failure_blocks_m22_stack(self):
+        cfg, kin = self.cfg, self.kin
+        clock = self._clock()
+        failed_report = PostLiftVerifyReport(
+            passed=False,
+            reason="blue cube still detected on table in 3/3 frames",
+            captured_frames=3,
+            held_valid_frames=0,
+            table_blue_frames=3,
+            median_offset_mm=None,
+            median_lift_height_mm=None,
+            median_tilt_diff_deg=None,
+            median_yaw_diff_deg=None,
+            median_confidence=None,
+        )
+        stack_called = Mock()
+        hold_tick = int(np.mean(cfg["gripper_ticks"]["holding_tick_range"]))
+
+        class FakeGemini:
+            K, dist, T_base_ext, roi = np.eye(3), np.zeros(5), np.eye(4), np.ones((64, 80), np.uint8)
+            width, height, fps = 80, 64, 30
+            plane_report = Mock(passed=True, offset_error_mm=0.0)
+
+            def __init__(self, *_a, **_kw):
+                pass
+
+            start = enable_robot_exclusion = disable_robot_exclusion = update_robot_pose = close = lambda self, *a, **k: None
+            resume_rgbd = lambda self, poll: (poll(), clock.now)[1]
+
+        class FakeWrist:
+            def __init__(self, *_a, **_kw):
+                pass
+
+            start = close = lambda self, *a, **k: None
+            read_latest = lambda self, *a, **k: Mock(bgr=np.zeros((64, 80, 3), np.uint8), timestamp_s=clock.now)
+
+        class FakeYolo:
+            device, imgsz, conf, graph_active = "cpu", 640, 0.45, False
+
+            def __init__(self, *_a, **_kw):
+                pass
+
+            warmup = close = lambda self, *a, **k: None
+
+        class FakeBus:
+            def read(self, reg, _m, *, normalize=False):
+                return hold_tick if reg == "Present_Position" else 100
+
+        class FakeArm:
+            def __init__(self, c, k, **_kw):
+                self.cfg, self.kin, self.bus, self.freeze_confirmed = c, k, FakeBus(), False
+                self.held = False
+
+            connect = disconnect = set_pose_listener = check_servo_health = soft_brake = lambda self, *a, **k: None
+            read_joint_bounds = lambda self: kin.bounds
+            motor_snapshot = lambda self: (np.r_[self.kin.home_deg if hasattr(self.kin, "home_deg") else cfg["home_deg"], 45.0], {"gripper": hold_tick})
+
+            def hold_current_pose(self, *_a, **_kw):
+                self.held = True
+
+        arm_holder: list[FakeArm] = []
+
+        def make_arm(c, k, **kw):
+            inst = FakeArm(c, k, **kw)
+            arm_holder.append(inst)
+            return inst
+
+        with (
+            redirect_stdout(io.StringIO()),
+            patch.multiple(
+                runner,
+                time=clock,
+                Gemini305Stream=FakeGemini,
+                WristCameraStream=FakeWrist,
+                YoloBlueGate=FakeYolo,
+                SO101ServoBus=make_arm,
+                initialize_observation_start=lambda *_a, on_before_motion=None, **_kw: (
+                    on_before_motion() if on_before_motion else None,
+                    {"actual_deg": self.home.copy(), "gripper_tick": 2150, "moved": False, "gripper_moved": False},
+                )[1],
+                _run_pick=lambda *_a, **_kw: Mock(state=PickState.DONE, last_grasp_q_deg=self.grasp_q.copy(), last_grasp_yaw_deg=8.0),
+                _verify_post_lift_grasp=lambda *_a, **_kw: failed_report,
+                _run_stack=stack_called,
+            ),
+            self.assertRaisesRegex(RuntimeError, "post-lift visual verification failed"),
+        ):
+            runner._run_live(cfg, kin, runner._arguments([]))
+        stack_called.assert_not_called()
+        self.assertTrue(arm_holder[0].held)
+
+    def test_m22_only_allows_save_frames_but_rejects_wrist_frames(self):
+        cfg, kin = self.cfg, self.kin
+        clock = self._clock()
+        rgb = np.full((64, 80, 3), 90, np.uint8)
+        depth = np.full((64, 80), 550.0, np.float32)
+        mask = np.zeros((64, 80), np.uint8)
+        hold_tick = int(np.mean(cfg["gripper_ticks"]["holding_tick_range"]))
+        open_tick = int(cfg["gripper_ticks"]["open_tick"])
+        state = {"q": self.lift_q.copy(), "tick": hold_tick, "load": 110}
+        stack_report = StackVerificationReport(True, 0.2, -0.1, 0.22, 0.15, 40.0, 10, 10, 10)
+
+        class FakeGemini:
+            K, dist, T_base_ext, roi = np.eye(3), np.zeros(5), np.eye(4), np.ones((64, 80), np.uint8)
+            width, height, fps = 80, 64, 30
+            plane_report = Mock(passed=True, offset_error_mm=0.0)
+
+            def __init__(self, *_a, **_kw):
+                pass
+
+            start = close = lambda self, *a, **k: None
+
+            def get_latest_frame(self, max_age_s=None):
+                clock.sleep(0.02)
+                return rgb, depth, clock.now
+
+        class FakeBus:
+            def read(self, reg, _m, *, normalize=False):
+                return state["tick"] if reg == "Present_Position" else state["load"]
+
+        class FakeArm:
+            def __init__(self, c, k, **_kw):
+                self.cfg, self.kin, self.bus, self.freeze_confirmed = c, k, FakeBus(), False
+
+            connect = disconnect = configure_servo_mode = check_servo_health = soft_brake = hold_current_pose = lambda self, *a, **k: None
+            read_joint_bounds = lambda self: kin.bounds
+            open_gripper_percent = lambda self: 65.0
+            motor_snapshot = lambda self: (np.r_[state["q"], 45.0], {"gripper": state["tick"]})
+
+            def send_stream_goal(self, q_deg, *_a, **_kw):
+                state["q"] = np.asarray(q_deg, float).copy()
+                clock.sleep(0.03)
+
+            def move_smooth_to(self, q_deg, gripper, *_a, check_cancel=None, before_write_cancel=None,
+                               step_guard=None, via_deg=(), on_gripper_write=None, **_kw):
+                for wp in (*via_deg, np.asarray(q_deg, float)):
+                    if check_cancel is not None:
+                        self.assertFalse(check_cancel())
+                    if before_write_cancel is not None:
+                        self.assertFalse(before_write_cancel())
+                    if step_guard is not None:
+                        step_guard(state["q"], wp)
+                    state["q"] = np.asarray(wp, float).copy()
+                    if gripper is not None:
+                        if on_gripper_write is not None:
+                            on_gripper_write(open_tick)
+                        state["tick"] = open_tick
+                        state["load"] = 0
+                    clock.sleep(0.02)
+
+            assertFalse = self.assertFalse
+
+        class FakeVision:
+            released = False
+            green = self.green
+
+            def __init__(self, _c, _k, _g, machine):
+                self.machine = machine
+
+            def observe(self, stamp, q):
+                blue = None if self.released else held_cube(kin, q, self.machine.controller, np.zeros(3), 0.0, 40.0, stamp)
+                return runner._StackFrame(rgb, stamp, replace(self.green, timestamp_s=stamp), blue, "clear", q, mask, q, depth)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp)
+            log = run_dir / "motion.jsonl"
+            args = runner._arguments(["--m22-only", "--save-frames", "--motion-log", str(log)])
+            self.assertTrue(args.m22_only and args.sync_frames)
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                runner._arguments(["--m22-only", "--wrist-frames", str(run_dir / "w"), "--motion-log", str(log)])
+            with (
+                redirect_stdout(io.StringIO()),
+                patch.multiple(
+                    runner,
+                    time=clock,
+                    Gemini305Stream=FakeGemini,
+                    SO101ServoBus=FakeArm,
+                    _StackVision=FakeVision,
+                    verify_stacked_cubes_rgbd=lambda *_a, **_kw: stack_report,
+                ),
+            ):
+                self.assertEqual(runner._run_live(cfg, kin, args), 0)
+            self.assertFalse((run_dir / "wrist").exists())
+            self.assertTrue((run_dir / "gemini").exists())
+            records = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+            verify_frames = [rec for rec in records if rec["event"] == "stack_verify_frame"]
+            self.assertEqual(len(verify_frames), cfg["m22_stack"]["state_machine"]["verify_frames"])
+            self.assertTrue(all(rec["gemini_npz"] and Path(rec["gemini_npz"]).exists() for rec in verify_frames))
+
+    def test_shell_wrappers_support_full_and_pick_stack_subcommands(self):
+        for cmd in (
+            [str(REPO_ROOT / "scripts/task2-so101"), "full", "--dry-run"],
+            [str(REPO_ROOT / "scripts/task2-so101"), "pick-stack", "--dry-run"],
+            [str(REPO_ROOT / "scripts/task2-so101"), "--dry-run"],
+            [str(REPO_ROOT / "scripts/task2-so101-save"), "--help"],
+        ):
+            with self.subTest(cmd=cmd):
+                proc = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+                if "--dry-run" in cmd:
+                    self.assertIn("Offline preflight passed", proc.stdout)
+                    self.assertIn("return home", proc.stdout)
+                else:
+                    self.assertIn("task2-so101-save full", proc.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

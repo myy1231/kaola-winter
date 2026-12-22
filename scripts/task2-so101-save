@@ -18,9 +18,9 @@ init 为独立初始化命令；check 与 observe 保持只读；持物 stack �
   - startup_plane.npz  自检稀疏点云、校正深度与纹理统计（完成采样时保存，含拟合失败）
   - motion.jsonl    运动指令、反馈、状态切换与错误（仅实机运行）
   - overlay.png     实时视觉叠加图（check 子命令保存为 green_check.png）
-  - wrist/ 和 gemini/    --sync-frames（或 --save-frames）/ --compare-frames 保存双路数据
+  - wrist/ 和 gemini/    --sync-frames（或 --save-frames）/ --compare-frames 保存原图与 RGB-D 帧
   - pairing.json    observe 使用默认日志路径时，在设备退出后自动核验
-  - report.json     结构化叠放/抓放报告（若脚本生成）
+  - report.json     结构化叠放/抓放报告（含完整流程的 M2.1 抬升复核与 M2.2 叠放验收）
 
 常用示例：
   task2-so101-save init
@@ -33,6 +33,9 @@ init 为独立初始化命令；check 与 observe 保持只读；持物 stack �
   task2-so101-save pick --track-only
   task2-so101-save pick
   task2-so101-save stack
+  task2-so101-save stack --save-frames
+  task2-so101-save full --show
+  task2-so101-save full --save-frames
   task2-so101-save
 
 EOF

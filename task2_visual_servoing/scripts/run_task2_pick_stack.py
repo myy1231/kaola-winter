@@ -70,7 +70,7 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--wrist-frames", type=Path, metavar="NEW_DIR",
                         help="Save raw M2.1 frames asynchronously as PNG alongside --motion-log timestamps")
     parser.add_argument("--sync-frames", "--save-frames", action="store_true",
-                        help="Save M2.1 wrist BMP and Gemini BGR/FK mask (depth_mm only for RGB-D) beside --motion-log")
+                        help="Save M2.1 wrist BMP and M2.1/M2.2 Gemini BGR/FK mask (depth_mm for RGB-D) beside --motion-log")
     parser.add_argument("--compare-frames", action="store_true",
                         help="Read only. Record both cameras in the middle half of N samples (off/on/on/off)")
     parser.add_argument("--observe-samples", type=int, metavar="N",
@@ -101,8 +101,10 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
     if args.observe_samples is not None:
         if args.observe_samples < 1 or not args.pick_only or args.dry_run or args.track_only or not args.motion_log:
             parser.error("--observe-samples needs N >= 1, --pick-only and --motion-log, without tracking/dry-run")
-    if (args.sync_frames or args.wrist_frames is not None) and (not args.motion_log or args.m22_only or args.dry_run):
-        parser.error("Frame recording requires --motion-log and a live M2.1 run")
+    if args.wrist_frames is not None and (not args.motion_log or args.m22_only or args.dry_run):
+        parser.error("--wrist-frames requires --motion-log and a live M2.1 run")
+    if args.sync_frames and (not args.motion_log or args.dry_run):
+        parser.error("Frame recording requires --motion-log and a live run")
     if args.sync_frames and args.wrist_frames is not None:
         parser.error("Use --wrist-frames for wrist PNG alone, or --sync-frames for both cameras")
     if args.disable_hand_guard and not (args.dry_run or args.pick_only):
@@ -225,12 +227,15 @@ class _FrameWriter:
         self.worker = Thread(target=self._write, name=f"{self.source}-frames", daemon=True)
         self.worker.start()
 
-    def submit(self, frame) -> str | None:
+    def submit(self, frame, *, block: bool = False) -> str | None:
         path = self.directory / self.filename(frame)
         if path == self.last:
             return str(path)
         try:
-            self.queue.put_nowait((path, frame))
+            if block:
+                self.queue.put((path, frame))
+            else:
+                self.queue.put_nowait((path, frame))
         except Full:
             return None
         self.last = path
@@ -328,6 +333,7 @@ class _LiveArm:
         self.motion_log = motion_log
         self.last_health = float("-inf")
         self.pick_table_z_mm: float | None = None
+        self.post_lift_report: PostLiftVerifyReport | None = None
         self.completed = False
         self._writer = None
         self._pending = None
@@ -1385,6 +1391,7 @@ class _StackFrame:
     q_image: np.ndarray
     robot_mask: np.ndarray
     blue_q_image: np.ndarray | None = None
+    depth: np.ndarray | None = None
 
 
 class _StackVision:
@@ -1492,7 +1499,7 @@ class _StackVision:
         if blue is None and not self.released and self.blue_hint is not None:
             if stamp-self.blue_hint.timestamp_s <= min(.10, self.machine.cfg["external_max_age_s"]):
                 blue, blue_q_image = self.blue_hint, self.blue_hint_q
-        self.latest = _StackFrame(rgb, stamp, green, blue, hand, q_image, robot, blue_q_image)
+        self.latest = _StackFrame(rgb, stamp, green, blue, hand, q_image, robot, blue_q_image, depth)
         return self.latest if self.machine.frame_is_fresh(self._now(), stamp) else None
 
     def overlay(self, frame: _StackFrame) -> np.ndarray:
@@ -1722,12 +1729,33 @@ def _run_stack(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini30
     machine = M22StateMachine(cfg, kin, controller, track_only=live.args.track_only,
                               disable_hand_guard=live.args.disable_hand_guard, poll_fn=live.poll)
     vision = _StackVision(cfg, kin, gemini, machine)
+    log = getattr(live, "motion_log", None)
+    external_frames = getattr(live, "gemini_frames", None)
+    post_lift_report = getattr(live, "post_lift_report", None)
+    grasp_tilt = None if pick is None else getattr(pick, "last_grasp_tilt_deg", None)
+    grasp_yaw = None if pick is None else getattr(pick, "last_grasp_yaw_deg", None)
+    if pick is not None:
+        tilt_text = "n/a" if grasp_tilt is None else f"{grasp_tilt:g}°"
+        yaw_text = "n/a" if grasp_yaw is None else f"{grasp_yaw:.1f}°"
+        print(f"M2.1 → M2.2 交接 / Handoff -> 开始绿块对齐叠放 (grasp_tilt={tilt_text}, yaw={yaw_text})",
+              flush=True)
+    if log is not None:
+        log({
+            "event": "stack_start",
+            "phase": "M2.2",
+            "from_m21": pick is not None,
+            "track_only": bool(live.args.track_only),
+            "grasp_tilt_deg": None if grasp_tilt is None else round(float(grasp_tilt), 3),
+            "grasp_yaw_deg": None if grasp_yaw is None else round(float(grasp_yaw), 3),
+            "post_lift_passed": None if post_lift_report is None else bool(post_lift_report.passed),
+        })
     prev_pose = None
     prev_time = None
     prev_state = None
     hold = False
     last_hold_reason: str | None = None
     shown_warning = False
+    sample_id = 0
     while True:
         cycle = time.monotonic()
         live.poll()
@@ -1745,6 +1773,43 @@ def _run_stack(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini30
             frame_timestamp_s=None if frame is None else frame.stamp,
             blue_q_deg=None if frame is None else (
                 frame.q_image if frame.blue_q_image is None else frame.blue_q_image))
+        sample_id += 1
+        if log is not None:
+            saved_npz = None
+            queue_full = False
+            if external_frames is not None and frame is not None and frame.rgb is not None:
+                mask = (frame.robot_mask if frame.robot_mask is not None
+                        else np.zeros(frame.rgb.shape[:2], np.uint8))
+                saved_npz = external_frames.submit(
+                    DetectionFrame(frame.rgb, frame.depth, mask, frame.stamp))
+                queue_full = saved_npz is None
+            cmd = machine.last_command
+            green = None if frame is None else frame.green
+            blue = None if frame is None else frame.blue
+            log({
+                "event": "stack_sample",
+                "phase": "M2.2",
+                "sample_id": sample_id,
+                "state": machine.state.name,
+                "action": action.kind.name,
+                "reason": action.reason,
+                "joint_deg": q.round(3).tolist(),
+                "gripper_tick": int(ticks["gripper"]),
+                "holding": None if machine.state == State.DONE else bool(holding),
+                "frame_s": None if frame is None else frame.stamp,
+                "hand": None if frame is None else normalize_hand_status(frame.hand),
+                "green_mm": None if green is None else green.center_xyz_base_mm.round(3).tolist(),
+                "green_yaw_deg": None if green is None else round(float(green.yaw_deg), 3),
+                "green_conf": None if green is None else round(float(green.confidence), 3),
+                "blue_mm": None if blue is None else blue.center_xyz_base_mm.round(3).tolist(),
+                "blue_yaw_deg": None if blue is None else round(float(blue.yaw_deg), 3),
+                "blue_conf": None if blue is None else round(float(blue.confidence), 3),
+                "dxy_mm": None if cmd is None else round(float(cmd.xy_error_mm), 3),
+                "dyaw_deg": None if cmd is None else round(float(cmd.yaw_error_deg), 3),
+                "dz_mm": None if cmd is None else round(float(cmd.z_error_mm), 3),
+                "gemini_npz": saved_npz,
+                "gemini_queue_full": queue_full,
+            })
         if machine.state != prev_state:
             _report_state(live, "M2.2", machine)
             prev_state = machine.state
@@ -1820,12 +1885,41 @@ def _run_stack(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini30
             frames.append(frame)
             last = frame[2]
         time.sleep(.01)
+    if log is not None:
+        for rgb, depth, stamp in frames:
+            saved_npz = None
+            if external_frames is not None and rgb is not None:
+                # 机械臂已回 Home 停稳，逐帧阻塞入队确保全部验收帧完整落盘不因 8 槽队列丢帧。
+                saved_npz = external_frames.submit(
+                    DetectionFrame(rgb, depth, np.zeros(rgb.shape[:2], np.uint8), stamp),
+                    block=True,
+                )
+            log({
+                "event": "stack_verify_frame",
+                "phase": "M2.2",
+                "gemini_frame_s": float(stamp),
+                "gemini_npz": saved_npz,
+                "gemini_queue_full": external_frames is not None and rgb is not None and saved_npz is None,
+            })
     report = verify_stacked_cubes_rgbd(frames, gemini.K, gemini.dist, gemini.T_base_ext, gemini.roi,
                                       cfg, locked_green=machine.locked_green)
     result = asdict(report)
     result["captured_frames"] = len(frames)
     result["passed"] &= len(frames) == machine.cfg["verify_frames"]
-    print("叠放验收 / Stack verification  " + json.dumps(result, allow_nan=False))
+    if post_lift_report is not None:
+        result["m21_post_lift"] = asdict(post_lift_report)
+    if frames and frames[-1][0] is not None and (live.args.show or live.args.save_overlay):
+        final_canvas = frames[-1][0].copy()
+        status = "PASS" if result["passed"] else "FAIL"
+        xy_text = "n/a" if report.xy_error_mm is None else f"{report.xy_error_mm:.2f} mm"
+        yaw_text = "n/a" if report.yaw_error_deg is None else f"{report.yaw_error_deg:+.2f} deg"
+        cv2.putText(final_canvas, f"VERIFY {status}  dXY {xy_text}  dYaw {yaw_text}",
+                    (16, 26), cv2.FONT_HERSHEY_SIMPLEX, .55,
+                    (40, 235, 60) if result["passed"] else (30, 50, 245), 2)
+        live.overlay(final_canvas, "M2.2 Gemini 305")
+    if log is not None:
+        log({"event": "stack_verify", "phase": "M2.2", **result})
+    print("叠放验收 / Stack verification  " + json.dumps(result, allow_nan=False), flush=True)
     if live.args.report_json is not None:
         live.args.report_json.parent.mkdir(parents=True, exist_ok=True)
         live.args.report_json.write_text(json.dumps(result, indent=2, allow_nan=False)+"\n", encoding="utf-8")
@@ -1938,7 +2032,7 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
             exclusive = args.sync_frames or args.observe_samples is not None or args.wrist_frames is not None
             motion_log = cleanup.enter_context(_MotionLog(args.motion_log, exclusive=exclusive))
         frames = None
-        if args.sync_frames or args.wrist_frames is not None:
+        if not args.m22_only and (args.sync_frames or args.wrist_frames is not None):
             frames = _WristFrames(args.wrist_frames or args.motion_log.parent / "wrist", motion_log,
                                   bmp=args.sync_frames)
             cleanup.callback(frames.close)
@@ -2078,17 +2172,24 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
             stamp = gemini.resume_rgbd(check_handoff)
             if motion_log is not None:
                 motion_log({"event": "stack_rgbd_ready", "frame_s": stamp})
+        post_lift_report = None
         if run_post_lift:
-            report = _verify_post_lift_grasp(cfg, kin, live, gemini, pick)
+            post_lift_report = _verify_post_lift_grasp(cfg, kin, live, gemini, pick)
+            live.post_lift_report = post_lift_report
             if motion_log is not None:
-                motion_log({"event": "pick_post_lift_verify", **asdict(report)})
+                motion_log({"event": "pick_post_lift_verify", **asdict(post_lift_report)})
             print("M2.1 抬升视觉复核 / Post-lift grasp verify  "
-                  + json.dumps(asdict(report), allow_nan=False), flush=True)
-            if not report.passed:
-                raise RuntimeError(f"M2.1 post-lift visual verification failed: {report.reason}")
+                  + json.dumps(asdict(post_lift_report), allow_nan=False), flush=True)
+            if not post_lift_report.passed:
+                raise RuntimeError(f"M2.1 post-lift visual verification failed: {post_lift_report.reason}")
         if args.pick_only:
             live.completed = True
             return 0
+        if args.show and wrist is not None:
+            try:
+                cv2.destroyWindow("M2.1 Wrist")
+            except cv2.error:
+                pass
         return _run_stack(cfg, kin, live, gemini, pick)
 
 

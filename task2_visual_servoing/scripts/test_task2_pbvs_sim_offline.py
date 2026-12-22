@@ -269,11 +269,22 @@ def _run_m21(cfg: dict, kin: SO101Kinematics, camera: GeminiRenderer, green: Cub
         obs = tracker.observe(image, t, q, qdot, z, external=pick._external(t, external))
         desired = q
         if active is not None:
-            if phase == "plunge" and not pick.final_grasp_observation_ok(t, q, obs, external):
+            if phase == "pre_tilt":
+                if active.jaw_target is not None and not kin.open_jaw_gaps(q, active.jaw_target).minimum_mm > 1.25:
+                    raise RuntimeError("M2.1 pre-tilt open finger clearance violated")
+                ext_pre = pick._external(t, external)
+                if pick.require_external and (ext_pre is None or ext_pre.timestamp_s is None):
+                    raise RuntimeError("M2.1 lost external observation during pre-tilt")
+                if not pick.require_external and pick._wrist(t, obs) is None:
+                    raise RuntimeError("M2.1 lost wrist observation during pre-tilt")
+            elif phase == "plunge" and not pick.final_grasp_observation_ok(t, q, obs, external):
                 raise RuntimeError("M2.1 lost the grasp target")
             next_q = next(samples, None)
             if next_q is not None:
                 desired = next_q
+            elif phase == "pre_tilt":
+                phase = "plunge"
+                samples = minimum_jerk_samples(q, active.q_deg, np.full(5, .85), via=active.via_deg)
             elif phase == "plunge":
                 if np.linalg.norm(kin.forward_tcp(q)[:2, 3]-target[:2]) > 2.:
                     raise RuntimeError("M2.1 plunge missed the blue cube")
@@ -289,8 +300,13 @@ def _run_m21(cfg: dict, kin: SO101Kinematics, camera: GeminiRenderer, green: Cub
                 desired = q + .8*(action.q_deg-q)
             elif action.kind in (PickAction.SMOOTH_MOVE, PickAction.EXECUTE_GRASP):
                 active = action
-                phase = "plunge" if action.kind == PickAction.EXECUTE_GRASP else "hover"
-                samples = minimum_jerk_samples(q, action.q_deg, np.full(5, .85), via=action.via_deg)
+                if action.kind == PickAction.EXECUTE_GRASP and action.pre_tilt_deg is not None:
+                    phase = "pre_tilt"
+                    samples = minimum_jerk_samples(q, action.pre_tilt_deg, np.full(5, .85),
+                                                   via=action.pre_tilt_via_deg)
+                else:
+                    phase = "plunge" if action.kind == PickAction.EXECUTE_GRASP else "hover"
+                    samples = minimum_jerk_samples(q, action.q_deg, np.full(5, .85), via=action.via_deg)
             elif action.kind == PickAction.ABORT:
                 raise RuntimeError(action.reason)
             elif action.kind == PickAction.DONE:
