@@ -2,6 +2,8 @@
 
 ## 共享进度 · 实机与 P0（2026-12-22）
 
+- **12 月 22 日 [单抓周期对照](#pick-cycle-cost)**　四份末段实录均微调 12 次。近中区离线接触通过数为最小俯角 48/48、最近俯角 27/48，后者另暴露抬升量化异常。提速优先验证到位微调及高空轨迹，实机收益待测。
+
 - **12 月 22 日晚 [跨工作区 3–5.7 mm 双机系统差根因定位、可选关节轴倾角建模与多源联合运动学精修落地（离线全过，待受监护多点复测）](#kinematics-multisource-tilt)**　离线排查 12 月 20–22 日全部 15 组实录、3 组棋盘格（45 姿）与 P1-1 ArUco（20 姿），排除感知偏差（双机 3D 轮廓 IoU `0.90–0.97`）与随机回差（`214839/215350` 同姿重复性 `0.09–0.42 mm`），定位两项叠加运动学根因：① 12-18 P1-1 未标定 `F5` 零位（偏约 `+1.69°`）且 `base_mount_transform` 吸收了过大的 `-3.61°` 俯仰角，引起 `~2–3 mm` 跨区偏移与 `-1.3~-2.5 mm` Z 偏；② 3D 打印肘/腕关节轴存在 `0.28°–0.90°`（`9–29σ` 统计显著）面外非正交倾角，在 `F3` 大幅摆动时诱发 `~2–3 mm` 纯切向偏差。按组长确认落地**方案 A**：① 在 `core/kinematics.py` 与 `config/loader.py` 新增向后兼容的可选字段 `geometry.joint_axis_tilt_deg`（`(5, 2)` deg，静态右乘 `chain[:5]` 副本不污染 `lru_cache`，FK/重力力矩/全部解析雅可比与 IK 自动继承且有限差分一致）；② 新增可复现脚本 `scripts/calibrate_kinematics_multisource.py`（`solve / verify / apply`，锁定 `wrist_camera.json` 与 `gemini305_calibration.json`，严禁触碰 Task 1 路径），联合 45 姿棋盘格 + 20 姿 P1-1 + 15 组静止蓝块精修 `base_mount_transform`、`model_zero_deg`、`gravity_compliance_deg_per_nm` 与肘腕 4 个非冗余倾角（`J3_rx=+0.28°`, `J3_ry=-0.70°`, `J4_rx=+0.90°`, `J4_ry=+0.62°`），4 重硬验收全通（P1-1 `3.25 px`、`low338` `0.49 mm / dz=-0.95 mm`、14 组跨工作区 `WristBlueTracker` 端到端中位 **`1.14 mm`** / 最大组中位 **`1.90 mm`** / 最大单帧 **`2.29 mm`**、官方手眼 Gate 2/3 全通、`12-22` 四组时间全盲留出最大组中位 **`2.35 mm`**、左区 `Y<100` 全盲留出 **`0.76 mm`**）并原子写回 `task2.json`（旧配置已备份至 `outputs/kinematics-multisource-20261222/`，未改 `2.5 mm` 门卫与 Task 1 文件）；③ 同步在 `perception/cube_model_rgbd.py` 补齐持物竖直窄带（`7–8 px`）退至 `2 px`（`5×5`）内腐蚀回退，解决 `[265, 50]` / `[285, 50]` 持物下降漏检。离线回归：全量单测 **394/394**、两种 `--dry-run`、手眼 `capture --dry-run` 与官方 `verify`、IBVS `4/4` 及 PBVS `far_workspace_tilt_fallback`（`0` 回抬、`0.115 mm`）全过。未连接真机，下一步由组长现场监护用 `pick --track-only` 在左/中/右多点实测复核 `dual_camera_xy_diff_mm`。
 - **12 月 22 日 [初始悬停连续缺测计时](#hover-hand-193056)与[遮挡定位](#partial-edges)**　19:30 实录可定位 2/27 → 27/27 张，其中 26 张仅供观察。初始悬停缺少常规定位时停等，连续 7 s 中止，重获清零，整轮 75 s。已离线复测，待受监护验证。凹口检测无法保证识别人手。
 - **12 月 22 日晚 [腕部 YOLO-Seg LetterBox 掩膜裁边根因修复与 18:21 近中区双机差排查（离线全过，待受监护复测）](#yolo-letterbox-fix)**　排查近中区蓝块 `(285, +48)` 实机中止 `run-20261222-182140-eHDA54`（双机差 `4.09 mm > 2.5 mm`）：确认 Gemini 机位（静态背景 `< 0.6 px`）与腕部支架（零 FK 固定指 `p95_out=0.00 px`）均未松动，定位两项叠加根因：① **软件根因（`+1.57 mm` 假偏差）**：经 1 轮 Codex `gpt-6.3-astra (high)` 独立对抗审查指出，`YoloBlueGate.predict_masks` 对 `retina_masks=False` 输出的 `384×640` LetterBox 掩膜直接 `cv2.resize` 到 `1280×720` 未扣除上下各 `12 px` 居中填充，导致图像上下部蓝块边缘被向中心纵横压缩 `13–16 px`（实测帧 1001 切掉底边 `8 px`、向 `+X` 拽偏 `+1.57 mm`）；已在 `wrist_tracker.py` 落地 `_unpad_and_resize_mask`（与 `ultralytics.utils.ops.letterbox_span` 逐像素等价）并保持原有严格逐像素 HSV 交集（零干扰外泄、零延迟增量），5 组实录 `139/139` 帧（CUDA Graph）与原生 HSV 中心差全部降至 **`0.0000 mm`**（`obs_med 16.5–17.5 ms`，帧 1001 双机差 `4.09 → 3.00 mm`，IoU `0.934 → 0.966`）；② **遗留系统差（`~3.0 mm`）**：新 `T_tool_cam` 写回后未同步重对齐 12-18 绑旧外参标定的 `T_base_ext`/P1-1，导致近中区 `(285, +48)` 仍留 `~3.0 mm` 空间残差（保持 `2.5 mm` 门卫不放宽），下一步先离线重对齐 `T_base_ext` 排查。
@@ -62,6 +64,7 @@
 | [六、前置依赖与已封板标定基线](#六前置依赖与已封板标定基线) | 2026-12-11 封板指标、2026-12-19 实机事故排查（掉高/误锁/自检/自臂遮挡） |
 | [`#table-replay`](#table-replay) | 2026-12-20 裸桌自检实录复查、质量加权精修与跨日期重放 |
 | [`#contact-338`](#contact-338) | 19:12 碰块的外参、投影与轨迹余量复核 |
+| [单抓周期对照](#pick-cycle-cost) | 末段微调耗时、选角与接触的权衡、抬升异常复现 |
 | [`#pre-tilt-plunge-v2`](#pre-tilt-plunge-v2) | 2026-12-22 两段式高空预调角直插（变体 2）、F6 停稳防空抓与抬升视觉复核合入与离线验证 |
 | [`#low338`](#low338) | 低位专项 15 姿、[交接](Task2低位手眼补采交接.md)与[小棋盘](low338-10mm-A4.pdf) |
 | [`#low338-field`](#low338-field) | 2026-12-22 板位预检、起姿拦截、现场调整后上力矩与复采条件 |
@@ -335,6 +338,26 @@ Task 2 旨在将系统从 Task 1 的 **“静态开环规划 + 悬停精修（Lo
 - `task2@69be839`，按[手册](Task2实机调试与协作学习手册.md#wrist-calib-3dfit)对本机 `outputs/wrist-handeye-calib/session-20261221-214839` 执行 `solve` 和 `verify --solution`。空爪起始 1540 tick 被拦截，确认空爪净空并受监护单独张开后反馈 2146，五轴目标不变。腕部 Windows DirectShow 1280×720，Gemini 1280×800 锚定 RMSE 0.128 px。三档 F5 各 5 姿，15 张各 40 角点，采样前后编码器最大差 0°。
 - 自由解 REJECT。联合重投影 4.406 px、留一 5.782 px，限值分别 <2、<2.5 px。PCB X −8.95 mm 超出 −10.40±1 mm，固定指顶端偏 +11 px。三组历史实录各抽 3 帧，中位差 1.62、1.09、2.67 mm，要求各 <1.5 mm。Gemini 锚定解在 solution.json 中 RMSE 9.918 px，历史最大中位差 3.72 mm。当前 `--use-gemini-anchored` 的第一项仍显示自由解指标，不能据此验收锚定解。
 - 原图重检复现自由解。单帧独立 PnP 0.415–1.203 px。仅对照剔除边距低于规划 30 px 的 12、13 后联合/留一仍为 4.403/6.202 px。用同批 15 图 OpenCV 重估内参后联合仍 4.284 px，仅作诊断。均未写回。下一步核查 FK、柔度补偿和支架稳定性，必要时受监护重复同姿并对比不同接近方向。根因未定，暂停实抓。
+
+<a id="pick-cycle-cost"></a>
+
+### 2026-12-22 单抓周期与预调角策略对照
+
+**实录耗时。** 按 `outputs/task2-so101-runs/run-20261222-*/motion.jsonl` 的 `t`，从首次 `state=ACQUIRE_HOVER` 计至 `pick_post_lift_verify`。预调角及直插各取对应 `smooth_start → smooth_done`，直插停稳取首个 `smooth_settling → smooth_done`，已包含在直插内。四轮跨标定版本，仅用于定位耗时。
+
+| 时分秒 | 全程 s | 预调角 s | 直插 s | 其中停稳 s | 抬升后复核 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 175539 | 27.94 | 5.24 | 3.19 | 1.80 | 通过 |
+| 192911 | 27.06 | 4.60 | 3.68 | 1.78 | 通过 |
+| 205644 | 25.56 | 4.68 | 3.67 | 1.77 | 通过 |
+| 210345 | 24.40 | 4.69 | 3.71 | 1.78 | 持物倾角差 15.8° 超限 |
+
+四轮直插 `trim_steps=12`。按各轮运动学和日志取整的五轴角复算 TCP 相对下探目标的误差，17:55 第 3→12 次微调首次读回 XY 约 1.03 mm、Z 约 −2.08 mm，19:29 第 9→12 次读回 Z 从 +1.49 降至 −0.33 mm。建议仅在到位、连续稳定、预紧及指尖净空合格时验证按残差收敛提前结束微调；另测高空调姿的速度曲线。实机节时和稳定性待同摆位配对验证。
+
+**只读离线对照。** 基于 `task2@c6b2c86` 与 `codex/task2-sim@0a271f7`，从仓库根目录运行 `.venv-arm/bin/python -B -m task2_visual_servoing.scripts.replay_static_pick --sim-root ../kaola-winter-task2-sim --near-grid --jobs 6 --pre-tilt-policy min --close-s 0.85`。将 `min` 换成 `nearest` 复现异常。逐例统计用同脚本 `near_grid()`、`PROFILES[0]`（30 Hz、56 ms、无抖动）、`RESPONSE_SCALES[0]`、`trial(..., linked=False, close_times=[0.85], green_pose=None, sm_overrides={"pre_tilt_tilt_policy": "nearest"})`，单列异常并继续其余样本。合成顶面、标称响应、独立接触评分，计时取模拟 `pick_plunge` 到抬升完成的 `grasp_duration_s`，不含 RGB-D 复核。
+
+- 默认 `min` 控制与接触均通过 48/48，最大滑移 1.90 mm。`nearest` 控制完成 47/48，接触全部判据通过 27/48，完成组最大滑移 19.39 mm。47 对均完成控制的摆位平均用时 12.93 → 11.27 s。保留默认选角，近角策略暂缓。
+- `nearest` 的 `synthetic/225_-40_78` 在 `servo_bus.py::move_smooth_to` 起升时触发 `UnboundLocalError`。当 `lift_clear_z` 生效且唯一候选量化失败，异常分支可能跳过该候选后继续使用 `ticks`。待验证失败时中止写入及冻结行为，再评估起升提速。
 
 <a id="pre-tilt-plunge-v2"></a>
 
