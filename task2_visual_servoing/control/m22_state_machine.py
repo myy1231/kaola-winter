@@ -207,13 +207,17 @@ class M22StateMachine:
             and now - self._clear_since >= self.cfg["hand_clear_s"])
 
     def _shifted(self, obs: CubePoseEstimate | None, anchor: CubePoseEstimate) -> bool:
+        z_abort = float(self.cfg.get(
+            "target_z_abort_mm",
+            max(self.cfg["settle_z_mm"], self.cfg["target_shift_abort_mm"]),
+        ))
         return (obs is None
                 or np.linalg.norm(obs.center_xyz_base_mm[:2] - anchor.center_xyz_base_mm[:2])
                 > self.cfg["target_shift_abort_mm"]
                 or abs(wrap_angle_90(obs.yaw_deg - anchor.yaw_deg)) > self.cfg["target_yaw_abort_deg"]
-                or abs(obs.top_z_mm - anchor.top_z_mm) > self.cfg["settle_z_mm"]
+                or abs(obs.top_z_mm - anchor.top_z_mm) > z_abort
                 or (obs.measured_top_z_mm is not None
-                    and abs(obs.measured_top_z_mm - anchor.top_z_mm) > self.cfg["settle_z_mm"]))
+                    and abs(obs.measured_top_z_mm - anchor.top_z_mm) > z_abort))
 
     def _drifted(self, obs: CubePoseEstimate, anchor: CubePoseEstimate) -> bool:
         return (np.linalg.norm(obs.center_xyz_base_mm[:2]-anchor.center_xyz_base_mm[:2])
@@ -452,15 +456,23 @@ class M22StateMachine:
         reference = self._anchor or self.locked_green
         if reference is None:
             return self._abort("No reference height for vertical retreat")
+        physical_floor = max(self.kin.clearance_z_mm, reference.top_z_mm + .5)
         if self._retreat_xy is None:
             self._retreat_xy = blue.xyz_mm[:2].copy()
             self._retreat_tilt = np.rad2deg(self.controller.signed_tilt_and_jacobian(q)[0])
             self._retreat_start_z = blue.xyz_mm[2]
             self._retreat_carried = blue
-            self._retreat_floor = self.controller.lowest_bottom_z(q, blue) - .4
+            self._retreat_floor = max(physical_floor, self.controller.lowest_bottom_z(q, blue) - 1.)
         xyz = self._bottom_at(q, self._retreat_carried)
         blue = BlueBottomPose(xyz, blue.yaw_deg, self._retreat_carried.offset_tool_mm,
                              self._retreat_carried.rotation_tool_cube)
+        current_low = self.controller.lowest_bottom_z(q, blue)
+        if current_low >= physical_floor:
+            relaxed_floor = max(physical_floor, current_low - 1.)
+            if relaxed_floor < self._retreat_floor:
+                self._retreat_floor = relaxed_floor
+            if np.linalg.norm(blue.xyz_mm[:2] - self._retreat_xy) > .5:
+                self._retreat_xy = blue.xyz_mm[:2].copy()
         z_goal = reference.top_z_mm + self.stack["hover_clearance_mm"] + self._drop_at(q, blue)
         above = blue.xyz_mm[2] >= z_goal - self.cfg["settle_z_mm"]
         if above and self._clear(now) and green is not None:

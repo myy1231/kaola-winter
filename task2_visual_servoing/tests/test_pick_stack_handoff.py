@@ -637,6 +637,143 @@ class PickStackHandoffTests(unittest.TestCase):
         self.assertTrue(np.all(captured_guard[0][frame.robot_mask > 0] > 0))
         self.assertGreater(int((captured_guard[0] > 0).sum()), int((frame.robot_mask > 0).sum()) + 5000)
 
+    def test_flat_cube_top_z_uses_eroded_pure_top_face_median(self):
+        import cv2
+        from ..perception.cube_model_rgbd import fit_cube_pose_rgbd
+        from ..scripts.test_task2_pbvs_sim_offline import GeminiRenderer
+
+        cfg = self.cfg
+        cam = GeminiRenderer(cfg)
+        true_top = 38.0
+        target = CubePoseEstimate(np.array([246.0, -19.0, true_top]), 27.0, 1.0, 0.0, 1.0, timestamp_s=1.0)
+        rgb, depth, _ = cam.render(target, noise=False)
+        # 在可见绿块像素中，把低于顶面 2 mm 的立面深度全部偏移 12 mm；
+        # 若仍依赖全掩膜 75% 分位，侧面积占比与偏差会拉偏测高，而纯顶面内缩中值应稳定贴近 38.0 mm。
+        yy, xx = np.nonzero(depth > 0)
+        rays = cv2.undistortPoints(
+            np.stack((xx, yy), axis=-1).astype(np.float32).reshape(-1, 1, 2), cam.K, cam.dist
+        ).reshape(-1, 2)
+        cam_pts = np.column_stack((rays, np.ones(len(rays)))) * depth[yy, xx, None]
+        base_z = (cam_pts @ cam.T_base_ext[2, :3]) + cam.T_base_ext[2, 3]
+        side_idx = base_z < true_top - 2.0
+        self.assertGreater(int(side_idx.sum()), 30)
+        corrupted = depth.copy()
+        corrupted[yy[side_idx], xx[side_idx]] += 12.0
+
+        unlocked = fit_cube_pose_rgbd(
+            rgb, corrupted, cam.K, cam.dist, cam.T_base_ext, cam.roi, cfg["gemini305"]["green_hsv"],
+            workspace_xy_mm=np.asarray(cfg["geometry"]["workspace_xy_mm"], float),
+            min_saturation=cfg["gemini305"]["green_min_saturation"],
+            min_z_mm=cfg["geometry"]["table_z_mm"] + 8.0,
+            erode_px=cfg["gemini305"]["erode_px"],
+            cube_edge_mm=40.0,
+        )
+        self.assertIsNotNone(unlocked)
+        self.assertAlmostEqual(unlocked.top_z_mm, true_top, delta=0.35)
+        self.assertAlmostEqual(unlocked.measured_top_z_mm, true_top, delta=0.35)
+
+        locked = fit_cube_pose_rgbd(
+            rgb, corrupted, cam.K, cam.dist, cam.T_base_ext, cam.roi, cfg["gemini305"]["green_hsv"],
+            workspace_xy_mm=np.asarray(cfg["geometry"]["workspace_xy_mm"], float),
+            min_saturation=cfg["gemini305"]["green_min_saturation"],
+            min_z_mm=cfg["geometry"]["table_z_mm"] + 8.0,
+            erode_px=cfg["gemini305"]["erode_px"],
+            cube_edge_mm=40.0,
+            fixed_top_z_mm=true_top,
+            top_z_tol_mm=cfg["m22_stack"]["green_height_tol_mm"],
+            allow_occluded_top=True,
+            ignore_mask=np.zeros(rgb.shape[:2], np.uint8),
+        )
+        self.assertIsNotNone(locked)
+        self.assertAlmostEqual(locked.measured_top_z_mm, true_top, delta=0.35)
+
+    def test_m22_shifted_tolerates_single_frame_z_jitter_and_blocks_real_shift(self):
+        from ..control.m22_state_machine import M22StateMachine
+        from ..control.pbvs_controller import LookAtBothPBVSController
+
+        ctrl = LookAtBothPBVSController(self.cfg, self.kin)
+        machine = M22StateMachine(self.cfg, self.kin, ctrl)
+        anchor = replace(self.green, timestamp_s=1.0)
+        for dz in (-4.0, -2.5, 2.2, 4.0):
+            obs = replace(anchor, measured_top_z_mm=anchor.top_z_mm + dz)
+            self.assertFalse(machine._shifted(obs, anchor), msg=f"dz={dz}")
+        for dz in (-5.0, 5.0):
+            obs = replace(anchor, measured_top_z_mm=anchor.top_z_mm + dz)
+            self.assertTrue(machine._shifted(obs, anchor), msg=f"dz={dz}")
+
+    def test_retreat_hover_recovers_from_gravity_sag_with_1mm_margin_and_upward_climb_z_dir(self):
+        from ..control.m22_state_machine import ActionType, M22StateMachine, State, StateAction
+        from ..control.pbvs_controller import LookAtBothPBVSController
+
+        ctrl = LookAtBothPBVSController(self.cfg, self.kin)
+        machine = M22StateMachine(self.cfg, self.kin, ctrl)
+        green = CubePoseEstimate(
+            np.array([246.2, -19.0, 37.94]), 26.7, 0.95, 0.5, 0.95,
+            timestamp_s=52.0, measured_top_z_mm=37.94,
+        )
+        machine.locked_green = green
+        machine._anchor = green
+        machine.hover_tilt_deg = 15.0
+        machine.place_tilt_deg = 0.0
+        machine.state = State.RETREAT_HOVER
+
+        # 复现实机 010912 在 RETREAT_HOVER 中 F2/F3 重力微下垂（Z 降 ~4.5 mm，XY 偏 ~3.4 mm），
+        # 但仍高于 green_top + 0.5 mm 超过 20 mm。
+        q_enter = np.array([-41.80, -1.63, -0.79, 85.41, -117.14])
+        q_sagged = np.array([-41.80, -0.84, -0.26, 85.76, -117.14])
+        blue_enter = held_cube(self.kin, q_enter, ctrl, np.zeros(3), 0.0, 40.0, 52.0)
+        act1 = machine.step(52.0, q_enter, np.zeros(5), replace(green, timestamp_s=52.0),
+                            blue_enter, True, "clear", frame_timestamp_s=52.0)
+        self.assertEqual(act1.kind, ActionType.STREAM_JOINTS)
+        low_enter = ctrl.lowest_bottom_z(q_enter, machine._retreat_carried)
+        self.assertAlmostEqual(machine._retreat_floor, low_enter - 1.0, places=5)
+
+        # 0.1 s 后发生重力微下垂：不应因旧 _retreat_floor 或旧 _retreat_xy 自锁，应能继续流式上抬。
+        blue_sagged = held_cube(self.kin, q_sagged, ctrl, np.zeros(3), 0.0, 40.0, 52.1)
+        act2 = machine.step(52.1, q_sagged, np.zeros(5), replace(green, timestamp_s=52.1),
+                            blue_sagged, True, "clear", frame_timestamp_s=52.1)
+        self.assertEqual(act2.kind, ActionType.STREAM_JOINTS, msg=act2.reason)
+        low_sagged = ctrl.lowest_bottom_z(q_sagged, machine._retreat_carried)
+        self.assertAlmostEqual(machine._retreat_floor, low_sagged - 1.0, places=5)
+
+        # 若继续在 q_sagged 停滞超过 0.5 s，应能规划出分段爬升 SMOOTH_MOVE 而非报错中止。
+        act_climb = machine.step(52.7, q_sagged, np.zeros(5), replace(green, timestamp_s=52.7),
+                                 replace(blue_sagged, timestamp_s=52.7), True, "clear", frame_timestamp_s=52.7)
+        self.assertEqual(act_climb.kind, ActionType.SMOOTH_MOVE, msg=act_climb.reason)
+        self.assertIsNotNone(act_climb.retreat_xy_mm)
+
+        # _execute_stack_move 执行分段回抬爬升时必须使用 z_dir="up"，普通搬运保持 z_dir=None。
+        recorded_z_dirs: list[str | None] = []
+        fake_arm = Mock()
+        fake_arm.move_smooth_to.side_effect = lambda *_a, **kw: recorded_z_dirs.append(kw.get("z_dir"))
+        fake_live = Mock(arm=fake_arm, bounds=self.kin.bounds, poll=lambda: None)
+        fake_vision = Mock(released=False)
+        for sample_action in (
+            StateAction(ActionType.SMOOTH_MOVE, q_sagged, (), floor_z_mm=machine._retreat_floor,
+                        carried=machine._retreat_carried, reason="Segmented climb",
+                        path_floors_mm=(machine._retreat_floor,), retreat_xy_mm=act_climb.retreat_xy_mm),
+            StateAction(ActionType.SMOOTH_MOVE, q_sagged, (), floor_z_mm=machine._retreat_floor,
+                        carried=machine._retreat_carried, reason="Carried cube transit",
+                        path_floors_mm=(machine._retreat_floor,), retreat_xy_mm=None),
+        ):
+            machine._pending = sample_action
+            runner._execute_stack_move(fake_live, machine, fake_vision, sample_action)
+        self.assertEqual(recorded_z_dirs, ["up", None])
+
+        # 物理底面保护不可突破：若实际底面已低于 physical_floor = max(clearance_z_mm, green_top + 0.5)，
+        # _retreat_floor 绝不向下退让。
+        machine2 = M22StateMachine(self.cfg, self.kin, ctrl)
+        high_green = replace(green, center_xyz_base_mm=np.array([246.2, -19.0, low_sagged + 5.0]),
+                             measured_top_z_mm=low_sagged + 5.0)
+        machine2.locked_green = high_green
+        machine2._anchor = high_green
+        machine2.hover_tilt_deg = 15.0
+        machine2.state = State.RETREAT_HOVER
+        act_blocked = machine2.step(53.0, q_sagged, np.zeros(5), replace(high_green, timestamp_s=53.0),
+                                    replace(blue_sagged, timestamp_s=53.0), True, "clear", frame_timestamp_s=53.0)
+        self.assertEqual(act_blocked.kind, ActionType.HOLD)
+        self.assertGreaterEqual(machine2._retreat_floor, high_green.top_z_mm + 0.5 - 1e-9)
+
 
 if __name__ == "__main__":
     unittest.main()

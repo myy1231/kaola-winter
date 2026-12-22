@@ -644,6 +644,28 @@ def detect_blue_cube_from_rgb(rgb_bgr: np.ndarray, K: np.ndarray, dist: np.ndarr
     return chosen
 
 
+def _eroded_top_face_z_mm(top_mask: np.ndarray, component: np.ndarray, ignored: np.ndarray,
+                          depths: np.ndarray, local_K: np.ndarray, dist: np.ndarray,
+                          T_base_ext: np.ndarray, workspace_xy_mm: np.ndarray | None,
+                          min_z_mm: float, erode_px: int) -> float | None:
+    """对反投影纯顶面多边形向内腐蚀 2–3 px 避开棱边与立面，取有效深度中值作为顶高。"""
+    visible_top = ((top_mask != 0) & (component != 0) & (~ignored)).astype(np.uint8)
+    first_radius = min(3, max(2, int(erode_px)))
+    radii = (first_radius, 2) if first_radius > 2 else (first_radius,)
+    for radius in radii:
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1))
+        core_top = cv2.erode(visible_top, kernel) != 0
+        valid_top = core_top & np.isfinite(depths) & (depths > 0)
+        if int(valid_top.sum()) < 12:
+            continue
+        cam_top = _backproject(depths, valid_top, local_K, dist)
+        base_top = cam_top @ T_base_ext[:3, :3].T + T_base_ext[:3, 3]
+        selected = (base_top[:, 2] >= min_z_mm) & _in_workspace(base_top[:, :2], workspace_xy_mm)
+        if int(np.count_nonzero(selected)) >= 12:
+            return float(np.median(base_top[selected, 2]))
+    return None
+
+
 def fit_cube_pose_rgbd(rgb_bgr: np.ndarray, depth_corr_mm: np.ndarray, K: np.ndarray,
                        dist: np.ndarray, T_base_ext: np.ndarray, roi_mask: np.ndarray, hsv_ranges: list, *,
                        workspace_xy_mm: np.ndarray | None = None, min_z_mm: float = 8.0,
@@ -756,6 +778,32 @@ def fit_cube_pose_rgbd(rgb_bgr: np.ndarray, depth_corr_mm: np.ndarray, K: np.nda
         xyz, yaw, iou, rmse, visible, rotation, surface_median = fit
         if iou < .45 or rmse > 5. or not _in_workspace(xyz[None, :2], workspace_xy_mm)[0]:
             continue
+        top_mask = None
+        if expected_tilt_R is None and not independent_z:
+            _, top_face = project_cube_silhouette(xyz, yaw, local_K, dist, T_base_ext,
+                                                  cube_edge_mm=cube_edge_mm)
+            top_mask = np.zeros_like(component)
+            cv2.fillConvexPoly(top_mask, np.rint(top_face).astype(np.int32), 1)
+            if not check_visible_sides:
+                eroded_top_z = _eroded_top_face_z_mm(
+                    top_mask, component, ignored, depths, local_K, dist, T_base_ext,
+                    workspace_xy_mm, min_z_mm, erode_px)
+                if eroded_top_z is not None:
+                    depth_top = eroded_top_z
+                    if fixed_top_z_mm is None:
+                        seed_top = np.array([xyz[0], xyz[1], eroded_top_z], dtype=float)
+                        if abs(eroded_top_z - xyz[2]) > .2:
+                            hint_top = CubePoseEstimate(seed_top, yaw, iou, rmse, 1.0, timestamp_s,
+                                                        visible, rotation, eroded_top_z, surface_median)
+                            refined = _fit_patch(
+                                component, ignored, origin, seed_top, K, dist, T_base_ext, cube_edge_mm,
+                                expected_tilt_R, prior_xyz_mm, refine_z, reference_yaw_deg, hint_top, base,
+                                estimate_tilt, independent_z=independent_z, post_lift=post_lift)
+                            if (refined is not None and refined[2] >= .45 and refined[3] <= 5.
+                                    and _in_workspace(refined[0][None, :2], workspace_xy_mm)[0]):
+                                xyz, yaw, iou, rmse, visible, rotation, surface_median = refined
+                        else:
+                            xyz = seed_top
         if independent_z:
             side_points = base[(base-xyz) @ rotation[:, 2] < -3.]
             if len(side_points) < 22 or surface_median > 2.5:
@@ -765,10 +813,11 @@ def fit_cube_pose_rgbd(rgb_bgr: np.ndarray, depth_corr_mm: np.ndarray, K: np.nda
                 continue
             depth_top = float(xyz[2])
         elif fixed_top_z_mm is not None and allow_occluded_top and ignore_mask is not None:
-            _, top_face = project_cube_silhouette(xyz, yaw, local_K, dist, T_base_ext,
-                                                  cube_edge_mm=cube_edge_mm)
-            top_mask = np.zeros_like(component)
-            cv2.fillConvexPoly(top_mask, np.rint(top_face).astype(np.int32), 1)
+            if top_mask is None:
+                _, top_face = project_cube_silhouette(xyz, yaw, local_K, dist, T_base_ext,
+                                                      cube_edge_mm=cube_edge_mm)
+                top_mask = np.zeros_like(component)
+                cv2.fillConvexPoly(top_mask, np.rint(top_face).astype(np.int32), 1)
             occluded = np.count_nonzero(top_mask & ignored) / max(1, int(top_mask.sum()))
             if check_visible_sides and occluded < .35:
                 continue

@@ -1109,9 +1109,11 @@ class TestM22(unittest.TestCase):
         machine, ctrl, q = self._release_machine()
         shifted_xy = observation(self.green.center_xyz_base_mm + [4., 0., 0.], self.green.yaw_deg, 1.)
         shifted_yaw = observation(self.green.center_xyz_base_mm, self.green.yaw_deg+4., 1.)
-        lower = replace(self.green, measured_top_z_mm=self.green.top_z_mm-4., timestamp_s=1.)
+        lower = replace(self.green, measured_top_z_mm=self.green.top_z_mm-5., timestamp_s=1.)
+        jitter = replace(self.green, measured_top_z_mm=self.green.top_z_mm-3., timestamp_s=1.)
         self.assertFalse(machine._shifted(shifted_xy, self.green))
         self.assertFalse(machine._shifted(shifted_yaw, self.green))
+        self.assertFalse(machine._shifted(jitter, self.green))
         self.assertTrue(machine._shifted(lower, self.green))
         machine._clear_since = .1
         machine._last_hand_stamp = .99
@@ -1125,6 +1127,7 @@ class TestM22(unittest.TestCase):
 
     def test_lost_depth_holds_in_retreat_and_returns_inside_vertical_channel(self):
         machine, ctrl, q = self._release_machine()
+        machine.hand_guard = True
         machine.state = State.RETREAT_HOVER
         for t, status, stamp in ((1., None, None), (2., "unknown", 2.), (3., "clear", 2.69)):
             action = machine.step(t, q, np.zeros(5), None, None, True, status, frame_timestamp_s=stamp)
