@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable, Iterator
 from itertools import product
 from pathlib import Path
@@ -1529,6 +1530,7 @@ class SO101ServoBus:
                 pace()
 
             needed = motion["precise_settle_frames" if fine else "transit_settle_frames"]
+            plunge_window = deque(maxlen=needed)
             # 连续多帧满足腕臂关节和夹爪的到位容差后才回报完成。
             seen = 0
             prev_actual = None
@@ -1692,6 +1694,7 @@ class SO101ServoBus:
                                 self._write_goals(ticks)
                                 sent = next_sent
                                 trim_steps += 1
+                                plunge_window.clear()
                                 unstable_in_tol_frames = 0
                                 stable_frames = 0
                                 seen = 0
@@ -1705,7 +1708,18 @@ class SO101ServoBus:
                     if unstable_in_tol_frames >= 8:
                         trim_done = True
                         trim_pending = False
-                seen = seen + 1 if arrived and opened and not trim_pending else 0
+                if plunge is not None and fine:
+                    # 22:01 实录中 F3 连续移动两格仍在到位容差内。末次写入后的
+                    # 冷却期不计入确认，整个确认窗每个轴的峰峰值最多一格。
+                    if not arrived or not opened or trim_pending or in_cooldown:
+                        plunge_window.clear()
+                    else:
+                        plunge_window.append(actual[:5].copy())
+                    seen = len(plunge_window)
+                    if seen >= needed and np.max(np.ptp(plunge_window, axis=0)) > quantization + 1e-8:
+                        seen = 0
+                else:
+                    seen = seen + 1 if arrived and opened and not trim_pending else 0
                 if seen >= needed:
                     self._last_settled_goal = (sent.copy(), actual[:5].copy())
                     if plunge is not None:

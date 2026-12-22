@@ -372,6 +372,23 @@ class PlungeFeedbackTest(unittest.TestCase):
         self.plunge(check_cancel=feedback)
         return self.events[-1]
 
+    def test_plunge_waits_for_elbow_motion_inside_deadband_to_stop(self):
+        # 22:01 的末四拍在关节容差内，但肘轴仍在单向运动。每拍一格也要检查整窗。
+        feedback = iter((2, 1, 0, -1, -1, -1, -1))
+        target = self.bus.ticks(self.path[-1])
+        reads = []
+
+        def creeping_elbow():
+            if reads or (self.events and self.events[-1].get("step") == self.events[0]["steps"]):
+                reads.append(next(feedback, -1))
+                self.bus.position["elbow_flex"] = target["elbow_flex"] + reads[-1]
+            return False
+
+        self.plunge(check_cancel=creeping_elbow)
+        self.assertGreater(len(reads), 4)
+        self.assertLessEqual(np.ptp(reads[-4:]), 1)
+        self.assertEqual(self.events[-1]["trim_steps"], 0)
+
     def test_plunge_stops_after_three_unanswered_trims_and_confirms_preload(self):
         done = self._plunge_with_stiction({"elbow_flex": 4})
         self.assertTrue(done["trim_plateau"])
