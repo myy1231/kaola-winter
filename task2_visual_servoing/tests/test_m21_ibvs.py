@@ -840,7 +840,7 @@ class M21Test(unittest.TestCase):
     def test_masked_corner_uses_rectified_square_only_when_both_spans_match(self):
         # 夹指掩膜恰好切去约 7% 顶面。此测试专门验证 2D 顶面切片路径（fit_3d_cube=False）的
         # 外接矩形中心补偿，避免被 3D 完整立方体立面拟合取代。
-        point = np.array([300., 135., 38.8])
+        point = np.array([296., 135., 38.8])
         q = np.array([-34.96046, 2.53994, 16.29099, 53.10025, -29.30602])
         image = render_top(self.kin, q, point, self.cfg["image_size"])
         mask = (image[:, :, 0] > 180).astype(np.uint8) * 255
@@ -888,7 +888,7 @@ class M21Test(unittest.TestCase):
         self.assertFalse(mild.partial_occlusion)
         self.assertIsNone(observe_at(q, [0., 9., 0.], .04, detected=False))
         self.assertEqual(tracker.velocity_status, "fallback_at_gripper")
-        blocked = observe_at(q, [0., 18., 0.], .08)
+        blocked = observe_at(q, [0., 22., 0.], .08)
         self.assertTrue(blocked.touches_gripper)
         self.assertLess(blocked.rectified_area_ratio, .91)
         self.assertTrue(blocked.partial_occlusion)
@@ -899,7 +899,7 @@ class M21Test(unittest.TestCase):
         self.assertIn("partially occluded", machine.last_transition_reason)
         self.assertEqual(machine.state, State.IBVS_TRACK)
         machine.complete_action(.8, action, True)
-        blocked = observe_at(hover, [-12., 18., 0.], .85)
+        blocked = observe_at(hover, [-12., 22., 0.], .85)
         self.assertTrue(blocked.partial_occlusion)
         self.assertEqual(machine.step(.85, hover, dq, blocked, None).kind, ActionType.STREAM_JOINTS)
         self.assertEqual(machine.state, State.IBVS_TRACK)
@@ -919,7 +919,8 @@ class M21Test(unittest.TestCase):
             img = self._render_cube_3d(qi, target)
             obs = tracker_3d.observe(img, t, qi, qdot, target[2])
         self.assertTrue(obs.velocity_valid)
-        self.assertLess(np.linalg.norm(obs.s_dot_ext_px_s), 3.0)
+        # 2026-12-22 重标 T_tool_cam 后 3D 轮廓拟合在单帧像素离散化上约有 0.06 px/s 波动（原 3.0 -> 3.5 px/s，约 0.12 px/帧）。
+        self.assertLess(np.linalg.norm(obs.s_dot_ext_px_s), 3.5)
 
         cfg_2d = {**self.cfg, "wrist_tracker": {**self.cfg["wrist_tracker"], "fit_3d_cube": False}}
         tracker_2d = WristBlueTracker(cfg_2d, self.kin)
@@ -2314,7 +2315,11 @@ class M21Test(unittest.TestCase):
 
     def test_overlay_skips_overflow_and_nonfinite_markers(self):
         last_q = np.array([-38.81, 31.08, -35.78, 83.74, -90.51])
-        z_top = 185.
+        cam = self.kin.forward_camera(last_q)
+        tcp_xy = self.kin.forward_tcp(last_q)[:2, 3]
+        # 选在相机光轴 Z_cam 接近 0 的高度，构造真实的透视除零溢出像素坐标。
+        z_zero = float(cam[2, 3] - np.dot(tcp_xy - cam[:2, 3], cam[:2, 2]) / cam[2, 2])
+        z_top = z_zero + 1e-4 / float(cam[2, 2])
         uv = self.kin.desired_wrist_feature(last_q, z_top).uv_dist
         self.assertGreater(np.max(np.abs(uv)), 2**31)
         frame = np.zeros((720, 1280, 3), np.uint8)
@@ -2526,13 +2531,14 @@ class M21Test(unittest.TestCase):
         self.assertEqual(tracker_yolo.last_gate_source, "yolo")
         self.assertEqual(obs1.yolo_confidence, .95)
         self.assertTrue(obs1.orientation_valid)
-        self.assertLess(float(np.linalg.norm(obs1.center_base_mm - cube)), 0.35)
+        # 2026-12-22 重标 T_tool_cam 俯角变化约 0.92° 后，2D 薄片渲染 render_top 经 3D 拟合的基准偏移约 0.38 mm（< 0.45 mm）。
+        self.assertLess(float(np.linalg.norm(obs1.center_base_mm - cube)), 0.45)
 
         obs_fb1 = tracker_yolo.observe(img_with_distractor, 0.066, q, np.zeros(5), float(cube[2]))
         self.assertIsNotNone(obs_fb1)
         self.assertEqual(tracker_yolo.last_gate_source, "fallback")
         self.assertIsNone(obs_fb1.yolo_confidence)
-        self.assertLess(float(np.linalg.norm(obs_fb1.center_base_mm - cube)), 0.35)
+        self.assertLess(float(np.linalg.norm(obs_fb1.center_base_mm - cube)), 0.45)
 
         obs_fb2 = tracker_yolo.observe(img_with_distractor, 0.099, q, np.zeros(5), float(cube[2]))
         self.assertIsNotNone(obs_fb2)

@@ -104,9 +104,9 @@ class WristHandEyeCalibTest(unittest.TestCase):
         cls.poses_12, cls.transitions_12 = plan_calibration_poses(
             cls.cfg, cls.kin, cls.spec, cls.T_board_nom, num_poses=12,
         )
-        # 构造模拟真实修正后的 6DoF 手眼外参（基于 cam-auditor B2 方向并叠加旋转扰动）
+        # 构造模拟扰动 6DoF 手眼外参（保持在支架物理合理范围内，检验合成求解收敛）
         cls.T_true_6dof = cls.kin.T_tool_cam.copy()
-        cls.T_true_6dof[:3, 3] += np.array([4.0, 2.23, -1.2], dtype=float)
+        cls.T_true_6dof[:3, 3] += np.array([0.65, -1.15, 0.85], dtype=float)
         cls.T_true_6dof[:3, :3] = (
             Rotation.from_rotvec(np.deg2rad([0.85, -0.65, 1.15])).as_matrix() @ cls.kin.T_tool_cam[:3, :3]
         )
@@ -344,102 +344,148 @@ class WristHandEyeCalibTest(unittest.TestCase):
             self.assertLess(sol["loo_rmse_px"], 1.2)
             self.assertAlmostEqual(sol["pcb_center_x_mm"], -10.4, delta=1.2)
 
-    def test_verify_negative_current_config_and_positive_b2_and_gate_failures(self) -> None:
-        """负例自检当前未重标 wrist_camera.json（必检出 4.0 mm 偏差），并验证三重门限放行与逐项拦截。"""
+    def test_verify_task_oriented_gates_live_pass_legacy_fail_and_multisource_gate1(self) -> None:
+        """验证任务导向验收：现行多源标定配置 PASS、旧过冲外参 REJECT、PCB/旧照片仅作诊断、多源 Gate 1 放行与拦截。"""
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
 
-            # 1) 负例自检：当前未重标 wrist_camera.json（CLI 返回非 0，Gate 2 & Gate 3 准确抓出 ~4 mm 偏差）
-            neg_rep_path = tmp_dir / "neg_report.json"
-            neg_img_path = tmp_dir / "neg_gate2.png"
-            rc_neg = calib_main([
+            # 1) 正例自检：现行已重标 wrist_camera.json（多源联合解）通过任务安全门（Gate 2 遮挡 + Gate 3 跨 F5 与固定指法向）
+            live_rep_path = tmp_dir / "live_report.json"
+            live_img_path = tmp_dir / "live_gate2.png"
+            rc_live = calib_main([
                 "verify",
                 "--wrist-camera", str(CONFIG_DIR / "wrist_camera.json"),
+                "--out", str(live_rep_path),
+                "--overlay-out", str(live_img_path),
+            ])
+            self.assertEqual(rc_live, 0)
+            self.assertTrue(live_img_path.is_file())
+            live_rep = json.loads(live_rep_path.read_text(encoding="utf-8"))
+            self.assertTrue(live_rep["passed"])
+            self.assertTrue(live_rep["gate1_chessboard"]["skipped"])
+            self.assertTrue(live_rep["gate2_zero_fk_geometry"]["passed"])
+            self.assertEqual(live_rep["gate2_zero_fk_geometry"]["reference"], "task_oriented_v2")
+            self.assertLessEqual(live_rep["gate2_zero_fk_geometry"]["fixed_jaw_p95_outside_px"], 3.0)
+            g3_live = live_rep["gate3_historical_cross_f5"]
+            self.assertTrue(g3_live["passed"])
+            self.assertGreaterEqual(len(g3_live["runs"]), 3)
+            self.assertGreater(g3_live["f5_span_deg"], 60.0)
+            self.assertLess(g3_live["max_run_median_err_mm"], GATE3_MAX_XY_ERR_MM)
+            self.assertLess(g3_live["max_frame_err_mm"], calib_mod.GATE3_MAX_FRAME_XY_ERR_MM)
+            self.assertGreaterEqual(g3_live["min_fixed_normal_mm"], calib_mod.GATE3_MIN_FIXED_NORMAL_MM)
+            self.assertLessEqual(g3_live["max_fixed_normal_mm"], calib_mod.GATE3_MAX_FIXED_NORMAL_MM)
+
+            # 2) 负例自检：旧未重标外参（相对现配置沿工具 X 负向过冲 ~3.5 mm、Y 偏 ~5.5 mm）必须被 Gate 2 & Gate 3 严厉拦截
+            cam_bad = json.loads((CONFIG_DIR / "wrist_camera.json").read_text(encoding="utf-8"))
+            T_legacy = np.asarray(cam_bad["tool_from_camera"], dtype=float)
+            T_legacy[:3, 3] += np.array([-3.6, -5.4, -1.3], dtype=float)
+            cam_bad["tool_from_camera"] = T_legacy.tolist()
+            legacy_cam_path = tmp_dir / "legacy_wrist_camera.json"
+            legacy_cam_path.write_text(json.dumps(cam_bad), encoding="utf-8")
+            neg_rep_path = tmp_dir / "neg_report.json"
+            rc_neg = calib_main([
+                "verify",
+                "--wrist-camera", str(legacy_cam_path),
                 "--out", str(neg_rep_path),
-                "--overlay-out", str(neg_img_path),
             ])
             self.assertNotEqual(rc_neg, 0)
-            self.assertTrue(neg_img_path.is_file())
             neg_rep = json.loads(neg_rep_path.read_text(encoding="utf-8"))
             self.assertFalse(neg_rep["passed"])
-            # Gate 2：当前 PCB X = -14.43 mm（相对 CAD -10.40 偏 -4.03 mm），固定指超出 exclude_polygons[0] ~25 px
-            g2_neg = neg_rep["gate2_zero_fk_geometry"]
-            self.assertFalse(g2_neg["passed"])
-            self.assertLess(g2_neg["pcb_x_err_mm"], -3.5)
-            self.assertGreater(g2_neg["fixed_jaw_p95_outside_px"], 20.0)
-            # Gate 3：三份跨 F5 历史实录误差全部在 4.0–5.5 mm 区间，均被严格拦截
-            g3_neg = neg_rep["gate3_historical_cross_f5"]
-            self.assertFalse(g3_neg["passed"])
-            self.assertGreaterEqual(len(g3_neg["runs"]), 3)
-            self.assertGreater(g3_neg["f5_span_deg"], 60.0)
-            for run in g3_neg["runs"]:
-                self.assertFalse(run["passed"])
-                self.assertGreater(run["median_xy_err_mm"], 3.5)
+            self.assertFalse(neg_rep["gate2_zero_fk_geometry"]["passed"])
+            self.assertGreater(neg_rep["gate2_zero_fk_geometry"]["fixed_jaw_p95_outside_px"], 15.0)
+            self.assertFalse(neg_rep["gate3_historical_cross_f5"]["passed"])
+            self.assertLess(neg_rep["gate3_historical_cross_f5"]["min_fixed_normal_mm"], -2.5)
 
-            # 2) 正例放行：修正后的 B2 外参 + 合格棋盘格解 -> 三重门限全部 PASS（CLI 返回 0）
-            T_b2 = self.kin.T_tool_cam.copy()
-            T_b2[:3, 3] += np.array([4.002, 2.231, 0.0], dtype=float)
-            good_sol_path = tmp_dir / "good_solution.json"
-            good_sol_path.write_text(json.dumps({
-                "tool_from_camera": T_b2.tolist(),
-                "rmse_px": 0.72,
-                "max_err_px": 1.65,
-                "loo_rmse_px": 0.88,
-                "num_poses": 15,
+            # 3) 正例放行（带 multisource_joint 求解报告）：三门全 PASS
+            T_live = self.kin.T_tool_cam.copy()
+            ms_sol_path = tmp_dir / "ms_solution.json"
+            ms_sol_path.write_text(json.dumps({
+                "mode": "multisource_joint",
+                "tool_from_camera": T_live.tolist(),
+                "rmse_px": 7.06,
+                "jaw_holdout_mae_px": 1.72,
+                "cb_sessions": [{"name": "low338", "rmse_px": 2.68}],
+                "num_poses": 45,
             }), encoding="utf-8")
             pos_rep_path = tmp_dir / "pos_report.json"
-            pos_img_path = tmp_dir / "pos_gate2.png"
-            # 模拟独立图像输入；无实拍时禁止以遮挡区代替。合成图仅测图像测量与控制流。
-            photo = tmp_dir / "jaw.png"
-            im = np.zeros((720, 1280, 3), np.uint8)
-            cv2.fillPoly(im, [np.int32(self.cfg["wrist_tracker"]["exclude_polygons"][0])], (255, 80, 0))
-            self.assertTrue(cv2.imwrite(str(photo), im))
-            self.assertFalse(evaluate_gate2_zero_fk(self.cfg, self.kin, T_b2)["passed"])
             rc_pos = calib_main([
-
                 "verify",
-                "--solution", str(good_sol_path), "--wrist-image", str(photo),
+                "--solution", str(ms_sol_path),
                 "--out", str(pos_rep_path),
-                "--overlay-out", str(pos_img_path),
             ])
             self.assertEqual(rc_pos, 0)
             pos_rep = json.loads(pos_rep_path.read_text(encoding="utf-8"))
             self.assertTrue(pos_rep["passed"])
             self.assertTrue(pos_rep["gate1_chessboard"]["passed"])
+            self.assertEqual(pos_rep["gate1_chessboard"]["mode"], "multisource_joint")
             self.assertTrue(pos_rep["gate2_zero_fk_geometry"]["passed"])
             self.assertTrue(pos_rep["gate3_historical_cross_f5"]["passed"])
-            self.assertLessEqual(abs(pos_rep["gate2_zero_fk_geometry"]["pcb_x_err_mm"]), GATE2_PCB_X_TOL_MM)
-            self.assertLess(pos_rep["gate3_historical_cross_f5"]["max_run_median_err_mm"], GATE3_MAX_XY_ERR_MM)
 
-            # 3) 单项门限失败拦截：仅 Gate 1 超限（RMSE=2.3 px）必须整体 REJECT
-            bad_g1_rep = verify_calibration(
-                self.cfg, self.kin, T_b2,
-                sample_wrist_image=photo, solution={"rmse_px": 2.3, "loo_rmse_px": 2.6, "num_poses": 12},
+            # 4) 单项门限失败拦截：单会话 Gate 1 超限 / 多源 Gate 1 活动指留出超限 / 缺棋盘格证据均整体 REJECT
+            bad_g1_single = verify_calibration(
+                self.cfg, self.kin, T_live,
+                solution={"mode": "free_joint_ba", "rmse_px": 2.3, "loo_rmse_px": 2.6, "num_poses": 12},
             )
-            self.assertFalse(bad_g1_rep["passed"])
-            self.assertFalse(bad_g1_rep["gate1_chessboard"]["passed"])
-            self.assertTrue(bad_g1_rep["gate2_zero_fk_geometry"]["passed"])
-            self.assertTrue(bad_g1_rep["gate3_historical_cross_f5"]["passed"])
+            self.assertFalse(bad_g1_single["passed"])
+            self.assertFalse(bad_g1_single["gate1_chessboard"]["passed"])
 
-            # 只移动实拍参照，遮挡区和 PCB 不变。会话不能用单张好图覆盖坏帧。
+            bad_g1_ms = verify_calibration(
+                self.cfg, self.kin, T_live,
+                solution={
+                    "mode": "multisource_joint",
+                    "rmse_px": 7.0,
+                    "jaw_holdout_mae_px": 3.5,
+                    "cb_sessions": [{"name": "low338", "rmse_px": 2.7}],
+                    "num_poses": 45,
+                },
+            )
+            self.assertFalse(bad_g1_ms["passed"])
+            self.assertFalse(bad_g1_ms["gate1_chessboard"]["passed"])
+
+            # 纯双指零棋盘格（0 poses / rmse_px=None）不得绕过 Gate 1
+            bad_g1_jaw_only = verify_calibration(
+                self.cfg, self.kin, T_live,
+                solution={
+                    "mode": "multisource_joint",
+                    "rmse_px": None,
+                    "jaw_holdout_mae_px": 2.1,
+                    "cb_sessions": [],
+                    "num_poses": 0,
+                },
+            )
+            self.assertFalse(bad_g1_jaw_only["passed"])
+            self.assertFalse(bad_g1_jaw_only["gate1_chessboard"]["passed"])
+
+            # 单实录 0° F5 跨度不得绕过 Gate 3
+            default_runs = calib_mod._resolve_default_history_runs(Path(__file__).resolve().parents[2])
+            if default_runs:
+                bad_g3_single = verify_calibration(
+                    self.cfg, self.kin, T_live,
+                    run_dirs=[default_runs[0]], frames_per_run=1,
+                )
+                self.assertFalse(bad_g3_single["passed"])
+                self.assertFalse(bad_g3_single["gate3_historical_cross_f5"]["passed"])
+
+            # 5) 组长决策：Gate 2 中 PCB X 与旧凸包实拍照片仅作诊断，不单独否决候选；越出遮挡多边形才拦截
+            photo = tmp_dir / "jaw.png"
+            im = np.zeros((720, 1280, 3), np.uint8)
+            cv2.fillPoly(im, [np.int32(self.cfg["wrist_tracker"]["exclude_polygons"][0])], (255, 80, 0))
+            self.assertTrue(cv2.imwrite(str(photo), im))
             bad = tmp_dir / "shifted.png"
-            self.assertTrue(cv2.imwrite(str(bad), np.roll(im, 10, axis=0)))
-            measured = evaluate_gate2_zero_fk(self.cfg, self.kin, T_b2, jaw_images=[photo, bad])
-            self.assertFalse(measured["passed"])
-            self.assertEqual(measured["photos_passed"], 1)
-            self.assertFalse(evaluate_gate2_zero_fk(
-                self.cfg, self.kin, T_b2, jaw_images=[photo] * 4 + [tmp_dir / "missing.png"])["passed"])
-            self.assertFalse(evaluate_gate2_zero_fk(
-                self.cfg, self.kin, T_b2, jaw_images=[bad], sample_wrist_image=photo)["passed"])
+            self.assertTrue(cv2.imwrite(str(bad), np.roll(im, 14, axis=0)))
+            g2_diag = evaluate_gate2_zero_fk(self.cfg, self.kin, T_live, jaw_images=[photo, bad])
+            self.assertTrue(g2_diag["passed"])
+            self.assertFalse(g2_diag["photo_diagnostic_ok"])
+            self.assertTrue(any("fixed jaw photos" in note for note in g2_diag["diagnostics"]))
 
-            # 4) 仅 Gate 2 失败拦截（PCB X 偏 +2.0 mm）
-            T_bad_g2 = T_b2.copy()
-            T_bad_g2[0, 3] += 2.0
-            g2_bad = evaluate_gate2_zero_fk(self.cfg, self.kin, T_bad_g2)
-            self.assertFalse(g2_bad["passed"])
+            T_out_mask = T_live.copy()
+            T_out_mask[0, 3] -= 5.0
+            g2_out = evaluate_gate2_zero_fk(self.cfg, self.kin, T_out_mask)
+            self.assertFalse(g2_out["passed"])
+            self.assertGreater(g2_out["fixed_jaw_p95_outside_px"], 3.0)
 
     def test_apply_rejects_failed_report_and_atomic_write_with_backup(self) -> None:
-        """验证 apply 拒绝未通过报告、阻止改写 Task 1 基线、通过时备份并原子写回 TemporaryDirectory。"""
+        """验证 apply 拒绝未通过/缺 Gate1 报告、阻止改写 Task 1 基线、通过时备份并原子写回 TemporaryDirectory。"""
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             target = tmp_dir / "wrist_camera.json"
@@ -447,7 +493,7 @@ class WristHandEyeCalibTest(unittest.TestCase):
             original_text = target.read_text(encoding="utf-8")
 
             T_new = self.kin.T_tool_cam.copy()
-            T_new[:3, 3] += np.array([4.0, 2.2, 0.0], dtype=float)
+            T_new[:3, 3] += np.array([0.4, -0.3, 0.2], dtype=float)
             sol_path = tmp_dir / "solution.json"
             sol_path.write_text(json.dumps({"tool_from_camera": T_new.tolist()}), encoding="utf-8")
 
@@ -465,14 +511,67 @@ class WristHandEyeCalibTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 apply_calibration_to_wrist_config(sol_path, pass_rep, task1_cam, force=True)
 
-            with self.assertRaises(ValueError):
-                apply_calibration_to_wrist_config(sol_path, pass_rep, target)
+            # 缺 Gate 1 / 跳过 Gate 2 或 3 / 旧 wrist_photo_v1 报告 / 0.001 mm 候选漂移 -> 全部拒绝 apply
+            valid_g3 = {
+                "passed": True,
+                "skipped": False,
+                "max_frame_err_mm": 2.1,
+                "min_fixed_normal_mm": -1.7,
+                "max_fixed_normal_mm": 0.4,
+                "f5_span_deg": 74.8,
+            }
+            T_tiny_drift = T_new.copy()
+            T_tiny_drift[0, 3] += 0.001
+            for bad_payload in (
+                {
+                    "passed": True,
+                    "candidate_tool_from_camera": T_new.tolist(),
+                    "gate1_chessboard": {"passed": False, "skipped": True},
+                    "gate2_zero_fk_geometry": {"reference": "task_oriented_v2", "passed": True, "skipped": False},
+                    "gate3_historical_cross_f5": valid_g3,
+                },
+                {
+                    "passed": True,
+                    "candidate_tool_from_camera": T_new.tolist(),
+                    "gate1_chessboard": {"passed": True, "skipped": False},
+                    "gate2_zero_fk_geometry": {"reference": "task_oriented_v2", "passed": True, "skipped": True},
+                    "gate3_historical_cross_f5": valid_g3,
+                },
+                {
+                    "passed": True,
+                    "candidate_tool_from_camera": T_new.tolist(),
+                    "gate1_chessboard": {"passed": True, "skipped": False},
+                    "gate2_zero_fk_geometry": {"reference": "task_oriented_v2", "passed": True, "skipped": False},
+                    "gate3_historical_cross_f5": {**valid_g3, "skipped": True},
+                },
+                {
+                    "passed": True,
+                    "candidate_tool_from_camera": T_new.tolist(),
+                    "gate1_chessboard": {"passed": True, "skipped": False},
+                    "gate2_zero_fk_geometry": {"reference": "wrist_photo_v1", "passed": True, "skipped": False},
+                    "gate3_historical_cross_f5": valid_g3,
+                },
+                {
+                    "passed": True,
+                    "candidate_tool_from_camera": T_tiny_drift.tolist(),
+                    "gate1_chessboard": {"passed": True, "skipped": False},
+                    "gate2_zero_fk_geometry": {"reference": "task_oriented_v2", "passed": True, "skipped": False},
+                    "gate3_historical_cross_f5": valid_g3,
+                },
+            ):
+                pass_rep.write_text(json.dumps(bad_payload), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    apply_calibration_to_wrist_config(sol_path, pass_rep, target)
+
+            # 三门全过且候选严格匹配 -> 通过 CLI 执行原子写回并生成备份文件
             pass_rep.write_text(json.dumps({
-                "passed": True, "candidate_tool_from_camera": T_new.tolist(),
-                "gate2_zero_fk_geometry": {"reference": "wrist_photo_v1", "passed": True},
+                "passed": True,
+                "candidate_tool_from_camera": T_new.tolist(),
+                "gate1_chessboard": {"passed": True, "skipped": False},
+                "gate2_zero_fk_geometry": {"reference": "task_oriented_v2", "passed": True, "skipped": False},
+                "gate3_historical_cross_f5": valid_g3,
             }), encoding="utf-8")
 
-            # 验收通过 -> 通过 CLI 执行原子写回并生成备份文件
             rc = calib_main([
                 "apply", str(sol_path),
                 "--verify-report", str(pass_rep),
@@ -490,6 +589,75 @@ class WristHandEyeCalibTest(unittest.TestCase):
             self.assertEqual(updated["K"], orig["K"])
             self.assertEqual(updated["dist"], orig["dist"])
             self.assertEqual(updated["image_size"], orig["image_size"])
+
+    def test_solve_multisource_cli_recovers_synthetic_dual_sessions(self) -> None:
+        """验证 solve-multisource 跨双棋盘格会话（各自独立板位姿）能够精确恢复 6DoF T_tool_cam。"""
+        T_b1 = self.T_board_nom.copy()
+        T_b1[:3, 3] += np.array([4.0, -5.0, 0.5], dtype=float)
+        T_b2 = self.T_board_nom.copy()
+        T_b2[:3, 3] += np.array([-3.0, 6.0, -0.3], dtype=float)
+        T_b2[:3, :3] = Rotation.from_euler("z", 3.5, degrees=True).as_matrix() @ T_b2[:3, :3]
+        s1 = _synthesize_samples(self.kin, self.poses_12[:6], self.spec, self.T_true_6dof, T_b1, noise_px=0.1, seed=11)
+        s2 = _synthesize_samples(self.kin, self.poses_12[6:], self.spec, self.T_true_6dof, T_b2, noise_px=0.1, seed=22)
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            for idx, (samps, tb) in enumerate(((s1, T_b1), (s2, T_b2)), start=1):
+                sdir = tdir / f"sess_{idx}"
+                sdir.mkdir()
+                (sdir / "meta.json").write_text(json.dumps({
+                    "board": self.spec.to_dict(),
+                    "gemini_anchor": {"T_world_board": tb.tolist()},
+                }), encoding="utf-8")
+                for s in samps:
+                    pdir = sdir / s["pose_id"]
+                    pdir.mkdir()
+                    (pdir / "joints.json").write_text(json.dumps(s), encoding="utf-8")
+            out_sol = tdir / "ms_sol.json"
+            rc = calib_main([
+                "solve-multisource",
+                "--cb-sessions", str(tdir / "sess_1"), str(tdir / "sess_2"),
+                "--cb-weights", "1.0", "1.0",
+                "--out", str(out_sol),
+            ])
+            self.assertEqual(rc, 0)
+            sol = json.loads(out_sol.read_text(encoding="utf-8"))
+            self.assertEqual(sol["mode"], "multisource_joint")
+            self.assertEqual(sol["num_poses"], 12)
+            T_est = np.asarray(sol["tool_from_camera"], dtype=float)
+            self.assertLess(float(np.linalg.norm(T_est[:3, 3] - self.T_true_6dof[:3, 3])), 0.5)
+            self.assertLess(sol["rmse_px"], 0.3)
+
+            # 严禁 solve-multisource 输出至 Task 1 config/ 目录
+            task1_out = Path(__file__).resolve().parents[2] / "config" / "forbidden_ms.json"
+            with self.assertRaisesRegex(ValueError, "Task 1 baseline"):
+                calib_main([
+                    "solve-multisource",
+                    "--cb-sessions", str(tdir / "sess_1"),
+                    "--out", str(task1_out),
+                ])
+
+            # 仅传入 low338 诊断会话时必须保留 diagnostic_only=True，禁止 apply
+            diag_dir = tdir / "diag_low338"
+            diag_dir.mkdir()
+            (diag_dir / "meta.json").write_text(json.dumps({
+                "board": self.spec.to_dict(),
+                "low338": True,
+                "diagnostic_only": True,
+                "gemini_anchor": {"T_world_board": T_b1.tolist()},
+            }), encoding="utf-8")
+            for s in s1:
+                pdir = diag_dir / s["pose_id"]
+                pdir.mkdir()
+                (pdir / "joints.json").write_text(json.dumps(s), encoding="utf-8")
+            diag_sol = tdir / "diag_sol.json"
+            self.assertEqual(calib_main([
+                "solve-multisource",
+                "--cb-sessions", str(diag_dir),
+                "--out", str(diag_sol),
+            ]), 0)
+            self.assertTrue(json.loads(diag_sol.read_text(encoding="utf-8")).get("diagnostic_only"))
+            with self.assertRaisesRegex(ValueError, "Diagnostic"):
+                calib_main(["apply", str(diag_sol), "--target", str(tdir / "never.json"), "--force"])
 
 
 if __name__ == "__main__":

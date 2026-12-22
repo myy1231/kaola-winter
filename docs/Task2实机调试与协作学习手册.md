@@ -4,6 +4,8 @@
 > **编写原则**：与即将开展的真机调试、参数微调、异常排障强相关的内容**结合当前代码逐层讲透**；纯数学推导和外围理论**只讲工程直觉并附优质外部链接**。  
 > **适用代码基线**：独立目录 [task2_visual_servoing/](../task2_visual_servoing/)（不改动 Task 1 的 `src/` 与 `config/local.json`）及 2026-12-11 重固机位封板标定 [gemini305_calibration.json](../task2_visual_servoing/config/gemini305_calibration.json)。
 >
+> **12 月 22 日多源手眼重标落地（离线全过，待受监护实测）**　已完成[多源联合手眼重标与任务导向验收升级](Task2视觉伺服与深度感知规划.md#handeye-multisource-apply)（`solve-multisource` 融合 16:46 零 FK 双指原始网格 + 高/低位 45 姿棋盘，不强制 PCB X；`verify` 升级为 `task_oriented_v2`，8 组跨 `F5` `74.8°` 蓝块最大中位 `1.99 mm`、最大单帧 `2.13 mm`、固定指法向 `[-1.79, +0.38] mm`，PCB X 与旧凸包照片降为诊断），三门全过并已原子写回 Task 2 `wrist_camera.json`（`t=[-10.530, 70.016, -95.992] mm`，旧配置已备份，Task 1 与 `task2.json` 护栏不变）。离线 378/378 单测、两种 `--dry-run`、IBVS `4/4`、P2 近中区 `48/48` 及 6 组实录对抗回放 `6/6` 零碰块全通，并经 1 轮 Codex（`gpt-6.3-astra high`）独立审查修复边界漏洞。保持 `pre_tilt_wrist_recheck=false` 与 `2.5 mm` 双机门卫，可按 `check → pick --track-only → pick --pick-only` 顺序进入受监护实测。
+>
 > **12 月 22 日新合入（仅离线通过）**　已合入[两段式高空预调角直插（变体 2）、F6 速度停稳防空抓与抬升后视觉复核](#pre-tilt-plunge-v2)：默认 `plunge_mode="pre_tilt_guarded"`（高空 `z_top+25 mm` 预调至最小可行俯角、`preferred_fixed_gap_mm=5.5 mm`，保留 `_PlungeFeedback` 轻守卫，`pre_tilt_wrist_recheck=false`）；闭爪 `close_gripper_and_verify` 要求抵达 `goal_tick` 且指爪速度停稳（`|Δtick| ≤ 1`）后连续确认并驻留 `0.15 s`，消除空抓 PWM 假阳性；抬升后（含 `--pick-only`）自动切回 Gemini 同步 RGB-D 做 3 帧离桌与姿态复核（约增 `1.8–2 s`），未通过则保力矩冻结原地中止。
 >
 > **12 月 22 日 [组长决策 · 手眼验收](Task2视觉伺服与深度感知规划.md#handeye-task-criteria)**　PCB 中心 X 和固定指投影吻合率只作辅助诊断。程序仍执行原三门，暂停写回及实抓，实际夹指余量与双机保护不变。
@@ -36,7 +38,7 @@
 
 - [第 0 章：全局地图与四步渐进式真机开跑](#第-0-章全局地图与四步渐进式真机开跑)
   - [两段式预调角直插（变体 2）、F6 停稳防空抓与抬升视觉复核](#pre-tilt-plunge-v2)
-  - [手眼验收决策、实录对照与程序现状](Task2视觉伺服与深度感知规划.md#handeye-task-criteria)
+  - [多源手眼重标落地与任务导向验收](Task2视觉伺服与深度感知规划.md#handeye-multisource-apply) · [手眼验收决策与四组对照](Task2视觉伺服与深度感知规划.md#handeye-task-criteria)
   - [低位 338 交接](Task2低位手眼补采交接.md) · [小棋盘](low338-10mm-A4.pdf) · [补采结果](Task2视觉伺服与深度感知规划.md#low338-combined) · [独立复核](Task2视觉伺服与深度感知规划.md#low338-review) · [双指实测](Task2视觉伺服与深度感知规划.md#jaw-opening)
   - [多姿态腕部手眼重标、固定指实拍验收与双机 2.5 mm 门卫](#wrist-calib-3dfit)
   - [12 月 21 日现场停机、肩轴下压限幅、越界终止与复测边界](#field-1221) · [静止入爪与离桌核对](#static-entry)
@@ -101,9 +103,28 @@ flowchart TD
 
 <a id="wrist-calib-3dfit"></a>
 
-**多姿态腕部手眼重标与双机 2.5 mm 门卫（2026-12-21）**　在未完成腕部多姿手眼重标前，现行 `wrist_camera.json` 仍存在约 `4.0 mm` 工具系 X 过冲，进入 `FINAL_GRASP` 时会被新增的双相机一致性硬门卫（`state_machine.max_dual_camera_xy_diff_mm=2.5`）直接 `ABORT` 拦截，严禁跳过该门卫盲插。
+**多姿态/多源腕部手眼重标与双机 2.5 mm 门卫（2026-12-22 已更新写回）**　Task 2 `wrist_camera.json` 已于 12 月 22 日通过[多源联合标定与任务导向验收](Task2视觉伺服与深度感知规划.md#handeye-multisource-apply)（`solve-multisource` 融合零 FK 双指原始网格与高/低位棋盘格）完成原子写回，8 组跨 `F5` 实录中位 `0.31–1.99 mm`、最大单帧 `2.13 mm`、固定指法向 `[-1.79, +0.38] mm`。继续保留 `state_machine.max_dual_camera_xy_diff_mm=2.5` 硬门卫与 `pre_tilt_wrist_recheck=false`，严禁跳过门卫盲插。
 
-- **[验收判读](Task2视觉伺服与深度感知规划.md#handeye-task-criteria)**　先分清脚本拒绝的原因。单独报告 PCB 中心和固定指投影偏差，按独立低位及跨腕角定位、固定指方向偏差与碰块回放评估候选。原 Gate 2 仍会拦截常规写回，不能据此跳过其他验收或执行强制写回。继续检查夹指真实余量、净空、遮挡掩膜及双机一致性。B2 仅用于离线对照。
+- **多源求解与新验收命令（`task_oriented_v2`）**：
+  ```bash
+  # 1. 多源联合求解（零 FK 双指原始网格 + 多轮高/低位棋盘格，不强制 PCB X）
+  PYTHONPATH=. OPENBLAS_NUM_THREADS=1 .venv-arm/bin/python task2_visual_servoing/scripts/calibrate_wrist_handeye.py solve-multisource \
+    --jaw-dir outputs/wrist-handeye-calib/jaw-review-20261222/opening-20261222-164634 \
+    --jaw-weight 2.0 \
+    --cb-sessions outputs/wrist-handeye-calib/session-20261221-214839 \
+                  outputs/wrist-handeye-calib/session-20261221-215350 \
+                  outputs/wrist-handeye-calib/low338-combined-20261222-162551 \
+    --cb-weights 0.6 0.6 1.0 \
+    --out outputs/wrist-handeye-calib/multisource-20261222/solution.json
+
+  # 2. 任务导向验收（Gate 1 零 FK 留出 + 棋盘完备 / Gate 2 遮挡安全 + PCB与照片诊断 / Gate 3 8 组跨 F5 与固定指法向）
+  PYTHONPATH=. OPENBLAS_NUM_THREADS=1 .venv-arm/bin/python task2_visual_servoing/scripts/calibrate_wrist_handeye.py verify \
+    --solution outputs/wrist-handeye-calib/multisource-20261222/solution.json
+  # 直接体检当前生效配置（仅跑任务安全门 Gate 2 + Gate 3）：
+  PYTHONPATH=. OPENBLAS_NUM_THREADS=1 .venv-arm/bin/python task2_visual_servoing/scripts/calibrate_wrist_handeye.py verify \
+    --wrist-camera task2_visual_servoing/config/wrist_camera.json
+  ```
+- **[历史验收判读](Task2视觉伺服与深度感知规划.md#handeye-task-criteria)**　PCB 中心 X 和旧凸包固定指照片通过率现已降级为辅助诊断输出，不再单独否决候选；单源 `low338` 仍标记 `diagnostic_only=True` 禁止 `apply`。继续保留夹指真实余量、净空、遮挡掩膜及双机 2.5 mm 一致性保护。
 - **low338 专项采集**　路线需 10 mm 小格、空爪全开且已在 Home。先离线预览、再单独检查 Gemini 板位，经组长现场确认后启动受监护采集。补拍第 13–15 姿已在高位转腕后完成，合并数据仅用于诊断求解。35 mm 为当次进程临时值，默认仍为 43.6 mm。保留第 13 姿，不采用低位自由解或两参数修正。[采集交接](Task2低位手眼补采交接.md) · [补采结果](Task2视觉伺服与深度感知规划.md#low338-combined)
 - **[原始网格对照](Task2视觉伺服与深度感知规划.md#jaw-opening)**　截取碰撞凸包顶点会遗漏固定指局部轮廓。原 Gate 2 保留，单看轮廓贴合不足以放行。四档实测回到 2146 tick，外置仅四个停留点有合格记录。此次授权已完成。
 - **[实拍 Gate 2](Task2视觉伺服与深度感知规划.md#jaw-photo)**　保留会话及每姿 wrist.png，查看报告 photos 逐帧结果和最差帧叠加图。绿色为实拍，黄色为候选，白色仅为遮挡范围。原报告不得用于写回。两轮整体仍拒绝。

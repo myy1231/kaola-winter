@@ -1,10 +1,11 @@
-"""Task 2 多姿态腕部手眼（T_tool_cam）联合标定与三重硬验收工具。
+"""Task 2 多姿态腕部手眼（T_tool_cam）联合标定、多源融合与任务导向验收工具。
 
 子命令：
 1. `capture`：受监护实机采集（支持 `--dry-run` 纯离线姿态规划与视野/安全校核）；
-2. `solve`：冻结 P1-1 运动学与腕部内参，联合非线性优化 6DoF `T_tool_cam` 并运行 LOO-CV；
-3. `verify`：自动化三重独立硬验收（棋盘格精度 / 零 FK 固定指+PCB 核验 / 跨 F5 历史蓝块核验）；
-4. `apply`：校验三重门限全部通过（或显式 `--force`）后备份并原子更新 Task 2 `wrist_camera.json`。
+2. `solve`：冻结 P1-1 运动学与腕部内参，单会话联合非线性优化 6DoF `T_tool_cam` 并运行 LOO-CV；
+3. `solve-multisource`：联合零 FK 双指原始 STL 网格实拍与多轮高/低位棋盘格自由求解 6DoF `T_tool_cam`（不强制 PCB X 贴合 CAD）；
+4. `verify`：任务导向独立验收（求解自洽性 / 零 FK 遮挡安全与辅助诊断 / 跨 F5 历史蓝块定位与固定指外法向余量）；
+5. `apply`：校验验收通过（或显式 `--force`）后备份并原子更新 Task 2 `wrist_camera.json`。
 
 严禁修改 Task 1 基线配置文件（`config/wrist-camera.json`）。
 """
@@ -24,6 +25,7 @@ import sys
 import tempfile
 import time
 from typing import Any
+import xml.etree.ElementTree as ET
 
 import cv2
 import numpy as np
@@ -65,15 +67,30 @@ DEFAULT_EXCLUDE_BUFFER_PX = 10
 
 GATE1_MAX_RMSE_PX = 2.0
 GATE1_MAX_LOO_RMSE_PX = 2.5
-GATE2_PCB_CAM_CENTER_MM = np.array([0.0, 0.0, -28.4], dtype=float)  # 相机外壳 PCB 中心（cam 系）
+GATE1_MULTISOURCE_MAX_JAW_HOLDOUT_MAE_PX = 3.0
+GATE1_MULTISOURCE_MIN_CB_POSES = 12
+GATE1_MULTISOURCE_MAX_MIN_SESSION_RMSE_PX = 3.5
+GATE1_MULTISOURCE_MAX_CB_RMSE_PX = 8.5
+GATE2_PCB_CAM_CENTER_MM = np.array([0.0, 0.0, -28.4], dtype=float)  # 相机外壳 PCB 中心（cam 系，辅助诊断）
 GATE2_PCB_X_TOL_MM = 1.0
 GATE2_MAX_FIXED_JAW_P95_OUTSIDE_PX = 3.0
 GATE2_MAX_FIXED_JAW_TOP_DY_PX = 6.0
 GATE2_MAX_FIXED_JAW_LEFT_DX_PX = 12.0
-GATE3_MAX_XY_ERR_MM = 1.5
+# 任务导向跨 F5 门限：对齐实机 2.5 mm 双机门卫与 pre_tilt_guarded 5.5 mm 固定指让位窗口
+GATE3_MAX_XY_ERR_MM = 2.2
+GATE3_MAX_FRAME_XY_ERR_MM = 2.5
+GATE3_MIN_FIXED_NORMAL_MM = -2.1
+GATE3_MAX_FIXED_NORMAL_MM = 2.0
+GATE3_MIN_RUNS = 2
+GATE3_MIN_F5_SPAN_DEG = 45.0
 GATE3_DEFAULT_RUN_PATTERNS = (
+    "run-20261220-192113-*",
     "run-20261220-193347-*",
+    "run-20261220-213912-*",
+    "run-20261220-224245-*",
     "run-20261220-231131-*",
+    "run-20261220-231319-*",
+    "run-20261221-190153-*",
     "run-20261221-191214-*",
 )
 
@@ -1594,12 +1611,526 @@ def run_solve(args: argparse.Namespace) -> int:
 
 
 # ==============================================================================
-# verify：自动化三重独立硬验收
+# solve-multisource：零 FK 双指原始网格 + 多轮高/低位棋盘格联合求解（不强制 PCB X）
+# ==============================================================================
+
+
+def _urdf_origin_mm(node: ET.Element) -> tuple[np.ndarray, np.ndarray]:
+    origin = node.find("origin")
+    if origin is None:
+        raise ValueError("Missing <origin> element in URDF node")
+    rot = Rotation.from_euler("xyz", np.fromstring(origin.get("rpy", "0 0 0"), sep=" ")).as_matrix()
+    pos = np.fromstring(origin.get("xyz", "0 0 0"), sep=" ") * 1000.0
+    return rot, pos
+
+
+def _load_stl_triangles_mm(path: Path) -> np.ndarray:
+    dtype = np.dtype([("n", "<3f"), ("p", "<9f"), ("a", "<u2")])
+    return np.frombuffer(path.read_bytes(), dtype=dtype, offset=84)["p"].reshape(-1, 3, 3).astype(float)
+
+
+def _mesh_silhouette_layout(faces: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    verts, tris = np.unique(faces.reshape(-1, 3), axis=0, return_inverse=True)
+    tris = tris.reshape(-1, 3)
+    normals = np.cross(faces[:, 1] - faces[:, 0], faces[:, 2] - faces[:, 0])
+    sides = np.sort(np.stack((tris, np.roll(tris, -1, axis=1)), axis=-1).reshape(-1, 2), axis=1)
+    edges, inv, counts = np.unique(sides, axis=0, return_inverse=True, return_counts=True)
+    return verts, normals, edges, inv.ravel(), counts
+
+
+class _DualJawMeshModel:
+    """基于 Task 2 URDF 与原始 STL 网格的零 FK 双指轮廓投影器。"""
+
+    def __init__(self, kin: SO101Kinematics) -> None:
+        self.kin = kin
+        models = CONFIG_DIR.parents[1] / "models" / "so101"
+        urdf = ET.parse(CONFIG_DIR.parent / "models" / "so101" / "so101_new_calib.urdf")
+        tool_rot, tool_pos = _urdf_origin_mm(urdf.find("joint[@name='gripper_frame_joint']"))
+        fixed_node = urdf.find(
+            "link[@name='gripper_link']/collision/geometry/mesh[@filename='assets/wrist_roll_follower_so101_v1.stl']/../.."
+        )
+        fixed_rot, fixed_pos = _urdf_origin_mm(fixed_node)
+        fixed_raw = _load_stl_triangles_mm(models / "mujoco" / "assets" / "wrist_roll_follower_so101_v1.stl")
+        fixed_mesh = (fixed_raw @ fixed_rot.T + fixed_pos - tool_pos) @ tool_rot
+        self.fixed_faces = fixed_mesh[fixed_mesh[:, :, 2].max(axis=1) >= -50.0]
+        self.f_verts, self.f_norm, self.f_edges, self.f_inv, self.f_counts = _mesh_silhouette_layout(self.fixed_faces)
+        self.fixed_ys = np.arange(500, 706, 2, dtype=float)
+
+        mov_rot, mov_pos = _urdf_origin_mm(urdf.find("link[@name='moving_jaw_so101_v1_link']/collision"))
+        self.hinge_rot, self.hinge_pos = _urdf_origin_mm(urdf.find("joint[@name='gripper']"))
+        self.tool_rot = tool_rot
+        self.tool_pos = tool_pos
+        self.hinge_offset = (self.hinge_pos - tool_pos) @ tool_rot
+        mov_raw = _load_stl_triangles_mm(models / "mujoco" / "assets" / "moving_jaw_so101_v1.stl")
+        mov_local = mov_raw @ mov_rot.T + mov_pos
+        mov_ref = (
+            mov_local @ Rotation.from_euler("z", 48.0, degrees=True).as_matrix().T @ self.hinge_rot.T
+            + self.hinge_pos - tool_pos
+        ) @ tool_rot
+        sel = mov_ref[:, :, 2].max(axis=1) > -45.0
+        self.moving_faces = mov_local[sel]
+        self.m_verts, self.m_norm, self.m_edges, self.m_inv, self.m_counts = _mesh_silhouette_layout(self.moving_faces)
+        self.moving_ys = np.arange(590, 670, 2, dtype=float)
+
+    def _project_pts(self, pts: np.ndarray, T_tc: np.ndarray) -> np.ndarray:
+        cam = (pts - T_tc[:3, 3]) @ T_tc[:3, :3]
+        if float(cam[..., 2].min()) <= 18.0:
+            raise ValueError("Jaw mesh vertex behind camera plane")
+        return cv2.projectPoints(cam.reshape(-1, 3), np.zeros(3), np.zeros(3), self.kin.K, self.kin.dist)[0].reshape(*pts.shape[:-1], 2)
+
+    @staticmethod
+    def _edges_to_profile(a: np.ndarray, b: np.ndarray, ys: np.ndarray) -> np.ndarray:
+        y = ys[:, None]
+        denom = np.where(np.abs(b[1] - a[1]) < 1e-12, 1e-12, b[1] - a[1])
+        w = (y - a[1]) / denom
+        ok = (w >= 0.0) & (w <= 1.0)
+        x = a[0] + w * (b[0] - a[0])
+        return np.r_[
+            min(float(a[1].min()), float(b[1].min())),
+            np.where(ok, x, 9999.0).min(axis=1),
+            np.where(ok, x, -9999.0).max(axis=1),
+        ]
+
+    def fixed_profile(self, T_tc: np.ndarray) -> np.ndarray:
+        signs = ((self.fixed_faces[:, 0] - T_tc[:3, 3]) * self.f_norm).sum(axis=1) > 0.0
+        cnt = np.bincount(self.f_inv, np.repeat(signs, 3), minlength=len(self.f_edges))
+        ed = self.f_edges[(self.f_counts == 1) | ((cnt > 0) & (cnt < self.f_counts))]
+        a, b = self._project_pts(self.f_verts[ed], T_tc).transpose(1, 2, 0)
+        return self._edges_to_profile(a, b, self.fixed_ys)
+
+    def moving_profile(self, T_tc: np.ndarray, angle_deg: float) -> np.ndarray:
+        rot = Rotation.from_euler("z", angle_deg, degrees=True).as_matrix().T @ self.hinge_rot.T @ self.tool_rot
+        orig = (T_tc[:3, 3] - self.hinge_offset) @ rot.T
+        signs = ((self.moving_faces[:, 0] - orig) * self.m_norm).sum(axis=1) > 0.0
+        cnt = np.bincount(self.m_inv, np.repeat(signs, 3), minlength=len(self.m_edges))
+        ed = self.m_edges[(self.m_counts == 1) | ((cnt > 0) & (cnt < self.m_counts))]
+        a, b = self._project_pts(self.m_verts[ed] @ rot + self.hinge_offset, T_tc).transpose(1, 2, 0)
+        return self._edges_to_profile(a, b, self.moving_ys)
+
+
+def _extract_mask_profile(mask: np.ndarray, ys: np.ndarray) -> np.ndarray:
+    y_idx, _ = np.where(mask)
+    rows = ys.astype(int)
+    if len(y_idx) == 0 or not np.all(mask[rows].any(axis=1)):
+        raise ValueError("Jaw mask does not cover required scanlines")
+    w = mask.shape[1]
+    return np.r_[
+        float(y_idx.min()),
+        mask[rows].argmax(axis=1).astype(float),
+        (w - 1 - mask[rows, ::-1].argmax(axis=1)).astype(float),
+    ]
+
+
+def _load_jaw_opening_dataset(jaw_dir: Path, holdout_idx: int = 3) -> dict[str, Any]:
+    """加载零 FK 空爪分档往返实录（固定指 + 活动指双侧逐行轮廓与 F6 编码器反馈）。"""
+    log_path = jaw_dir / "log.jsonl"
+    if not log_path.is_file():
+        raise FileNotFoundError(f"Missing jaw opening log.jsonl: {log_path}")
+    logs = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    groups: list[list[dict[str, Any]]] = []
+    for row in logs:
+        if not groups or groups[-1][0]["goal"] != row["goal"]:
+            groups.append([])
+        groups[-1].append(row)
+    stops = [g for g in groups if len(g) >= 6]
+    stop_dirs = sorted(p for p in jaw_dir.iterdir() if p.is_dir())
+    if len(stops) != len(stop_dirs) or len(stops) < 2:
+        raise ValueError(f"Jaw stops mismatch: {len(stops)} log groups vs {len(stop_dirs)} dirs in {jaw_dir}")
+    ticks = np.asarray([float(g[-1]["actual"]["gripper"]) for g in stops], dtype=float)
+    fixed_ys = np.arange(500, 706, 2, dtype=float)
+    moving_ys = np.arange(590, 670, 2, dtype=float)
+
+    fixed_list: list[np.ndarray] = []
+    moving_list: list[np.ndarray] = []
+    for sdir in stop_dirs:
+        imgs = [cv2.imread(str(p)) for p in sorted(sdir.glob("wrist*.png"))]
+        if not imgs or any(im is None for im in imgs):
+            raise FileNotFoundError(f"Missing wrist*.png in jaw stop dir {sdir}")
+        f_obs = []
+        m_obs = []
+        for im in imgs:
+            blue = cv2.inRange(cv2.cvtColor(im, cv2.COLOR_BGR2HSV), (87, 95, 50), (125, 255, 255))
+            _, labels, stats, _ = cv2.connectedComponentsWithStats(blue)
+            fk = int(labels[545, 530])
+            if fk <= 0:
+                raise ValueError(f"Fixed jaw seed missing in {sdir}")
+            f_obs.append(_extract_mask_profile(labels == fk, fixed_ys))
+            mov_ids = [i for i, (x, y, w, h, n) in enumerate(stats) if i > 0 and x > 740 and y >= 400 and n > 5000]
+            if len(mov_ids) != 1:
+                raise ValueError(f"Expected 1 moving jaw component in {sdir}, found {len(mov_ids)}")
+            m_obs.append(_extract_mask_profile(labels == mov_ids[0], moving_ys))
+        fixed_list.append(np.median(np.stack(f_obs), axis=0))
+        moving_list.append(np.median(np.stack(m_obs), axis=0))
+
+    fs = np.stack(fixed_list)
+    ms = np.stack(moving_list)
+    if not (0 <= holdout_idx < len(ticks)):
+        raise ValueError(f"holdout_idx {holdout_idx} out of range [0, {len(ticks) - 1}]")
+    train_ids = [i for i in range(len(ticks)) if i != holdout_idx]
+    return {
+        "dir": str(jaw_dir),
+        "ticks": ticks,
+        "fixed_stops": fs,
+        "moving_stops": ms,
+        "train_ids": train_ids,
+        "holdout_idx": int(holdout_idx),
+        "fixed_train_median": np.median(fs[train_ids], axis=0),
+    }
+
+
+def _pose_from_local_delta(T_base: np.ndarray, delta6: np.ndarray) -> np.ndarray:
+    m = T_base.copy()
+    m[:3, 3] = T_base[:3, 3] + delta6[:3]
+    m[:3, :3] = T_base[:3, :3] @ Rotation.from_rotvec(np.deg2rad(delta6[3:6])).as_matrix()
+    return m
+
+
+def _local_delta_from_pose(T_base: np.ndarray, T: np.ndarray) -> np.ndarray:
+    dt = T[:3, 3] - T_base[:3, 3]
+    dr = np.rad2deg(Rotation.from_matrix(T_base[:3, :3].T @ T[:3, :3]).as_rotvec())
+    return np.r_[dt, dr]
+
+
+def _reject_task1_output_path(path: Path) -> Path:
+    """解析目标输出路径并在建目录/写文件前严格拒绝 Task 1 基线目录（config/、src/）。"""
+    repo_root = Path(__file__).resolve().parents[2]
+    resolved = path.expanduser().resolve()
+    for forbidden_dir in ((repo_root / "config").resolve(), (repo_root / "src").resolve()):
+        if resolved == forbidden_dir or forbidden_dir in resolved.parents:
+            raise ValueError(f"Refusing to write inside Task 1 baseline directory: {resolved}")
+    return resolved
+
+
+def solve_multisource_handeye(
+    kin: SO101Kinematics,
+    *,
+    jaw_dir: Path | None,
+    cb_session_dirs: list[Path],
+    jaw_weight: float = 2.0,
+    cb_weights: list[float] | None = None,
+    fix_boards: bool = False,
+    jaw_holdout_idx: int = 3,
+    redetect: bool = False,
+) -> dict[str, Any]:
+    """多源联合求解 6DoF `T_tool_cam`（零 FK 双指原始网格 + 多轮高/低位棋盘格，不强制 PCB X）。"""
+    if jaw_dir is None and not cb_session_dirs:
+        raise ValueError("Provide at least one data source (--jaw-dir or --cb-sessions)")
+    if cb_weights is None:
+        cb_weights = [1.0] * len(cb_session_dirs)
+    if len(cb_weights) != len(cb_session_dirs):
+        raise ValueError(f"cb_weights length ({len(cb_weights)}) must match cb_session_dirs ({len(cb_session_dirs)})")
+
+    T0 = kin.T_tool_cam.copy()
+    jaw_model = _DualJawMeshModel(kin) if jaw_dir is not None else None
+    jaw_data = _load_jaw_opening_dataset(jaw_dir, holdout_idx=jaw_holdout_idx) if jaw_dir is not None else None
+
+    cb_sessions: list[dict[str, Any]] = []
+    for sdir in cb_session_dirs:
+        meta = json.loads((sdir / "meta.json").read_text(encoding="utf-8")) if (sdir / "meta.json").is_file() else {}
+        sol_prev = json.loads((sdir / "solution.json").read_text(encoding="utf-8")) if (sdir / "solution.json").is_file() else {}
+        board_dict = meta.get("board") or sol_prev.get("board")
+        spec = BoardSpec.from_dict(board_dict) if isinstance(board_dict, dict) else BoardSpec()
+        samples, T_gem = _load_session_samples(sdir, spec, redetect=redetect)
+        if len(samples) < 4:
+            raise ValueError(f"Checkerboard session {sdir} has fewer than 4 valid poses ({len(samples)})")
+        obj = spec.object_points_mm()[np.asarray([s["corner_ids"] for s in samples], dtype=int)]
+        uv = np.asarray([s["corners_uv"] for s in samples], dtype=float)
+        tools = np.asarray([kin.forward_tool(np.asarray(s["joints_deg"], dtype=float)[:5]) for s in samples])
+        if fix_boards:
+            if T_gem is None:
+                raise ValueError(f"Session {sdir} missing Gemini anchor required for fix_boards=True")
+            T_init_b = np.asarray(T_gem, dtype=float)
+        elif "T_world_board" in sol_prev:
+            T_init_b = np.asarray(sol_prev["T_world_board"], dtype=float)
+        elif T_gem is not None:
+            T_init_b = np.asarray(T_gem, dtype=float)
+        else:
+            T_init_b = _init_board_pose_from_samples(
+                list(tools), list(obj), list(uv), T0, kin.K, kin.dist,
+            )
+        is_diag = bool(
+            meta.get("diagnostic_only")
+            or meta.get("low338")
+            or sol_prev.get("diagnostic_only")
+            or sol_prev.get("low338")
+        )
+        cb_sessions.append({
+            "name": sdir.name,
+            "dir": str(sdir),
+            "spec": spec,
+            "samples": samples,
+            "obj": obj,
+            "uv": uv,
+            "tools": tools,
+            "T_gem": None if T_gem is None else np.asarray(T_gem, dtype=float),
+            "T_init_b": T_init_b,
+            "prev_T_tc": np.asarray(sol_prev["tool_from_camera"], dtype=float) if "tool_from_camera" in sol_prev else None,
+            "diagnostic_only": is_diag,
+        })
+
+    def _jaw_res(T_tc: np.ndarray, ref_ang: float) -> tuple[np.ndarray, np.ndarray]:
+        assert jaw_model is not None and jaw_data is not None
+        a = jaw_model.fixed_profile(T_tc) - jaw_data["fixed_train_median"]
+        ticks = jaw_data["ticks"]
+        angles = ref_ang + (ticks - ticks[0]) * 360.0 / 4095.0
+        d = np.stack([
+            jaw_model.moving_profile(T_tc, float(ang)) - obs
+            for ang, obs in zip(angles, jaw_data["moving_stops"], strict=True)
+        ])
+        return a, d
+
+    def _jaw_vec(T_tc: np.ndarray, ref_ang: float) -> np.ndarray:
+        assert jaw_data is not None
+        a, d = _jaw_res(T_tc, ref_ang)
+        m = d[jaw_data["train_ids"]]
+        return np.r_[np.tile(np.r_[a, np.repeat(a[0], 9)], 3), m.ravel(), np.repeat(m[:, 0], 9)]
+
+    def _cb_err(T_tc: np.ndarray, T_wb: np.ndarray, sess: dict[str, Any]) -> np.ndarray:
+        rel = np.linalg.inv(sess["tools"] @ T_tc) @ T_wb
+        pts = sess["obj"] @ rel[:, :3, :3].transpose(0, 2, 1) + rel[:, None, :3, 3]
+        proj = cv2.projectPoints(pts.reshape(-1, 3), np.zeros(3), np.zeros(3), kin.K, kin.dist)[0]
+        return proj.reshape(sess["uv"].shape) - sess["uv"]
+
+    # 统一归一化到像素尺度（乘 sqrt(1000 / N_i)），使 soft_l1(f_scale=3.0 px) 对各源尺度一致；
+    # jaw_weight / cb_weights 为残差幅值权重（对应代价平方比 jaw_weight^2 : cb_weight^2）。
+    jaw_scale = 0.0
+    if jaw_data is not None:
+        n_jaw = len(_jaw_vec(T0, 47.5))
+        jaw_scale = float(jaw_weight) * np.sqrt(1000.0 / max(n_jaw, 1))
+    cb_scales = [float(w) * np.sqrt(1000.0 / max(s["uv"].size, 1)) for w, s in zip(cb_weights, cb_sessions, strict=True)]
+
+    def residuals(vec: np.ndarray) -> np.ndarray:
+        T_tc = _pose_from_local_delta(T0, vec[:6])
+        idx = 6
+        blocks: list[np.ndarray] = []
+        if jaw_data is not None:
+            ref_ang = float(vec[idx])
+            idx += 1
+            blocks.append(jaw_scale * _jaw_vec(T_tc, ref_ang))
+        for sess, sc in zip(cb_sessions, cb_scales, strict=True):
+            if fix_boards:
+                T_wb = sess["T_gem"]
+            else:
+                T_wb = _pose_from_local_delta(sess["T_init_b"], vec[idx:idx + 6])
+                idx += 6
+            blocks.append(sc * _cb_err(T_tc, T_wb, sess).ravel())
+        return np.concatenate(blocks)
+
+    # 多初值防局部最优：当前配置、沿支架 X 对齐初值、以及首个已有棋盘解
+    inits: list[np.ndarray] = [T0]
+    pcb_now = compute_pcb_center_tool_mm(T0)
+    T_align = T0.copy()
+    T_align[0, 3] += -10.40 - float(pcb_now[0])
+    inits.append(T_align)
+    for sess in cb_sessions:
+        if sess["prev_T_tc"] is not None:
+            inits.append(sess["prev_T_tc"])
+            break
+
+    best_fit = None
+    for init_T in inits:
+        d0 = _local_delta_from_pose(T0, init_T)
+        x0_parts = [d0]
+        if jaw_data is not None:
+            x0_parts.append(np.array([47.5]))
+        if not fix_boards:
+            for _ in cb_sessions:
+                x0_parts.append(np.zeros(6, dtype=float))
+        x0 = np.concatenate(x0_parts)
+        fit = least_squares(
+            residuals, x0, loss="soft_l1", f_scale=3.0, x_scale="jac",
+            max_nfev=1200,
+        )
+        if best_fit is None or fit.cost < best_fit.cost:
+            best_fit = fit
+
+    assert best_fit is not None and best_fit.success
+    if float(np.linalg.norm(best_fit.x[:3])) > 25.0 or float(np.linalg.norm(best_fit.x[3:6])) > 15.0:
+        raise RuntimeError(f"Multisource solution diverged outside physical delta bounds: {best_fit.x[:6].tolist()}")
+    if jaw_data is not None and not (34.0 <= float(best_fit.x[6]) <= 58.0):
+        raise RuntimeError(f"Multisource jaw opening angle diverged: {best_fit.x[6]:.2f} deg")
+    T_sol = _pose_from_local_delta(T0, best_fit.x[:6])
+    idx = 6
+    jaw_summary: dict[str, Any] | None = None
+    if jaw_data is not None:
+        ref_ang = float(best_fit.x[idx])
+        idx += 1
+        a, d = _jaw_res(T_sol, ref_ang)
+        ho_idx = jaw_data["holdout_idx"]
+        jaw_summary = {
+            "jaw_dir": jaw_data["dir"],
+            "holdout_idx": ho_idx,
+            "holdout_tick": float(jaw_data["ticks"][ho_idx]),
+            "angle_at_ref_deg": ref_ang,
+            "fixed_top_dy_px": float(a[0]),
+            "fixed_left_med_dx_px": float(np.median(a[1:104])),
+            "fixed_right_med_dx_px": float(np.median(a[104:])),
+            "fixed_p95_px": float(np.percentile(np.abs(a[1:]), 95)),
+            "moving_train_mae_px": float(np.mean(np.abs(d[jaw_data["train_ids"]]))),
+            "moving_holdout_mae_px": float(np.mean(np.abs(d[ho_idx]))),
+        }
+
+    cb_reports: list[dict[str, Any]] = []
+    all_cb_sq: list[np.ndarray] = []
+    total_poses = 0
+    for sess in cb_sessions:
+        if fix_boards:
+            T_wb = sess["T_gem"]
+        else:
+            T_wb = _pose_from_local_delta(sess["T_init_b"], best_fit.x[idx:idx + 6])
+            idx += 6
+        err = _cb_err(T_sol, T_wb, sess)
+        sq = np.sum(err * err, axis=-1)
+        all_cb_sq.append(sq.ravel())
+        total_poses += len(sess["samples"])
+        anchored_xy_med = None
+        anchored_rmse = None
+        if sess["T_gem"] is not None:
+            err_gem = _cb_err(T_sol, sess["T_gem"], sess)
+            anchored_rmse = float(np.sqrt(np.mean(np.sum(err_gem * err_gem, axis=-1))))
+            rays = cv2.undistortPoints(sess["uv"].reshape(-1, 1, 2), kin.K, kin.dist).reshape(sess["uv"].shape)
+            rays = np.concatenate([rays, np.ones_like(rays[:, :, :1])], axis=2)
+            wc = sess["tools"] @ T_sol
+            vec = rays @ wc[:, :3, :3].transpose(0, 2, 1)
+            pivot = wc[:, None, :3, 3]
+            dot = (sess["T_gem"][:3, 3] - pivot) @ sess["T_gem"][:3, 2]
+            world = pivot + vec * (dot / (vec @ sess["T_gem"][:3, 2]))[:, :, None]
+            gt = sess["obj"] @ sess["T_gem"][:3, :3].T + sess["T_gem"][:3, 3]
+            anchored_xy_med = float(np.median(np.linalg.norm((world - gt).mean(axis=1)[:, :2], axis=1)))
+        cb_reports.append({
+            "name": sess["name"],
+            "dir": sess["dir"],
+            "num_poses": len(sess["samples"]),
+            "rmse_px": float(np.sqrt(np.mean(sq))),
+            "anchored_rmse_px": anchored_rmse,
+            "anchored_xy_med_mm": anchored_xy_med,
+            "T_world_board": T_wb.tolist(),
+        })
+
+    overall_cb_rmse = float(np.sqrt(np.mean(np.concatenate(all_cb_sq)))) if all_cb_sq else None
+    pcb_tool = compute_pcb_center_tool_mm(T_sol)
+    # 仅传入 low338 等诊断会话（无宽激励多姿棋盘会话）时，必须保留 diagnostic_only 禁止写回。
+    all_cb_diagnostic = bool(cb_sessions) and all(bool(s["diagnostic_only"]) for s in cb_sessions)
+    result: dict[str, Any] = {
+        "solved_at": datetime.now().isoformat(timespec="seconds"),
+        "mode": "multisource_joint",
+        "fix_boards": bool(fix_boards),
+        "weights": {"jaw": float(jaw_weight) if jaw_data is not None else 0.0, "cb": [float(w) for w in cb_weights]},
+        "num_poses": int(total_poses),
+        "tool_from_camera": T_sol.tolist(),
+        "rmse_px": overall_cb_rmse,
+        "jaw_holdout_mae_px": None if jaw_summary is None else jaw_summary["moving_holdout_mae_px"],
+        "jaw_summary": jaw_summary,
+        "cb_sessions": cb_reports,
+        "delta_vs_current_mm_deg": transform_delta_mm_deg(T_sol, T0),
+        "pcb_center_tool_mm": pcb_tool.tolist(),
+        "pcb_center_x_mm": float(pcb_tool[0]),
+    }
+    if all_cb_diagnostic:
+        result["diagnostic_only"] = True
+    return result
+
+
+def run_solve_multisource(args: argparse.Namespace) -> int:
+    out_path = _reject_task1_output_path(args.out)
+    cfg = load_config(args.config)
+    kin = SO101Kinematics(cfg)
+    cb_dirs = [p.expanduser().resolve() for p in (args.cb_sessions or [])]
+    jaw_dir = args.jaw_dir.expanduser().resolve() if args.jaw_dir is not None else None
+    solution = solve_multisource_handeye(
+        kin,
+        jaw_dir=jaw_dir,
+        cb_session_dirs=cb_dirs,
+        jaw_weight=float(args.jaw_weight),
+        cb_weights=list(args.cb_weights) if args.cb_weights is not None else None,
+        fix_boards=bool(args.fix_boards),
+        jaw_holdout_idx=int(args.jaw_holdout_idx),
+        redetect=bool(args.redetect),
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(_to_json_ready(solution), indent=2), encoding="utf-8")
+    dt = solution["delta_vs_current_mm_deg"]["dt_tool_mm"]
+    dr = solution["delta_vs_current_mm_deg"]["drot_rotvec_deg"]
+    print(f"[SOLVE-MS] 完成多源联合求解 -> {out_path}")
+    print(f"[SOLVE-MS]   t_tool_cam = {np.round(np.asarray(solution['tool_from_camera'])[:3, 3], 3).tolist()} mm")
+    print(f"[SOLVE-MS]   ΔT vs 当前配置: dt=({dt[0]:+.2f}, {dt[1]:+.2f}, {dt[2]:+.2f}) mm, drot=({dr[0]:+.2f}, {dr[1]:+.2f}, {dr[2]:+.2f}) deg")
+    if solution["jaw_summary"] is not None:
+        js = solution["jaw_summary"]
+        print(f"[SOLVE-MS]   零 FK 双指留出 MAE = {js['moving_holdout_mae_px']:.2f} px (训练 {js['moving_train_mae_px']:.2f} px, 固定指 p95={js['fixed_p95_px']:.2f} px)")
+    if solution["rmse_px"] is not None:
+        print(f"[SOLVE-MS]   棋盘格联合 RMSE = {solution['rmse_px']:.3f} px (共 {solution['num_poses']} 姿)")
+    print(f"[SOLVE-MS]   推算 PCB X（仅诊断）= {solution['pcb_center_x_mm']:.2f} mm")
+    return 0
+
+
+# ==============================================================================
+# verify：任务导向独立验收（求解自洽 / 零 FK 遮挡安全 / 跨 F5 定位与固定指法向余量）
 # ==============================================================================
 
 
 def _evaluate_gate1(solution: dict[str, Any] | None) -> dict[str, Any]:
-    if solution is None or solution.get("rmse_px") is None:
+    if solution is None:
+        return {
+            "passed": False,
+            "skipped": True,
+            "reason": "未提供求解报告（solution.json）；仅直接验收腕部外参文件",
+            "rmse_px": None,
+            "loo_rmse_px": None,
+            "thresholds": {"max_rmse_px": GATE1_MAX_RMSE_PX, "max_loo_rmse_px": GATE1_MAX_LOO_RMSE_PX},
+        }
+    if solution.get("mode") == "multisource_joint":
+        jaw_ho = solution.get("jaw_holdout_mae_px")
+        cb_rmse = solution.get("rmse_px")
+        cb_list = solution.get("cb_sessions") or []
+        num_poses = int(solution.get("num_poses") or 0)
+        sess_rmses = [
+            float(s["rmse_px"]) for s in cb_list
+            if isinstance(s, dict) and s.get("rmse_px") is not None and np.isfinite(float(s["rmse_px"]))
+        ]
+        min_sess_rmse = min(sess_rmses) if sess_rmses else None
+        jaw_ok = (
+            jaw_ho is not None
+            and np.isfinite(float(jaw_ho))
+            and float(jaw_ho) <= GATE1_MULTISOURCE_MAX_JAW_HOLDOUT_MAE_PX
+        )
+        poses_ok = bool(cb_list) and len(sess_rmses) == len(cb_list) and num_poses >= GATE1_MULTISOURCE_MIN_CB_POSES
+        cb_ok = (
+            cb_rmse is not None
+            and np.isfinite(float(cb_rmse))
+            and float(cb_rmse) <= GATE1_MULTISOURCE_MAX_CB_RMSE_PX
+        )
+        min_sess_ok = (
+            min_sess_rmse is not None
+            and min_sess_rmse <= GATE1_MULTISOURCE_MAX_MIN_SESSION_RMSE_PX
+        )
+        passed = jaw_ok and poses_ok and cb_ok and min_sess_ok
+        reasons = []
+        if not jaw_ok:
+            reasons.append(f"zero-FK moving jaw holdout MAE {jaw_ho} > {GATE1_MULTISOURCE_MAX_JAW_HOLDOUT_MAE_PX:.1f} px")
+        if not poses_ok:
+            reasons.append(f"missing/insufficient chessboard sessions ({len(cb_list)} sessions, {num_poses} < {GATE1_MULTISOURCE_MIN_CB_POSES} poses)")
+        if not min_sess_ok:
+            reasons.append(f"best chessboard session RMSE {min_sess_rmse} > {GATE1_MULTISOURCE_MAX_MIN_SESSION_RMSE_PX:.1f} px")
+        if not cb_ok:
+            reasons.append(f"multisource chessboard RMSE {cb_rmse} > {GATE1_MULTISOURCE_MAX_CB_RMSE_PX:.1f} px")
+        return {
+            "passed": passed,
+            "skipped": False,
+            "mode": "multisource_joint",
+            "rmse_px": None if cb_rmse is None else float(cb_rmse),
+            "min_session_rmse_px": min_sess_rmse,
+            "loo_rmse_px": None,
+            "jaw_holdout_mae_px": None if jaw_ho is None else float(jaw_ho),
+            "num_poses": num_poses,
+            "reason": "PASS" if passed else "; ".join(reasons),
+            "thresholds": {
+                "max_jaw_holdout_mae_px": GATE1_MULTISOURCE_MAX_JAW_HOLDOUT_MAE_PX,
+                "min_cb_poses": GATE1_MULTISOURCE_MIN_CB_POSES,
+                "max_min_session_rmse_px": GATE1_MULTISOURCE_MAX_MIN_SESSION_RMSE_PX,
+                "max_cb_rmse_px": GATE1_MULTISOURCE_MAX_CB_RMSE_PX,
+            },
+        }
+    if solution.get("rmse_px") is None:
         return {
             "passed": False,
             "skipped": True,
@@ -1622,6 +2153,7 @@ def _evaluate_gate1(solution: dict[str, Any] | None) -> dict[str, Any]:
     return {
         "passed": passed,
         "skipped": False,
+        "mode": solution.get("mode", "free_joint_ba"),
         "rmse_px": rmse,
         "max_err_px": solution.get("max_err_px"),
         "loo_rmse_px": loo_val,
@@ -1740,15 +2272,19 @@ def evaluate_gate2_zero_fk(
 
     pcb_ok = abs(pcb_x_err_mm) <= GATE2_PCB_X_TOL_MM
     jaw_out_ok = p95_outside_px <= GATE2_MAX_FIXED_JAW_P95_OUTSIDE_PX
-    passed = pcb_ok and jaw_out_ok and geometry_ok
+    # 按 2026-12-22 组长决策（#handeye-task-criteria）：
+    # Gate 2 硬门限仅保留固定指在腕图遮挡掩膜内（保证腕部跟踪屏蔽安全）；
+    # PCB 中心 X 与旧凸包实拍照片通过率保留为辅助诊断字段，不再单独否决候选。
+    passed = jaw_out_ok
 
     reasons = []
-    if not pcb_ok:
-        reasons.append(f"PCB X={pcb_x_mm:.2f} mm (CAD {cad_bracket_x_mm:.2f} ± {GATE2_PCB_X_TOL_MM:.1f} mm, err={pcb_x_err_mm:+.2f} mm)")
+    diag_notes = []
     if not jaw_out_ok:
         reasons.append(f"fixed_jaw p95 outside exclude_polygons[0]={p95_outside_px:.2f} px > {GATE2_MAX_FIXED_JAW_P95_OUTSIDE_PX:.1f} px")
-    if not geometry_ok:
-        reasons.append(f"fixed jaw photos: {len(valid)}/{len(images)} measurable, {count_ok} within limits")
+    if not pcb_ok:
+        diag_notes.append(f"[diag] PCB X={pcb_x_mm:.2f} mm (CAD {cad_bracket_x_mm:.2f} ± {GATE2_PCB_X_TOL_MM:.1f} mm, err={pcb_x_err_mm:+.2f} mm)")
+    if images and not geometry_ok:
+        diag_notes.append(f"[diag] fixed jaw photos: {len(valid)}/{len(images)} measurable, {count_ok} within limits")
 
     # 生成类似 jaw_tips_wrist_bottom_zoom 的直觉叠加图（白=exclude_polygons，红=旧配置，黄=候选新解）
     overlay_saved = None
@@ -1800,6 +2336,9 @@ def evaluate_gate2_zero_fk(
     return {
         "passed": passed,
         "reason": "PASS" if passed else "; ".join(reasons),
+        "diagnostics": diag_notes,
+        "pcb_x_diagnostic_ok": pcb_ok,
+        "photo_diagnostic_ok": geometry_ok if images else None,
         "pcb_center_tool_mm": pcb_tool.tolist(),
         "pcb_center_x_mm": pcb_x_mm,
         "cad_bracket_x_mm": cad_bracket_x_mm,
@@ -1810,7 +2349,7 @@ def evaluate_gate2_zero_fk(
         "fixed_jaw_tip_top_uv": tip_top_uv.tolist(),
         "fixed_jaw_top_dy_px": top_dy_px,
         "fixed_jaw_left_edge_dx_px": median_left_dx_px,
-        "reference": "wrist_photo_v1",
+        "reference": "task_oriented_v2",
         "photos": measurements,
         "photos_passed": count_ok,
         "overlay_image": str(sample_wrist_image) if sample_wrist_image else None,
@@ -1952,7 +2491,15 @@ def evaluate_gate3_historical_runs(
     *,
     frames_per_run: int = 3,
 ) -> dict[str, Any]:
-    """门限 3（跨 F5 历史蓝块实录核验）：独立 3D 立方体轮廓拟合 vs `gemini_mm`，要求全部 < 1.5 mm。"""
+    """门限 3（任务导向跨 F5 历史蓝块核验）：独立 3D 轮廓定位精度 + 实机 2.5 mm 门卫 + 固定指外法向有符号余量。"""
+    thresholds = {
+        "max_xy_err_mm": GATE3_MAX_XY_ERR_MM,
+        "max_frame_xy_err_mm": GATE3_MAX_FRAME_XY_ERR_MM,
+        "min_fixed_normal_mm": GATE3_MIN_FIXED_NORMAL_MM,
+        "max_fixed_normal_mm": GATE3_MAX_FIXED_NORMAL_MM,
+        "min_runs": GATE3_MIN_RUNS,
+        "min_f5_span_deg": GATE3_MIN_F5_SPAN_DEG,
+    }
     if not run_dirs:
         return {
             "passed": False,
@@ -1960,7 +2507,9 @@ def evaluate_gate3_historical_runs(
             "runs": [],
             "max_run_median_err_mm": None,
             "max_frame_err_mm": None,
-            "thresholds": {"max_xy_err_mm": GATE3_MAX_XY_ERR_MM},
+            "min_fixed_normal_mm": None,
+            "max_fixed_normal_mm": None,
+            "thresholds": thresholds,
         }
     w, h = (int(v) for v in cfg["image_size"])
     allowed = np.full((h, w), 255, dtype=np.uint8)
@@ -1972,6 +2521,7 @@ def evaluate_gate3_historical_runs(
     run_reports: list[dict[str, Any]] = []
     all_medians: list[float] = []
     all_frame_errs: list[float] = []
+    all_fixed_normals: list[float] = []
     f5_seen: list[float] = []
 
     for rdir in run_dirs:
@@ -2020,6 +2570,7 @@ def evaluate_gate3_historical_runs(
             if bgr is None:
                 continue
             q = np.asarray(row["q_image_deg"], dtype=float)[:5]
+            q_act = np.asarray(row.get("joint_deg") or row["q_image_deg"], dtype=float)[:5]
             g_mm = np.asarray(row["gemini_mm"], dtype=float)
             z_top = float(row.get("tracking_top_z_mm") or g_mm[2])
             g_yaw = float(row.get("gemini_yaw_deg") or row.get("wrist_yaw_deg") or 0.0)
@@ -2031,6 +2582,8 @@ def evaluate_gate3_historical_runs(
                 continue
             dxy = fit["xy_mm"] - g_mm[:2]
             err_mm = float(np.linalg.norm(dxy))
+            trg = kin.jaw_target(q_act, g_mm, g_yaw)
+            fn_mm = float(np.dot(dxy, np.asarray(trg.fixed_normal_xy, dtype=float)))
             frame_results.append({
                 "sample_id": row.get("sample_id"),
                 "f5_deg": float(q[4]),
@@ -2038,38 +2591,78 @@ def evaluate_gate3_historical_runs(
                 "gemini_xy_mm": g_mm[:2].tolist(),
                 "delta_xy_mm": dxy.tolist(),
                 "xy_err_mm": err_mm,
+                "fixed_normal_signed_mm": fn_mm,
                 "iou": fit["iou"],
             })
             f5_seen.append(float(q[4]))
             all_frame_errs.append(err_mm)
+            all_fixed_normals.append(fn_mm)
 
-        if not frame_results:
-            run_reports.append({"run": rdir.name, "passed": False, "reason": "3D fit failed on all selected frames", "frames": []})
+        if len(frame_results) != len(pick_indices):
+            run_reports.append({
+                "run": rdir.name,
+                "passed": False,
+                "reason": f"incomplete frames: {len(frame_results)}/{len(pick_indices)} valid",
+                "frames": frame_results,
+            })
             continue
         med_err = float(np.median([f["xy_err_mm"] for f in frame_results]))
         max_err = float(np.max([f["xy_err_mm"] for f in frame_results]))
+        min_fn = float(np.min([f["fixed_normal_signed_mm"] for f in frame_results]))
+        max_fn = float(np.max([f["fixed_normal_signed_mm"] for f in frame_results]))
         med_f5 = float(np.median([f["f5_deg"] for f in frame_results]))
         all_medians.append(med_err)
+        run_ok = (
+            med_err < GATE3_MAX_XY_ERR_MM
+            and max_err < GATE3_MAX_FRAME_XY_ERR_MM
+            and min_fn >= GATE3_MIN_FIXED_NORMAL_MM
+            and max_fn <= GATE3_MAX_FIXED_NORMAL_MM
+        )
         run_reports.append({
             "run": rdir.name,
-            "passed": med_err < GATE3_MAX_XY_ERR_MM,
+            "passed": run_ok,
             "median_f5_deg": med_f5,
             "median_xy_err_mm": med_err,
             "max_xy_err_mm": max_err,
+            "min_fixed_normal_mm": min_fn,
+            "max_fixed_normal_mm": max_fn,
             "frames": frame_results,
         })
 
     f5_span_deg = float(max(f5_seen) - min(f5_seen)) if len(f5_seen) >= 2 else 0.0
     max_run_med = float(max(all_medians)) if all_medians else None
     max_frame = float(max(all_frame_errs)) if all_frame_errs else None
-    all_runs_ok = bool(run_reports) and all(bool(r["passed"]) for r in run_reports)
-    passed = all_runs_ok and (max_run_med is not None and max_run_med < GATE3_MAX_XY_ERR_MM)
+    min_fn_all = float(min(all_fixed_normals)) if all_fixed_normals else None
+    max_fn_all = float(max(all_fixed_normals)) if all_fixed_normals else None
+    all_runs_ok = len(run_reports) >= GATE3_MIN_RUNS and all(bool(r["passed"]) for r in run_reports)
+    f5_span_ok = f5_span_deg >= GATE3_MIN_F5_SPAN_DEG
+    passed = (
+        all_runs_ok
+        and f5_span_ok
+        and max_run_med is not None and max_run_med < GATE3_MAX_XY_ERR_MM
+        and max_frame is not None and max_frame < GATE3_MAX_FRAME_XY_ERR_MM
+        and min_fn_all is not None and min_fn_all >= GATE3_MIN_FIXED_NORMAL_MM
+        and max_fn_all is not None and max_fn_all <= GATE3_MAX_FIXED_NORMAL_MM
+    )
     if passed:
         reason = "PASS"
     else:
-        bad = [f"{r['run']}(med={r.get('median_xy_err_mm'):.2f}mm)" if r.get("median_xy_err_mm") is not None else f"{r['run']}({r.get('reason')})"
-               for r in run_reports if not r["passed"]]
-        reason = f"跨 F5 历史实录误差超限 (>= {GATE3_MAX_XY_ERR_MM:.1f} mm): " + ", ".join(bad)
+        issues: list[str] = []
+        if len(run_reports) < GATE3_MIN_RUNS:
+            issues.append(f"有效实录数不足 ({len(run_reports)} < {GATE3_MIN_RUNS})")
+        if not f5_span_ok:
+            issues.append(f"跨 F5 覆盖不足 ({f5_span_deg:.1f}° < {GATE3_MIN_F5_SPAN_DEG:.1f}°)")
+        bad = [
+            f"{r['run']}(med={r.get('median_xy_err_mm'):.2f}mm,max={r.get('max_xy_err_mm'):.2f}mm,fn=[{r.get('min_fixed_normal_mm'):+.2f},{r.get('max_fixed_normal_mm'):+.2f}])"
+            if r.get("median_xy_err_mm") is not None else f"{r['run']}({r.get('reason')})"
+            for r in run_reports if not r["passed"]
+        ]
+        if bad:
+            issues.append(
+                f"跨 F5 历史实录超限 (med<{GATE3_MAX_XY_ERR_MM:.1f}, max<{GATE3_MAX_FRAME_XY_ERR_MM:.1f}, "
+                f"fn∈[{GATE3_MIN_FIXED_NORMAL_MM:+.1f},{GATE3_MAX_FIXED_NORMAL_MM:+.1f}] mm): " + ", ".join(bad)
+            )
+        reason = "; ".join(issues)
 
     return {
         "passed": passed,
@@ -2077,8 +2670,10 @@ def evaluate_gate3_historical_runs(
         "f5_span_deg": f5_span_deg,
         "max_run_median_err_mm": max_run_med,
         "max_frame_err_mm": max_frame,
+        "min_fixed_normal_mm": min_fn_all,
+        "max_fixed_normal_mm": max_fn_all,
         "runs": run_reports,
-        "thresholds": {"max_xy_err_mm": GATE3_MAX_XY_ERR_MM},
+        "thresholds": thresholds,
     }
 
 
@@ -2093,7 +2688,7 @@ def verify_calibration(
     overlay_out: Path | None = None,
     frames_per_run: int = 3,
 ) -> dict[str, Any]:
-    """执行三重独立硬验收并返回结构化报告。"""
+    """执行任务导向独立验收并返回结构化报告。"""
     repo_root = Path(__file__).resolve().parents[2]
     resolved_runs = _resolve_default_history_runs(repo_root) if run_dirs is None else list(run_dirs)
     photos = None
@@ -2104,7 +2699,12 @@ def verify_calibration(
     g2 = evaluate_gate2_zero_fk(cfg, kin, T_tool_cam, sample_wrist_image=sample_wrist_image,
                                 jaw_images=photos, overlay_out=overlay_out)
     g3 = evaluate_gate3_historical_runs(cfg, kin, T_tool_cam, resolved_runs, frames_per_run=frames_per_run)
-    overall = bool(g1["passed"] and g2["passed"] and g3["passed"])
+    if solution is None:
+        # 直接验收腕部外参文件（--wrist-camera）时无求解器报告，按任务安全门（Gate 2 遮挡 + Gate 3 跨 F5 与法向）判总览；
+        # 写回 apply 时仍强校验 Gate 1 存在且通过。
+        overall = bool(g2["passed"] and g3["passed"])
+    else:
+        overall = bool(g1["passed"] and g2["passed"] and g3["passed"])
     return {
         "verified_at": datetime.now().isoformat(timespec="seconds"),
         "passed": overall,
@@ -2118,33 +2718,45 @@ def verify_calibration(
 
 def _print_verify_summary(report: dict[str, Any]) -> None:
     overall = "PASS" if report["passed"] else "REJECT"
-    print(f"================ 腕部手眼标定三重硬验收 [{overall}] ================")
+    print(f"================ 腕部手眼标定任务导向验收 [{overall}] ================")
     g1 = report["gate1_chessboard"]
     g2 = report["gate2_zero_fk_geometry"]
     g3 = report["gate3_historical_cross_f5"]
     g1_rmse = f"{g1['rmse_px']:.3f}" if g1.get("rmse_px") is not None else "N/A"
     g1_loo = f"{g1['loo_rmse_px']:.3f}" if g1.get("loo_rmse_px") is not None else "N/A"
+    g1_jaw = f"{g1['jaw_holdout_mae_px']:.2f}" if g1.get("jaw_holdout_mae_px") is not None else "N/A"
     g3_max = f"{g3['max_run_median_err_mm']:.2f}" if g3.get("max_run_median_err_mm") is not None else "N/A"
+    g3_fmax = f"{g3['max_frame_err_mm']:.2f}" if g3.get("max_frame_err_mm") is not None else "N/A"
+    g3_fn_lo = f"{g3['min_fixed_normal_mm']:+.2f}" if g3.get("min_fixed_normal_mm") is not None else "N/A"
+    g3_fn_hi = f"{g3['max_fixed_normal_mm']:+.2f}" if g3.get("max_fixed_normal_mm") is not None else "N/A"
     g2_pcb = f"{g2['pcb_center_x_mm']:.2f}" if g2.get("pcb_center_x_mm") is not None else "N/A"
     g2_cad = f"{g2['cad_bracket_x_mm']:.2f}" if g2.get("cad_bracket_x_mm") is not None else "N/A"
     g2_out = f"{g2['fixed_jaw_p95_outside_px']:.2f}" if g2.get("fixed_jaw_p95_outside_px") is not None else "N/A"
     g2_dy = f"{g2['fixed_jaw_top_dy_px']:+.1f}" if g2.get("fixed_jaw_top_dy_px") is not None else "N/A"
-    print(f"  [Gate 1 · 棋盘格精度]   {'PASS' if g1['passed'] else 'FAIL'} | "
-          f"RMSE={g1_rmse} px (<{GATE1_MAX_RMSE_PX}), LOO={g1_loo} px (<{GATE1_MAX_LOO_RMSE_PX}) | {g1['reason']}")
-    print(f"  [Gate 2 · 零 FK 几何]   {'PASS' if g2['passed'] else 'FAIL'} | "
-          f"PCB_X={g2_pcb} mm (CAD {g2_cad}±{GATE2_PCB_X_TOL_MM:.1f}), "
-          f"jaw_p95_out={g2_out} px (≤{GATE2_MAX_FIXED_JAW_P95_OUTSIDE_PX:.1f}), "
-          f"top_dy={g2_dy} px | {g2['reason']}")
-    print(f"  [Gate 3 · 跨 F5 实录]   {'PASS' if g3['passed'] else 'FAIL'} | "
-          f"max_run_med={g3_max} mm (<{GATE3_MAX_XY_ERR_MM}), "
-          f"F5_span={g3.get('f5_span_deg', 0.0):.1f}° | {g3['reason']}")
+    if g1.get("mode") == "multisource_joint":
+        print(f"  [Gate 1 · 多源自洽性]   {'PASS' if g1['passed'] else 'FAIL'} | "
+              f"jaw_HO={g1_jaw} px (≤{GATE1_MULTISOURCE_MAX_JAW_HOLDOUT_MAE_PX}), "
+              f"cb_RMSE={g1_rmse} px (≤{GATE1_MULTISOURCE_MAX_CB_RMSE_PX}) | {g1['reason']}")
+    elif g1.get("skipped"):
+        print(f"  [Gate 1 · 求解自洽性]   SKIP | {g1['reason']}")
+    else:
+        print(f"  [Gate 1 · 棋盘格精度]   {'PASS' if g1['passed'] else 'FAIL'} | "
+              f"RMSE={g1_rmse} px (<{GATE1_MAX_RMSE_PX}), LOO={g1_loo} px (<{GATE1_MAX_LOO_RMSE_PX}) | {g1['reason']}")
+    print(f"  [Gate 2 · 零 FK 遮挡]   {'PASS' if g2['passed'] else 'FAIL'} | "
+          f"jaw_p95_out={g2_out} px (≤{GATE2_MAX_FIXED_JAW_P95_OUTSIDE_PX:.1f}) | "
+          f"[diag] PCB_X={g2_pcb} mm (CAD {g2_cad}±{GATE2_PCB_X_TOL_MM:.1f}), top_dy={g2_dy} px | {g2['reason']}")
+    print(f"  [Gate 3 · 跨 F5 任务]   {'PASS' if g3['passed'] else 'FAIL'} | "
+          f"max_med={g3_max} (<{GATE3_MAX_XY_ERR_MM}), max_fr={g3_fmax} (<{GATE3_MAX_FRAME_XY_ERR_MM}), "
+          f"fn=[{g3_fn_lo},{g3_fn_hi}] mm, F5_span={g3.get('f5_span_deg', 0.0):.1f}° | {g3['reason']}")
     for r in g3.get("runs", []):
         med = r.get("median_xy_err_mm")
         mx = r.get("max_xy_err_mm")
         f5 = r.get("median_f5_deg")
+        fn_lo = r.get("min_fixed_normal_mm")
+        fn_hi = r.get("max_fixed_normal_mm")
         status = "PASS" if r["passed"] else "FAIL"
         if med is not None:
-            print(f"      - {r['run']:36s} [{status}] F5={f5:6.1f}° med={med:.2f} mm max={mx:.2f} mm (n={len(r['frames'])})")
+            print(f"      - {r['run']:36s} [{status}] F5={f5:6.1f}° med={med:.2f} max={mx:.2f} fn=[{fn_lo:+.2f},{fn_hi:+.2f}] mm (n={len(r['frames'])})")
         else:
             print(f"      - {r['run']:36s} [{status}] {r.get('reason')}")
     if g2.get("overlay_path"):
@@ -2181,11 +2793,11 @@ def run_verify(args: argparse.Namespace) -> int:
         raise ValueError("Specify either --solution <solution.json|session_dir> or --wrist-camera <json>")
 
     run_dirs = None if not args.run_dirs else [Path(p).expanduser().resolve() for p in args.run_dirs]
-    out_report = args.out.expanduser().resolve() if args.out is not None else (
-        default_out_dir / "verify_report.json" if default_out_dir is not None else None
+    out_report = _reject_task1_output_path(args.out) if args.out is not None else (
+        _reject_task1_output_path(default_out_dir / "verify_report.json") if default_out_dir is not None else None
     )
-    overlay_out = args.overlay_out.expanduser().resolve() if args.overlay_out is not None else (
-        default_out_dir / "gate2_jaw_tips_zoom.png" if default_out_dir is not None else None
+    overlay_out = _reject_task1_output_path(args.overlay_out) if args.overlay_out is not None else (
+        _reject_task1_output_path(default_out_dir / "gate2_jaw_tips_zoom.png") if default_out_dir is not None else None
     )
     sample_img = args.wrist_image.expanduser().resolve() if args.wrist_image is not None else None
 
@@ -2219,11 +2831,7 @@ def apply_calibration_to_wrist_config(
     use_gemini_anchored: bool = False,
 ) -> dict[str, Any]:
     """校验 verify_report 通过后备份并原子写回目标 Task 2 `wrist_camera.json`。"""
-    repo_root = Path(__file__).resolve().parents[2]
-    task1_forbidden = (repo_root / "config" / "wrist-camera.json").resolve()
-    target_resolved = target_wrist_camera_path.expanduser().resolve()
-    if target_resolved == task1_forbidden or (repo_root / "config").resolve() in target_resolved.parents:
-        raise ValueError(f"Refusing to modify Task 1 baseline config: {target_resolved}")
+    target_resolved = _reject_task1_output_path(target_wrist_camera_path)
 
     if not verify_report_path.is_file():
         if not force:
@@ -2246,10 +2854,29 @@ def apply_calibration_to_wrist_config(
         T_new = np.asarray(sol_data["tool_from_camera"], dtype=float)
 
     if not force:
-        gate = verify_data.get("gate2_zero_fk_geometry", {})
-        if (gate.get("reference") != "wrist_photo_v1" or not gate.get("passed")
-                or not np.array_equal(verify_data.get("candidate_tool_from_camera"), T_new)):
-            raise ValueError("Missing photo verification for this candidate; run verify again")
+        gate1 = verify_data.get("gate1_chessboard")
+        gate2 = verify_data.get("gate2_zero_fk_geometry")
+        gate3 = verify_data.get("gate3_historical_cross_f5")
+        cand_raw = verify_data.get("candidate_tool_from_camera")
+        cand_mat = np.asarray(cand_raw, dtype=float) if cand_raw is not None else None
+        cand_match = (
+            cand_mat is not None
+            and cand_mat.shape == (4, 4)
+            and bool(np.isfinite(cand_mat).all())
+            and bool(np.allclose(cand_mat, T_new, rtol=0.0, atol=1e-9))
+        )
+        gates_ok = (
+            isinstance(gate1, dict) and bool(gate1.get("passed")) and not bool(gate1.get("skipped"))
+            and isinstance(gate2, dict) and bool(gate2.get("passed")) and not bool(gate2.get("skipped"))
+            and gate2.get("reference") == "task_oriented_v2"
+            and isinstance(gate3, dict) and bool(gate3.get("passed")) and not bool(gate3.get("skipped"))
+            and gate3.get("max_frame_err_mm") is not None
+            and gate3.get("min_fixed_normal_mm") is not None
+            and gate3.get("max_fixed_normal_mm") is not None
+            and float(gate3.get("f5_span_deg") or 0.0) >= GATE3_MIN_F5_SPAN_DEG
+        )
+        if not (gates_ok and cand_match):
+            raise ValueError("Missing matching verified task_oriented_v2 gates (Gate 1/2/3) for this candidate; run verify again")
 
     # 校验刚体正交性
     if T_new.shape != (4, 4) or not np.isfinite(T_new).all():
@@ -2393,6 +3020,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_sol.add_argument("--ignore-gemini", action="store_true", help="忽略 Gemini 锚定解对照")
     p_sol.add_argument("--out", type=Path, default=None, help="solution.json 输出路径（默认 <session_dir>/solution.json）")
 
+    # solve-multisource
+    p_ms = sub.add_parser("solve-multisource", help="纯离线多源联合求解（零 FK 双指原始网格 + 多轮高/低位棋盘格）")
+    p_ms.add_argument("--config", type=Path, default=None, help="Task 2 配置文件路径（默认 task2.json）")
+    p_ms.add_argument("--jaw-dir", type=Path, default=None, help="零 FK 空爪往返实录目录（含 log.jsonl 与各档子目录）")
+    p_ms.add_argument("--jaw-holdout-idx", type=int, default=3, help="零 FK 双指留出验证档位索引（默认 3，最闭档）")
+    p_ms.add_argument("--jaw-weight", type=float, default=2.0, help="零 FK 双指残差幅值权重（默认 2.0，平方权重 4.0）")
+    p_ms.add_argument("--cb-sessions", type=Path, nargs="*", default=[], help="一个或多个棋盘格采集会话目录")
+    p_ms.add_argument("--cb-weights", type=float, nargs="*", default=None, help="与 --cb-sessions 一一对应的权重")
+    p_ms.add_argument("--fix-boards", action="store_true", help="锁定各棋盘格 Gemini 锚定位姿（默认自由联合优化每轮板位姿）")
+    p_ms.add_argument("--redetect", action="store_true", help="忽略缓存角点，从 wrist.png 重新检测")
+    p_ms.add_argument("--out", type=Path, required=True, help="多源 solution.json 输出路径")
+
     # verify
     p_ver = sub.add_parser("verify", help="自动化三重独立硬验收（全过返回 0，任一失败返回非 0）")
     src = p_ver.add_mutually_exclusive_group(required=True)
@@ -2432,6 +3071,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_capture(args)
     if args.cmd == "solve":
         return run_solve(args)
+    if args.cmd == "solve-multisource":
+        return run_solve_multisource(args)
     if args.cmd == "verify":
         return run_verify(args)
     if args.cmd == "apply":

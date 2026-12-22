@@ -2,6 +2,7 @@
 
 ## 共享进度 · 实机与 P0（2026-12-22）
 
+- **12 月 22 日 [多源联合手眼重标、任务导向验收与原子写回（离线全过，待受监护实测）](#handeye-multisource-apply)**　按组长决策落地三源自由联合求解（`calibrate_wrist_handeye.py solve-multisource`：16:46 零 FK 双指原始 STL 网格留出 1 档 + 12 月 21 日两轮高位 30 姿 + 12 月 22 日低位 `low338` 15 姿，权重 `jaw=2.0 / high=0.6 / low=1.0`，不强制 PCB X）及任务导向 `verify`（`task_oriented_v2`：Gate 1 校验零 FK 活动指留出 `≤ 3.0 px` 与多姿棋盘格证据完备性；Gate 2 仅以固定指落入 `exclude_polygons[0]` `p95 ≤ 3.0 px` 为硬门限，PCB X 与旧凸包照片降为诊断；Gate 3 扩展至 8 组跨 `F5` `74.8°` 实录，强制组中位 `< 2.2 mm`、单帧 `< 2.5 mm`、固定指外法向 `∈ [-2.1, +2.0] mm` 且 `≥ 2` 组/`≥ 45°` 跨度）。正式求解产出 `t = [-10.530, 70.016, -95.992] mm`（相对旧配置 `dt = (+3.52, +5.48, +1.29) mm`、`drot = (-0.92, +0.01, +0.27)°`，零 FK 活动指留出 `1.72 px`、低位棋盘 XY `1.05 mm`、8 组跨 `F5` 蓝块最大中位 `1.99 mm` / 最大单帧 `2.13 mm` / 固定指法向 `[-1.79, +0.38] mm`、诊断 PCB X `-10.91 mm`），已通过三门验收并原子写回 Task 2 `wrist_camera.json`（旧配置已备份至 `outputs/wrist-handeye-calib/multisource-20261222/`，Task 1 `config/`、`src/` 及 `task2.json` 安全门限未改）。完成 1 轮 Codex（`gpt-6.3-astra high`）独立只读对抗审查并全部修复其指出的 5 项验收/写回边界缺陷（缺棋盘证据、单帧 `0°` F5 绕过、`apply` 未查 Gate 2/3 `skipped` 与 `rtol=0`、Task 1 `--out` 防护、`low338`-only `diagnostic_only` 保留）。离线回归：全量单测 **378/378**、两种 `--dry-run`、IBVS `4/4`、`capture --dry-run`、`codex/task2-sim@0a271f7` 近中区 `--near-grid` **48/48**（`0.85s/0.95s` 零碰块）及 6 组实录预抓点对抗 P2 回放 **6/6**（双机门卫全通、零碰块、最大双机差 `2.12 mm`、最大滑移 `1.12 mm`）。未连接真机，保持 `pre_tilt_wrist_recheck=false` 与 `2.5 mm` 双机门卫，下一步进入受监护渐进实测。
 - **12 月 22 日 [两段式预调角直插（变体 2）、F6 停稳防空抓与抬升视觉复核合入（仅离线通过）](#pre-tilt-plunge-v2)**　按组长确认直接合入三项精度与防误判加固：① `task2.json` 默认启用 `plunge_mode="pre_tilt_guarded"`（`pre_tilt_clearance_mm=25.0`、`pre_tilt_tilt_policy="min"`、`preferred_fixed_gap_mm=5.5`、`pre_tilt_wrist_recheck=false`），阶段 A 在高空安全区完成最小可行俯角切换与固定指让位并停稳，阶段 B 恒定俯角垂直直插并保留 `_PlungeFeedback` 轻守卫；② 加固 `servo_bus.close_gripper_and_verify`（`holding_max_tick_delta=1`、`holding_settle_s=0.15`），要求指令抵达闭合目标且指爪速度停稳后连续确认并驻留 `0.15 s`，彻底消除空抓闭合途中 PWM 假阳性与小角度起升接触微抖；③ 新增 `verify_post_lift_grasp_rgbd`（`state_machine.post_lift_verify`，默认开启，3 帧同步 RGB-D 至少 2 帧确认离桌 `≥ 20 mm`、偏心 `≤ 15 mm`、倾角/偏航差 `≤ 15°` 且桌面无残留蓝块），全流程与 `--pick-only` 均在抬升后切回 RGB-D 复核，未通过则保夹爪目标原地冻结中止。离线验证（`codex/task2-sim@0a271f7` 只读）：全量单测 **375/375**、两种 `--dry-run`、IBVS `4/4`、实录预抓 `--from-plunge` **100/100**（`0.85s/0.95s` 零碰块，最大滑移 `1.97/1.81 mm`）、近中区 `--near-grid` **48/48**（`0.85s/0.95s` 零碰块，最大滑移 `1.49 mm`、最大写步 `151` 远优于原 `651`），`preferred_fixed_gap_mm=5.5` 下 `+1/+2 mm` 固定指正向偏置零提前碰块。未连接真机，未修改 Task 1 或仿真树。
 - **12 月 22 日 [组长决策 · 手眼验收](#handeye-task-criteria)**　后续按独立实录的定位精度和碰块风险评价外参。PCB 中心 X、固定指投影吻合率只作诊断，不单独否决候选。现行脚本仍执行原三门，未写回。保留实际夹指余量、遮挡检查和 2.5 mm 双机门卫。
 - **12 月 22 日 [固定指网格与分档空爪实测](#jaw-opening)**　仅 F6 实测四档往返，已回全开 2146 tick。原凸包截取会丢轮廓。双指网格自由解在独立低位棋盘上的 XY 差中位 0.80 mm，但 PCB 与跨腕角实录超限。[支架孔组中心](#mount-center) −10.40 mm 仅在模型中确认，实物光轴偏心待测。未改外参或验收，暂停实抓。
@@ -37,7 +38,7 @@
 - **早期测速修复**　基于 `7711a4d` 的[三项复现](Task2腕部时序与缓降对照.md#p0-review)，启用复核时，趋势有效且达标才累计下探稳定期。连续同向确认只比较相邻两个超速步。换态前保留当次测速结论。[边界回归](Task2腕部时序与缓降对照.md#p0-fixes)及全量单测 230/230、IBVS 4/4、抓取到叠放全链路和两种离线预检通过。30 组时序对照结果不变，棋盘格仍有 1 次联合判据误报。
 - **测速复核**　[按接收间隔分组](Task2腕部时序与缓降对照.md#speed-counts)后，固定棋盘格在 56 ms 补偿下仍有 20/676 次伪超速，19 次间隔短于 30 ms。旧版蓝块日志中 5/124 次有效测速超限，打断 5 次缓降。两组均不能估计新版抓取失败率。
 - **共用接口变更（供 `codex/task2-sim` 同步）**　① `task2.json` 新增 `state_machine.descent_speed_review`、`plunge_mode`（默认 `pre_tilt_guarded`）、`pre_tilt_clearance_mm`、`pre_tilt_tilt_policy`、`pre_tilt_z_dir`、`plunge_open_loop_z_dir`、`pre_tilt_wrist_recheck`（默认 `false`）、`preferred_fixed_gap_mm`（默认 `5.5`）、`post_lift_verify` 与 `gripper_ticks.holding_max_tick_delta` / `holding_settle_s`（旧 JSON 缺省均自动回退默认值）；② `StateAction` 新增可选 `pre_tilt_* / grasp_tilt_deg / grasp_yaw_deg / plunge_final_z_mm / cube_xy_mm` 字段，`move_smooth_to` 新增可选 `upward_preload_headroom / blend_preload / check_settle_z_tol_mm` 关键字参数；③ `cube_model_rgbd.py` 新增 `PostLiftVerifyReport` 与 `verify_post_lift_grasp_rgbd`；④ `motion.jsonl` 新增 `pick_pre_tilt_done / pick_pre_tilt_recheck / pick_post_lift_verify` 事件及 `grip_sample` 停稳字段（`tick_delta / settled / post_goal_s`），既有签名与 25 mm/s、7.5 mm、5 mm 硬门限向后兼容。
-- **下一步**　保持实机暂停。按[组长决策](#handeye-task-criteria)先离线做多源联合标定，以 B2 为对照，独立留出低位和跨腕角实录，复核固定指法向偏差和碰块轨迹。验收程序尚待同步。手眼修妥后再受监护实机依次复测 `check → pick --track-only → pick --pick-only`（含两段式预调角、F6 停稳与抬升后 RGB-D 复核）及全链路叠放。仿真树 `42d3e3b` 未合并，撤离 F5 与夹指干涉仍待专责复核。
+- **下一步**　多源手眼外参已原子写回 Task 2 `wrist_camera.json` 并通过全量离线单测、P2 对抗回归与 1 轮 Codex（`gpt-6.3-astra high`）独立对抗审查。保持 `pre_tilt_wrist_recheck=false`、`max_dual_camera_xy_diff_mm=2.5` 与全部硬护栏不变，按手册顺序由组长现场监护依次复测：`scripts/task2-so101-save check` → `pick --track-only`（核对多 `F5` 下实测 `dual_camera_xy_diff_mm < 2.2 mm`）→ `pick --pick-only`（同步实机验收两段式 `pre_tilt_guarded`、F6 停稳防空抓与抬升后 RGB-D 复核）→ 全链路 `stack` 叠放。仿真树 `42d3e3b` 未合并，撤离 F5 与夹指干涉仍待专责复核。
 
 ---
 
@@ -61,6 +62,7 @@
 | [`#low338-capture`](#low338-capture) | 2026-12-22 第 13 姿转腕量化拒绝、12 姿原图复核及停止后状态 |
 | [`#low338-resume`](#low338-resume) | 2026-12-22 净空拒绝复现、跨段校核、35 mm 预检及现场抬高后上力矩 |
 | [`#low338-combined`](#low338-combined) | 2026-12-22 高位转腕补齐三姿、合并数据、分组留一与三门验收 |
+| [`#handeye-multisource-apply`](#handeye-multisource-apply) | 2026-12-22 多源联合手眼求解（`solve-multisource`）、任务导向验收（`task_oriented_v2`）、原子写回、P2 对抗回放与 Codex 6.3-astra 审查修复 |
 | [`#handeye-task-criteria`](#handeye-task-criteria) | 组长关于两项 CAD 指标的决策、同组实录对照、现行程序与待验证事项 |
 | [`#low338-review`](#low338-review) | 2026-12-22 低位数据独立复核、第 13 姿影响、两参数假设与跨日对照 |
 | [`#jaw-opening`](#jaw-opening) | 2026-12-22 原始指爪网格、四档空爪往返、Gemini 静止对照与独立验证 |
@@ -392,6 +394,27 @@ Task 2 旨在将系统从 Task 1 的 **“静态开环规划 + 悬停精修（Lo
 - 实机空爪在 Home 起步，先到 01/15 的高位过渡，再于高位转 F5 至第 13 姿角度，随后走原 13→14→15→Home。补采进程内用 35 mm 守卫，本次运行脚本快照 `capture_supplement.py` 随实采数据保留。运动日志按记录角复算最低约 46.45 mm，零净空拒绝。第 13/14/15 姿采样时最低包络分别为 49.16/65.59/95.04 mm。结束 Home 最大误差 0.225°，夹爪 2146 tick，保持力矩并释放串口。补采进程退出后以独立进程复核默认守卫为 43.6 mm。
 - 合并 `outputs/wrist-handeye-calib/low338-combined-20261222-162551` 保留两段来源及两次 Gemini 锚定。逐文件验证腕图和关节记录与来源一致，`solve --redetect` 重检 15/15 姿各 40 点，最小边距 109.60 px，采样窗口最大漂移 0.000°。结果标记 `diagnostic_only`，按 12 个目标组留一。自由解/分组留一/Gemini 锚定解 RMSE 为 1.868/2.764/2.659 px。06→08 的 F1 差 −0.176°，角点差 3.210 px，扣除模型预测的编码器变化后为 1.606 px。01→15 为跨时段配对，原始/扣除后分别为 2.434/4.709 px。
 - `verify --solution` 三门均拒绝。Gate 1 分组留一 2.764 px 超过 2.5 px。Gate 2 PCB X −6.00 mm（CAD −10.40±1.00 mm），固定指覆盖 p95 16.09 px，实拍 15/15 可测、0/15 达标。Gate 3 的 3 份跨 F5 实录中位差分别 4.31/3.32/3.29 mm，均超过 1.5 mm。保留 `solution.json`、`verify_report.json`、`gate2_jaw_tips_zoom.png` 和运动记录，未写回外参。原对话可结合高位实录作最终判断。
+
+<a id="handeye-multisource-apply"></a>
+
+### 2026-12-22 多源联合手眼标定落地、任务导向验收升级与原子写回
+
+**背景与单源复盘**　严格划分训练集与独立留出集（10 组跨日跨 `F5` 历史蓝块实录全部留出、不参与多源拟合，16:46 空爪最闭档 `1912 tick` 留出测零 FK 活动指轮廓误差），离线横评 18 组候选外参及 6 组真实历史预抓点（`213912#228`、`224245#176`、`231131#290`、`231319#257`、`231319#477`、`191214#338`）的对抗 P2 MuJoCo 接触回放（控制器读取候选外参的真实腕部 3D 估计，MuJoCo 物理块按真实残差偏移放置）：
+
+- **全部单源棋盘格解均无法放行**：`low338` 自由解因旋转激励仅 `[21.6°, 11.2°, 1.2°]` 把棋盘拉偏 `4.67 mm / 1.40°`，低位 XY 反而恶化至 `4.02 mm`，对抗 P2 仅 `1/6`；`low338` Gemini 锚定解跨 `F5` 升至 `3.32 mm` 且在 `224245#176` 实锤 P2 碰块（`4/6`）；昨日高位第 2 轮在 `191214#338` 达 `3.20 mm` 被双机门卫拦截（`5/6`）。
+- **三源物理互补与刚性 6DoF 下限**：零 FK 双指原始 STL 网格锁定相机相对夹爪刚体几何（无前五轴 FK 污染），两轮高位棋盘提供充分 3D 旋转激励（`[132.5°, 35.1°, 32.0°]`），低位 `low338` 约束真实预抓工作区。三源自由板联合优化（不强制 PCB X）在 8 组完全未见的低位跨 `F5` 蓝块实录上做到最大组中位 **`1.99 mm`**、最大单帧 **`2.13 mm`**、固定指外法向 **`[-1.79, +0.38] mm`**，已逼近将 Gate-3 蓝块纳入拟合的诊断下限（`1.81 mm`、`[-1.93, +0.75] mm`），说明剩余 `~1.8–2.0 mm` 属跨姿态 FK/柔度下限。
+
+**本次代码与配置落地（未修改 Task 1 `config/`、`src/` 或 `task2.json` 安全门限）**
+
+1. **自包含多源求解（`calibrate_wrist_handeye.py solve-multisource`）**：内置基于 Task 2 URDF 与 `wrist_roll_follower_so101_v1.stl` / `moving_jaw_so101_v1.stl` 的 `_DualJawMeshModel` 零 FK 轮廓投影器，统一归一化到像素尺度后以 `soft_l1(f_scale=3.0, x_scale="jac")` 多初值联合优化 6DoF `T_tool_cam`、全开参考角与每轮独立棋盘位姿；严禁输出至 Task 1 `config/` 或 `src/`；仅输入 `low338` 等诊断会话时自动保留 `diagnostic_only=True` 禁止 `apply`。
+2. **任务导向验收（`task_oriented_v2`）**：
+   - **Gate 1**：单会话保持 `RMSE < 2.0 / LOO < 2.5 px`；多源模式强制零 FK 活动指留出 `MAE ≤ 3.0 px`、有效棋盘格 `≥ 12` 姿、最优单轮 `RMSE ≤ 3.5 px` 与联合 `RMSE ≤ 8.5 px`（拒收纯双指零棋盘解）；
+   - **Gate 2**：按组长决策仅以固定指在 `exclude_polygons[0]` 内（`p95 ≤ 3.0 px`）为硬门限，PCB X 与旧凸包实拍照片降级为非否决诊断字段；
+   - **Gate 3**：默认覆盖 8 组跨 `F5`（`-124.2° ~ -49.5°`、`74.8°` 跨度）历史缓降实录，强制 `≥ 2` 组、`F5` 跨度 `≥ 45°`、选帧 100% 完整拟合、每组中位 `< 2.2 mm`、单帧 `< 2.5 mm` 且固定指外法向 `∈ [-2.1, +2.0] mm`；
+   - **`apply` 严格门控**：校验三门均显式 `passed=True` 且 `skipped=False`、`gate2.reference == "task_oriented_v2"`、Gate 3 含法向/单帧/跨度字段、`np.allclose(..., rtol=0.0, atol=1e-9)` 精确匹配候选矩阵。
+3. **正式求解与原子写回**：对 `opening-20261222-164634` + `214839` + `215350` + `low338-combined-20261222-162551`（`--jaw-weight 2.0 --cb-weights 0.6 0.6 1.0`）产出 `outputs/wrist-handeye-calib/multisource-20261222/{solution.json,verify_report.json}`，求解 `t = [-10.530, 70.016, -95.992] mm`、`jaw_HO = 1.72 px`、低位棋盘 XY `1.05 mm`、8 组跨 `F5` 中位 `0.31–1.99 mm` / 最大单帧 `2.13 mm` / 固定指法向 `[-1.79, +0.38] mm`（诊断 PCB X `-10.91 mm`，旧 15 张低位照片亦 `15/15` 通过），三门全过并原子写回 `task2_visual_servoing/config/wrist_camera.json`（原配置已备份于 `outputs/wrist-handeye-calib/multisource-20261222/wrist_camera.bak-20261222-173417.json`）。
+
+**离线验证与 1 轮 Codex 对抗审查**　完成 1 轮 `gpt-6.3-astra (high)` 独立只读对抗审查并修复其复现的 5 项边界漏洞（补齐对应负例单测）。最终离线验证：全量单测 **378/378 PASS**（含新增 `solve-multisource` 合成双会话恢复与全部绕过拦截单测；`test_wrist_rgbd_recovery.py` 显式保留生产 20 mm 拒收回归并在 12-19 历史夹具放宽至 25 mm 验证实拍恢复）、`run_task2_pick_stack --dry-run` 与 `--pick-only --dry-run`、IBVS 离线仿真 `4/4`、`capture --dry-run`、`codex/task2-sim@0a271f7` 近中区 `--near-grid` **48/48**（`0.85s/0.95s` 零碰块，最大滑移 `1.59 mm`）及 6 组真实预抓点对抗 P2 回放 **6/6**（零碰块，最大双机差 `2.12 mm`，最大滑移 `1.12 mm`）。未连接硬件，待受监护按 `check → pick --track-only → pick --pick-only → stack` 顺序实机验收。
 
 <a id="handeye-task-criteria"></a>
 
