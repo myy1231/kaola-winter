@@ -39,7 +39,7 @@
 >
 > **2026-12-20 交接**　[启动测深、运动双 RGB](#pick-rgb-status)及 `20:55` FIFO 排空与下探守卫已在 `213912` 实机验证通过（`pick_plunge_guard 94/94 ok=True`）；`21:39` 第 43 步远伸肩轴预紧余量不足与饱和代偿死锁已离线修复并加固分方向原始 tick 包络，待受监护复测单抓闭爪、已知位移拦截与持物切回同步 RGB-D。
 >
-> **串口**　[从臂启动恢复](#wsl-serial)仅适用于已共享的指定 CH343。运动期间不会自动重连。
+> **串口**　[从臂启动恢复](#wsl-serial)涵盖 Windows 显示已挂载但 WSL 无 USB 总线的情况。12 月 22 日恢复后实机只读采样通过。
 >
 > **窗口自检**　[WSLg 预览](#wslg-show)已通过。可用 `scripts/task2-so101 dry-run --show` 单独验证，不连接设备。
 >
@@ -62,7 +62,7 @@
   - [12 月 21 日现场停机、肩轴下压限幅、越界终止与复测边界](#field-1221) · [静止入爪与离桌核对](#static-entry)
   - [空爪启动与第一观察位](#observation-1) · [低位条件](#low-start) · [每轮桌高与容差](#pick-table)
   - [首拍超时、回抬与远伸悬停](#hover-pitch-limit) · [临时放宽对中](#hover-xy-trial)
-  - [双 RGB 取流、移位与联动切换验收](#pick-rgb-status) · [WSLg 窗口自检](#wslg-show) · [从臂串口](#wsl-serial)
+  - [双 RGB 取流、移位与联动切换验收](#pick-rgb-status) · [WSLg 窗口自检](#wslg-show) · [从臂串口与 WSL 枚举](#wsl-serial)
 - [第 1 章（详讲）：M2.1 腕部 IBVS 闭环伺服与调参实战](#第-1-章详讲m21-腕部-ibvs-闭环伺服与调参实战)
 - [第 2 章（详讲）：状态机门限、遮挡判定与盲区下探抓取](#第-2-章详讲状态机门限遮挡判定与盲区下探抓取)
   - [悬停后静止、预抓高度与动态模式](#static-descent) · [闭爪后读位、分轴预紧和回收核对](#static-lift) · [静止块缺测、夹指遮角与下探视野](#pick-view) · [采集时效、单抓选角、肩肘反向、移位开关与闭爪门限](#plunge-feedback)
@@ -272,6 +272,8 @@ flowchart TD
 <a id="wsl-serial"></a>
 
 **从臂串口（2026-12-20）**　若看到 `device reports readiness to read but returned no data`，先看 `ls -l /dev/serial/by-id/` 和 Windows 端 `usbipd list`。启动时指定节点消失会按配置序列号查找并尝试恢复一次。只使用从臂 `5B90100526` 对应的当前 BUSID，不要照搬上次的编号。若提示未共享，先在 Windows 核对设备再按提示共享。若串口仍存在，排查占用和供电。运动期间断线须先确认现场安全和机械臂状态，不能假定冻结指令已送达。[诊断证据](Task2腕部时序与缓降对照.md#serial-exclusion)。
+
+**Windows 显示 `Attached`，WSL 无设备节点（2026-12-22）**　确认机械臂已停、实机程序已退出。若 WSL 连 `/sys/bus/usb` 都没有，且本机存在对应内核模块，先在 Ubuntu 执行 `sudo modprobe -a vhci_hcd cdc_acm`。如果 Windows 仍显示 `Attached` 而 WSL 确认未枚举该设备，在 PowerShell 按本次实际 BUSID 执行 `usbipd detach --busid <BUSID>`，待 `usbipd list` 显示 `Shared` 再执行 `usbipd attach --wsl --busid <BUSID>`。对有相同现象的 Gemini 逐台处理，`dshow:USB HD Camera` 腕部相机由 Windows 取流。确认 `/dev/serial/by-id/` 下序列号正确后，在适合裸桌自检的现场运行 `scripts/task2-so101-save observe 8` 只读复测。[实机恢复记录](Task2视觉伺服与深度感知规划.md#wsl-serial) · [Microsoft USB 挂载命令](https://learn.microsoft.com/en-us/windows/wsl/connect-usb#attach-a-usb-device)。
 
 <a id="wslg-show"></a>
 

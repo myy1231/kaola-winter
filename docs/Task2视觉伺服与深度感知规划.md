@@ -2,6 +2,8 @@
 
 ## 共享进度 · 实机与 P0（2026-12-22）
 
+- **12 月 22 日 23:33 [WSL 从臂串口恢复](#wsl-serial)**　Windows 显示已挂载，Ubuntu 未枚举 USB 总线。加载 USB/IP 驱动并重新挂载从臂与 Gemini 后，裸桌自检、8 周期实机只读采样与双路原图保存均通过。抓取留待现场监护复测。
+
 - **12 月 22 日 [抬升后持物与倾角复核](#post-lift-check)**　22:06 缺触发读数，22:08 缺复核原图。已补日志并改进倾角拟合，15° 限值不变。离线随机组正常 42/42，超限拦截 30→42/42，另有压力样本漏判。待近中区实测，仿真树无需改动。
 
 - **12 月 22 日 [初始悬停偏航预对准](#hover-prealign)**　22 时四次单抓锁点均通过，正式入口默认启用，支持 `--no-hover-prealign`。27 组实录起点中启用 8 组，到缓降平均省 1.62 s。扰动回放两版均 41/48 到闭爪前，但有一增一减，最小净空下降。待同摆位实测。仿真树无需改动。
@@ -116,7 +118,7 @@
 | [`#hover-pitch-limit`](#hover-pitch-limit) | 22:22 首拍过期、F4 触顶掉高与回抬后不收敛，22:23 启动拒绝 |
 | [`#plunge-sat-deadlock`](#plunge-sat-deadlock) | 21:39 远伸下探第 43 步暂停超时：肩轴零上抬余量、饱和代偿死锁与原始 tick 包络加固 |
 | [`#plunge-bobbing-fix`](#plunge-bobbing-fix) | 20:55 实机下探取消与上下浮动死循环四重根因及离线回归 |
-| [`#wsl-serial`](#wsl-serial) | 20:51 从臂 USB/IP 断线与启动恢复 |
+| [`#wsl-serial`](#wsl-serial) | 从臂启动断线、Windows 已挂载但 WSL 未枚举的排查与复测 |
 | [`#wslg-show`](#wslg-show) | WSLg 窗口与无设备预检 |
 | [`#pick-feedback`](#pick-feedback) | 末段跟随与双向高度保护、低位起身条件及离线回归 |
 | [`#pick-rgb`](#pick-rgb) | 2026-12-20 M2.1 双 RGB 接入、量化余量、切流与历史横偏 |
@@ -970,9 +972,11 @@ replay=(.venv-arm/bin/python -B -m task2_visual_servoing.scripts.replay_static_p
 
 <a id="wsl-serial"></a>
 
-### 2026-12-20 从臂串口启动恢复
+### 从臂串口启动恢复
 
-`205052-eb9vGS` 已通过显示预检和腕部 CUDA Graph 预热，随后在握手阶段空读。20:51:02 内核报告 USB/IP 连接重置和设备移除。Windows 仍能识别从臂，重新挂载后六轴只读核验通过。重置原因未确认。启动阶段允许按配置的 CH343 序列号恢复一次，运动期间不重连、不自动续跑。26 项相关回归和带窗口单抓离线预检通过。未主动断开设备复现，未实际抓取。[现场排查](Task2实机调试与协作学习手册.md#wsl-serial)与[核验记录](Task2腕部时序与缓降对照.md#serial-exclusion)。
+**2026-12-20 20:51**　`205052-eb9vGS` 已通过显示预检和腕部 CUDA Graph 预热，随后在握手阶段空读。20:51:02 内核报告 USB/IP 连接重置和设备移除。Windows 仍能识别从臂，重新挂载后六轴只读核验通过。重置原因未确认。启动阶段允许按配置的 CH343 序列号恢复一次，运动期间不重连、不自动续跑。26 项相关回归和带窗口单抓离线预检通过。未主动断开设备复现，未实际抓取。[现场排查](Task2实机调试与协作学习手册.md#wsl-serial)与[核验记录](Task2腕部时序与缓降对照.md#serial-exclusion)。
+
+**2026-12-22 23:33**　`run-20261222-233328-JK9Wfs` 腕部预热完成后等待串口超时。Windows `usbipd state` 中从臂 `5B90100526`（当时 `3-1`）和 Gemini（当时 `2-2`）均显示挂载到本机，Ubuntu `6.18.58.1-microsoft-standard-WSL2` 中 `/sys/bus/usb` 和 `vhci_hcd` 均不存在。加载 `vhci_hcd`、`cdc_acm` 后，虚拟控制器的端口表仍为空。解除两台设备的残留挂载并逐台挂载后，从臂 by-id 恢复到 `ttyACM0`。腕部相机按 `dshow:USB HD Camera` 走 Windows，复测前已交还 Windows。`run-20261222-233616-zfTJFG` 的 `observe 8` 完成 8 周期。`run-20261222-233645-RUpIeA` 的 `observe 8 --save-frames` 再完成 8 周期，保存腕部 8 张、外置 5 张唯一帧，两轮配对核验均无异常。保存原图这轮的裸桌自检法向差 `0.77°`、高度差 `+0.38 mm`、内点 `69.9%`。验证期间保持现有力矩和位姿，未执行抓取。系统层操作仅在当前 WSL 实例生效，启动时的异常状态成因未确认。[复测与恢复步骤](Task2实机调试与协作学习手册.md#wsl-serial)。
 
 <a id="wslg-show"></a>
 
