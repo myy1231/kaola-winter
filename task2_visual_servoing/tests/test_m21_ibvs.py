@@ -2559,6 +2559,115 @@ class M21Test(unittest.TestCase):
         self.assertIs(tracker_yolo.previous, obs_rec)
         self.assertEqual(tracker_yolo.last_gate_source, "none")
 
+    def test_yolo_gate_unpads_letterbox_masks_and_preserves_strict_intersection(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from task2_visual_servoing.perception.wrist_tracker import YoloBlueGate
+
+        class _FakeTensor:
+            def __init__(self, arr: np.ndarray):
+                self._arr = arr
+
+            def detach(self):
+                return self
+
+            def cpu(self):
+                return self
+
+            def numpy(self):
+                return self._arr
+
+        class _FakeBoxes:
+            def __init__(self, conf_arr: np.ndarray):
+                self.conf = _FakeTensor(conf_arr)
+                self._n = len(conf_arr)
+
+            def __len__(self):
+                return self._n
+
+        def _make_gate(raw_masks: np.ndarray, scores: np.ndarray) -> YoloBlueGate:
+            gate = YoloBlueGate.__new__(YoloBlueGate)
+            gate._graph = None
+            gate.model = Mock()
+            gate.imgsz = 640
+            gate.conf = 0.45
+            gate.class_id = 0
+            gate.device = "cpu"
+            gate.half = False
+            result = SimpleNamespace(
+                boxes=_FakeBoxes(scores),
+                masks=SimpleNamespace(data=_FakeTensor(raw_masks)),
+            )
+            gate.model.predict.return_value = [result]
+            return gate
+
+        # 1. 1280x720 原图按 LetterBox 缩放到 360x640 再上下各补 12 px -> 384x640：
+        #    直接 resize 会把底/顶部目标向中心压缩 ~13-16 px；先扣填充再缩放必须精确还原。
+        h, w = 720, 1280
+        bgr = np.zeros((h, w, 3), np.uint8)
+        for y0, y1 in ((60, 220), (400, 612)):
+            gt = np.zeros((h, w), np.float32)
+            gt[y0:y1, 626:842] = 1.0
+            padded = np.zeros((384, 640), np.float32)
+            padded[12:372, :] = cv2.resize(gt, (640, 360), interpolation=cv2.INTER_LINEAR)
+            gate = _make_gate(padded[None].astype(np.float16), np.array([0.94], dtype=np.float32))
+            outputs = gate.predict_masks(bgr)
+            self.assertEqual(len(outputs), 1)
+            _, mask = outputs[0]
+            self.assertEqual(mask.shape, (h, w))
+            ys, xs = np.where(mask > 0)
+            self.assertLessEqual(abs(int(ys.min()) - y0), 1)
+            self.assertLessEqual(abs(int(ys.max()) - (y1 - 1)), 1)
+            self.assertLessEqual(abs(int(xs.min()) - 626), 1)
+            self.assertLessEqual(abs(int(xs.max()) - 841), 1)
+
+        # 2. 竖图（左右填充）及同尺寸原图掩膜均应正确还原。
+        portrait_gt = np.zeros((1280, 720), np.float32)
+        portrait_gt[400:700, 460:640] = 1.0
+        portrait_pad = np.zeros((640, 384), np.float32)
+        portrait_pad[:, 12:372] = cv2.resize(portrait_gt, (360, 640), interpolation=cv2.INTER_LINEAR)
+        p_out = _make_gate(portrait_pad[None], np.array([0.9], dtype=np.float32)).predict_masks(
+            np.zeros((1280, 720, 3), np.uint8)
+        )
+        pys, pxs = np.where(p_out[0][1] > 0)
+        self.assertLessEqual(abs(int(pxs.min()) - 460), 1)
+        self.assertLessEqual(abs(int(pxs.max()) - 639), 1)
+        self.assertLessEqual(abs(int(pys.min()) - 400), 1)
+        self.assertLessEqual(abs(int(pys.max()) - 699), 1)
+
+        # 3. 端到端闭环：384x640 LetterBox 掩膜经 YoloBlueGate 还原后与纯 HSV 定位一致，
+        #    同时保持严格逐像素交集，面对紧贴蓝块底边的蓝色干扰条不会外泄。
+        q = self.pose((230.0, -20.0, 100.0))
+        cube = np.array([230.0, -20.0, 40.0])
+        img_cube = render_top(self.kin, q, cube, self.cfg["image_size"])
+        true_mask = (img_cube[:, :, 0] > 180).astype(np.float32)
+        padded_cube = np.zeros((384, 640), np.float32)
+        padded_cube[12:372, :] = cv2.resize(true_mask, (640, 360), interpolation=cv2.INTER_LINEAR)
+        gate_cube = _make_gate(padded_cube[None], np.array([0.95], dtype=np.float32))
+
+        tracker_hsv = WristBlueTracker(self.cfg, self.kin, yolo_gate=False)
+        tracker_yolo = WristBlueTracker(self.cfg, self.kin, yolo_gate=gate_cube)
+        obs_hsv = tracker_hsv.observe(img_cube, 0.0, q, np.zeros(5), float(cube[2]))
+        obs_yolo = tracker_yolo.observe(img_cube, 0.0, q, np.zeros(5), float(cube[2]))
+        self.assertIsNotNone(obs_hsv)
+        self.assertIsNotNone(obs_yolo)
+        self.assertLess(float(np.linalg.norm(obs_yolo.center_base_mm[:2] - obs_hsv.center_base_mm[:2])), 0.05)
+
+        # 紧贴蓝块右侧叠加小条蓝色干扰（曾导致连通域方案偏 1.76 mm）：严格交集应保持稳健。
+        ys, xs = np.where(true_mask > 0.5)
+        img_touching = img_cube.copy()
+        cv2.rectangle(
+            img_touching,
+            (int(xs.max()) + 1, int(ys.min())),
+            (min(w - 1, int(xs.max()) + 28), int(ys.max())),
+            (235, 110, 20),
+            -1,
+        )
+        tracker_touch = WristBlueTracker(self.cfg, self.kin, yolo_gate=gate_cube)
+        obs_touch = tracker_touch.observe(img_touching, 0.0, q, np.zeros(5), float(cube[2]))
+        self.assertIsNotNone(obs_touch)
+        self.assertLess(float(np.linalg.norm(obs_touch.center_base_mm[:2] - obs_hsv.center_base_mm[:2])), 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

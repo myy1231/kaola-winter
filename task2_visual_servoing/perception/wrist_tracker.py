@@ -151,6 +151,24 @@ class YoloBlueGate:
             pass
         return "cpu"
 
+    @staticmethod
+    def _unpad_and_resize_mask(raw: np.ndarray, height: int, width: int) -> np.ndarray:
+        """扣除 YOLO LetterBox 居中填充后再缩放到原图尺寸，避免纵横比压缩导致目标边缘被裁切。"""
+        mh, mw = raw.shape[:2]
+        if (mh, mw) == (height, width):
+            return raw
+        gain = min(mh / height, mw / width)
+        content_h = max(int(round(height * gain)), 1)
+        content_w = max(int(round(width * gain)), 1)
+        top = max(0, int(round((mh - content_h) / 2.0 - 0.1)))
+        left = max(0, int(round((mw - content_w) / 2.0 - 0.1)))
+        bottom = min(mh, top + content_h)
+        right = min(mw, left + content_w)
+        cropped = raw[top:bottom, left:right]
+        if cropped.shape == (height, width):
+            return cropped
+        return cv2.resize(cropped.astype(np.float32, copy=False), (width, height), interpolation=cv2.INTER_LINEAR)
+
     def predict_masks(self, bgr: np.ndarray) -> list[tuple[float, np.ndarray]]:
         """返回按置信度降序排列的 (score, binary_uint8_mask) 列表，尺寸与输入图一致。"""
         if self.model is None:
@@ -174,7 +192,7 @@ class YoloBlueGate:
         outputs: list[tuple[float, np.ndarray]] = []
         for score, raw in zip(scores, masks_data):
             if raw.shape != (height, width):
-                raw = cv2.resize(raw.astype(np.float32), (width, height), interpolation=cv2.INTER_LINEAR)
+                raw = self._unpad_and_resize_mask(raw, height, width)
             binary = (raw >= 0.5).astype(np.uint8) * 255
             if np.any(binary):
                 outputs.append((float(score), binary))
