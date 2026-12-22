@@ -25,19 +25,22 @@ usage() {
   cat <<'EOF'
 task2-so101 [子命令] [选项] — 启动 Task 2 视觉伺服与 RGB-D 叠放程序
 
-空爪 pick、pick --track-only 和完整流程会先回第一观察位，再启动 Gemini 自检。
-check 与 observe 保持只读，持物 stack 跳过归位。
+空爪 pick、pick --track-only 和完整流程启动时会自动执行无限制初始化（先原地平滑张开夹爪，
+再平滑回第一观察位 home_deg），再启动 Gemini 自检。
+init 为独立初始化命令；check 与 observe 保持只读；持物 stack 跳过初始化。
 
 常用子命令（可与任意原脚本选项组合）：
-  (无参数)        运行完整 Task 2：M2.1 追抓蓝块 + M2.2 对齐叠放绿块 + 回 Home
+  (无参数)        运行完整 Task 2：自动初始化 + M2.1 追抓蓝块 + M2.2 对齐叠放绿块 + 回 Home
+  init [选项]     独立无限制初始化：先原地平滑张开夹爪，再平滑回第一观察位 home_deg 后退出
   observe N       仅读取 N 个周期，须提供 --motion-log，推荐用 task2-so101-save observe N
-  pick [选项]     仅运行 M2.1 追抓蓝块并抬起（等价 --pick-only）
-  stack [选项]    仅运行 M2.2 叠放已夹持蓝块（等价 --m22-only）
+  pick [选项]     自动初始化后仅运行 M2.1 追抓蓝块并抬起（等价 --pick-only）
+  stack [选项]    仅运行 M2.2 叠放已夹持蓝块（等价 --m22-only，跳过开爪初始化）
   check [选项]    只读桌面绿/蓝块 RGB-D 体检（不动机械臂）
   check --plane-only  只验 Gemini 启动裸桌平面，无需摆放物块
   dry-run [选项]  离线运动学与净空预检，加 --show 可测试窗口（不动机械臂）
 
 示例：
+  task2-so101 init
   task2-so101 dry-run
   task2-so101 check
   task2-so101 pick --track-only --show
@@ -56,6 +59,10 @@ case "$1" in
   -h|--help)
     usage
     exec "$python_bin" -m task2_visual_servoing.scripts.run_task2_pick_stack --help
+    ;;
+  init)
+    shift
+    exec "$python_bin" -u -m task2_visual_servoing.scripts.run_task2_pick_stack --init-only "$@"
     ;;
   observe)
     shift

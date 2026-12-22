@@ -516,15 +516,19 @@ class SO101ServoBus:
         self._last_settled_goal = (prior.copy(), pose.copy())
         return prior, before_write
 
-    def configure_servo_mode(self, acceleration: int = 25, *, preserve_gripper_goal: bool = False) -> None:
+    def configure_servo_mode(self, acceleration: int = 25, *, preserve_gripper_goal: bool = False,
+                             check_cartesian_safety: bool = True) -> None:
         """在当前位置安全、健康和力矩状态核验通过后设置位置模式。
 
         acceleration 为舵机寄存器值。先写当前位置 tick 作目标，再启用未上力矩的轴。
+        当 check_cartesian_safety=False（仅用于无限制初始化复位）时，跳过工作区与桌面净空
+        笛卡尔校验，但仍强制保留舵机健康、校准 tick 范围、混态力矩检查、防漂移与回读校验。
         """
         if not 10 <= acceleration <= 100:
             raise ValueError("Servo acceleration must be in [10, 100]")
         current, ticks = self.motor_snapshot()
-        self.kin.check_step_safety(current[:5], current[:5])
+        if check_cartesian_safety:
+            self.kin.check_step_safety(current[:5], current[:5])
         self.check_servo_health()
         powered = {m: bool(self.bus.read("Torque_Enable", m, normalize=False)) for m in MOTORS}
         if any(powered[m] for m in JOINTS) and not all(powered[m] for m in JOINTS):
@@ -560,7 +564,8 @@ class SO101ServoBus:
         self._brake_applied = False
         self.bus.write("Torque_Limit", "gripper", self.cfg["gripper_ticks"]["close_torque_limit"])
         latest, latest_ticks = self.motor_snapshot()
-        self.kin.check_step_safety(latest[:5], latest[:5])
+        if check_cartesian_safety:
+            self.kin.check_step_safety(latest[:5], latest[:5])
         max_drift = self.cfg["motion"]["fast_step_deg"]
         max_gripper_drift = self.cfg["motion"]["gripper_step"]
         if (float(np.max(abs(latest[:5] - current[:5]))) > max_drift
@@ -575,7 +580,8 @@ class SO101ServoBus:
         drift_error = "Arm or gripper drifted after startup Goal_Position write before torque enable"
         try:
             confirm_pose, confirm_ticks = self.motor_snapshot()
-            self.kin.check_step_safety(confirm_pose[:5], confirm_pose[:5])
+            if check_cartesian_safety:
+                self.kin.check_step_safety(confirm_pose[:5], confirm_pose[:5])
         except ValueError as err:
             raise RuntimeError(drift_error) from err
         if (float(np.max(abs(confirm_pose[:5] - latest[:5]))) > max_drift
@@ -709,6 +715,262 @@ class SO101ServoBus:
             self._check_ticks(ticks)
             return decoded, ticks
         raise ValueError("No adjacent tick goal satisfies pose and step limits")
+
+    def _quantized_joint_goal_unrestricted(
+        self,
+        q_deg: np.ndarray,
+        actual_q: np.ndarray,
+        reference_q: np.ndarray,
+        low: np.ndarray,
+        high: np.ndarray,
+        *,
+        max_step: float,
+        max_feedback_step: float,
+    ) -> tuple[np.ndarray, dict[str, int]]:
+        """无笛卡尔工作区/桌高拦截的五轴量化选 tick，仅保留关节包围盒、步长与校准行程约束。"""
+        goal = np.asarray(q_deg, dtype=float)
+        if goal.shape != (5,) or not np.isfinite(goal).all():
+            raise ValueError("Expected five finite joint angles")
+        if np.any(goal < low - 1e-6) or np.any(goal > high + 1e-6):
+            raise ValueError("Init goal exceeds allowed joint recovery envelope")
+        if float(np.max(abs(goal - reference_q))) > max_step + 1e-8:
+            raise ValueError(f"Init joint step exceeds {max_step:.3f}°")
+        idx = int(np.argmax(abs(goal - actual_q)))
+        if abs(goal[idx] - actual_q[idx]) > max_feedback_step + 1e-8:
+            raise ValueError(
+                f"Init goal differs from feedback by more than {max_feedback_step:g}° on "
+                f"{JOINTS[idx]} (actual={actual_q[idx]:.2f}°, goal={goal[idx]:.2f}°)"
+            )
+        ids = {name: self.bus.motors[name].id for name in JOINTS}
+        encoded = self.bus._unnormalize({ids[name]: float(val) for name, val in zip(JOINTS, goal, strict=True)})
+        encoded_actual = self.bus._unnormalize(
+            {ids[name]: float(val) for name, val in zip(JOINTS, actual_q, strict=True)})
+        encoded_prev = self.bus._unnormalize(
+            {ids[name]: float(val) for name, val in zip(JOINTS, reference_q, strict=True)})
+        decoded = np.empty(5, dtype=float)
+        ticks: dict[str, int] = {}
+        for index, name in enumerate(JOINTS):
+            spec = self.bus.calibration[name]
+
+            def nearest_tick(base: int, angle: float) -> int:
+                adjacent = (max(spec.range_min, min(spec.range_max, t)) for t in (base, base + 1))
+                return min(adjacent, key=lambda t: abs(self._decode({name: t})[0] - angle))
+
+            base_t = encoded[ids[name]]
+            actual_t = nearest_tick(encoded_actual[ids[name]], actual_q[index])
+            prev_t = nearest_tick(encoded_prev[ids[name]], reference_q[index])
+            best: tuple[float, int, float] | None = None
+            for cand in dict.fromkeys((base_t, base_t + 1, prev_t, actual_t)):
+                if spec.range_min <= cand <= spec.range_max:
+                    ang = float(self._decode({name: cand})[0])
+                    if (low[index] - 1e-6 <= ang <= high[index] + 1e-6
+                            and abs(ang - reference_q[index]) <= max_step + 1e-8
+                            and abs(ang - actual_q[index]) <= max_feedback_step + 1e-8):
+                        err = (ang - goal[index]) ** 2
+                        if best is None or err < best[0]:
+                            best = (err, cand, ang)
+            if best is None:
+                raise ValueError(f"No calibrated tick satisfies init step limit on {name}")
+            ticks[name] = best[1]
+            decoded[index] = best[2]
+        self._check_ticks(ticks)
+        return decoded, ticks
+
+    def open_gripper_smoothly(
+        self,
+        bounds: Bounds,
+        *,
+        check_cancel: Callable[[], bool] | None = None,
+        label: str = "Init open gripper",
+    ) -> dict[str, int | bool]:
+        """原地平滑张开夹爪至配置 open_tick，不改写前五轴目标，不做空爪/工作区拦截。"""
+        open_tick = int(self.cfg["gripper_ticks"]["open_tick"])
+        self._check_ticks({"gripper": open_tick})
+        try:
+            if check_cancel is not None and check_cancel():
+                raise MotionCanceled("Guard canceled gripper open")
+            self._restore_acceleration()
+            _, ticks = self.motor_snapshot()
+            start_tick = int(ticks["gripper"])
+            cal = self.bus.calibration["gripper"]
+            step = int((cal.range_max - cal.range_min) * self.cfg["motion"]["gripper_step"] / 100.0)
+            step = min(16, max(1, step))
+            self.bus.write("Torque_Limit", "gripper", int(self.cfg["gripper_ticks"]["close_torque_limit"]))
+            moved = abs(start_tick - open_tick) > 10
+            self._log_motion("init_gripper_start", label=label, start_tick=start_tick,
+                             target_tick=open_tick, moved=moved)
+            command = start_tick
+            tick = start_tick
+            settle_frames = 0
+            deadline = time.monotonic() + 3.5
+            while time.monotonic() < deadline:
+                stamp = time.monotonic()
+                if check_cancel is not None and check_cancel():
+                    raise MotionCanceled("Guard canceled gripper open")
+                if command != open_tick:
+                    command += int(np.clip(open_tick - command, -step, step))
+                    self._check_ticks({"gripper": command})
+                    self._write_goals({"gripper": command})
+                elif start_tick != open_tick and settle_frames == 0:
+                    self._write_goals({"gripper": open_tick})
+                _, live_ticks = self.motor_snapshot()
+                tick = int(live_ticks["gripper"])
+                if command == open_tick and abs(tick - open_tick) <= 15:
+                    settle_frames += 1
+                    if settle_frames >= 2:
+                        self._log_motion("init_gripper_done", label=label, start_tick=start_tick,
+                                         end_tick=tick, target_tick=open_tick, moved=moved)
+                        return {
+                            "moved": moved,
+                            "start_tick": start_tick,
+                            "end_tick": tick,
+                            "target_tick": open_tick,
+                        }
+                else:
+                    settle_frames = 0
+                time.sleep(max(0.0, 0.025 - (time.monotonic() - stamp)))
+            raise RuntimeError(
+                f"{label} failed to reach open_tick={open_tick} within timeout (actual={tick})"
+            )
+        except BaseException as error:
+            self._freeze_after_error(bounds, error, preserve_gripper_goal=False)
+            raise
+
+    def move_joints_unrestricted(
+        self,
+        q_target_deg: np.ndarray,
+        bounds: Bounds,
+        *,
+        check_cancel: Callable[[], bool] | None = None,
+        label: str = "Init move",
+        max_step_deg: float | None = None,
+    ) -> dict[str, object]:
+        """解除桌面净空与工作区拦截的慢速平滑五轴复位，仅保留关节限位、步长限速与堵转跟踪保护。"""
+        target_q = np.asarray(q_target_deg, dtype=float)
+        if target_q.shape != (5,) or not np.isfinite(target_q).all():
+            raise ValueError("Expected five finite target joint angles")
+        if np.any(target_q < bounds[0] - 1e-8) or np.any(target_q > bounds[1] + 1e-8):
+            raise ValueError("Init target joint angle exceeds effective bounds")
+        self._last_sent_q = self._last_sent_gripper = self._last_settled_goal = None
+        self._last_settled_tol_deg = PRELOAD_GOAL_TOL_DEG
+        self._last_settled_preload_bounds = None
+        motion = self.cfg["motion"]
+        quantization = max(360.0 / (self.bus.model_resolution_table[self.bus.motors[m].model] - 1)
+                           for m in JOINTS)
+        step_cap = float(motion["fine_step_deg"])
+        if max_step_deg is not None:
+            if not np.isfinite(max_step_deg) or max_step_deg <= quantization:
+                raise ValueError("max_step_deg must be finite and larger than one encoder tick")
+            step_cap = min(step_cap, float(max_step_deg))
+        dt = 1.0 / float(motion["control_hz"])
+        tol = float(motion["fine_settle_deg"])
+        correction_limit = float(motion["gravity_feedforward_limit_deg"])
+        try:
+            if check_cancel is not None and check_cancel():
+                raise MotionCanceled("Guard canceled unrestricted init move")
+            self._restore_acceleration()
+            start, _ = self.motor_snapshot()
+            start_q = start[:5].copy()
+            if float(np.max(abs(start_q - target_q))) <= tol:
+                self._log_motion("init_move_done", label=label, actual=start, target=target_q, moved=False)
+                return {"moved": False, "actual_deg": start_q.tolist()}
+            # 允许起点略超软限位时单调收敛回 bounds 内的目标，绝不向更外侧扩展。
+            lo = np.minimum(bounds[0], start_q)
+            hi = np.maximum(bounds[1], start_q)
+            samples = list(minimum_jerk_samples(start_q, target_q, np.full(5, step_cap - quantization)))
+            self._log_motion("smooth_start", label=label, actual=start, origin=start,
+                             target=np.r_[target_q, start[-1]], ff=np.zeros(5), steps=len(samples))
+            sent = start_q.copy()
+            for step_idx, sample in enumerate(samples, 1):
+                tick_start = time.monotonic()
+                if check_cancel is not None and check_cancel():
+                    raise MotionCanceled("Guard canceled unrestricted init move")
+                actual, _ = self.motor_snapshot()
+                diff = actual[:5] - sent
+                worst = int(np.argmax(abs(diff)))
+                if abs(diff[worst]) > SMOOTH_TRACKING_LIMIT_DEG:
+                    raise RuntimeError(
+                        f"{label} feedback diverged on {JOINTS[worst]} "
+                        f"(error={diff[worst]:+.2f}°, limit={SMOOTH_TRACKING_LIMIT_DEG:g}°)"
+                    )
+                goal = np.clip(sample, lo, hi)
+                decoded, ticks = self._quantized_joint_goal_unrestricted(
+                    goal, actual[:5], sent, lo, hi,
+                    max_step=step_cap, max_feedback_step=SMOOTH_FEEDBACK_LIMIT_DEG,
+                )
+                self._write_goals(ticks)
+                sent = decoded
+                self._log_motion("smooth_moving", label=label, step=step_idx,
+                                 tick_ms=round((time.monotonic() - tick_start) * 1000.0, 2),
+                                 actual=actual, intended=goal, sent=sent)
+                time.sleep(max(0.0, dt - (time.monotonic() - tick_start)))
+
+            # 到位稳定与温和重力静差微调。
+            settle_frames = 0
+            stable_frames = 0
+            trim_steps = 0
+            prev_actual: np.ndarray | None = None
+            trim_cooldown_until = 0.0
+            trim_low = np.maximum(bounds[0], target_q - correction_limit)
+            trim_high = np.minimum(bounds[1], target_q + correction_limit)
+            deadline = time.monotonic() + 3.5
+            actual, _ = self.motor_snapshot()
+            while time.monotonic() < deadline:
+                tick_start = time.monotonic()
+                if check_cancel is not None and check_cancel():
+                    raise MotionCanceled("Guard canceled unrestricted init settling")
+                actual, _ = self.motor_snapshot()
+                diff = actual[:5] - sent
+                worst = int(np.argmax(abs(diff)))
+                if abs(diff[worst]) > SMOOTH_TRACKING_LIMIT_DEG:
+                    raise RuntimeError(
+                        f"{label} feedback diverged during settling on {JOINTS[worst]} "
+                        f"(error={diff[worst]:+.2f}°, limit={SMOOTH_TRACKING_LIMIT_DEG:g}°)"
+                    )
+                self._log_motion("smooth_settling", label=label, actual=actual, sent=sent, trim_steps=trim_steps)
+                err = target_q - actual[:5]
+                max_err = float(np.max(abs(err)))
+                stable = prev_actual is not None and float(np.max(abs(actual[:5] - prev_actual))) <= 0.20
+                prev_actual = actual[:5].copy()
+                if max_err <= tol:
+                    settle_frames += 1
+                    if settle_frames >= int(motion["precise_settle_frames"]):
+                        self._last_settled_goal = (sent.copy(), actual[:5].copy())
+                        self._log_motion("smooth_done", label=label, actual=actual, sent=sent, trim_steps=trim_steps)
+                        return {"moved": True, "actual_deg": actual[:5].tolist()}
+                else:
+                    settle_frames = 0
+                now = time.monotonic()
+                if now < trim_cooldown_until or not stable:
+                    stable_frames = 0
+                else:
+                    stable_frames += 1
+                if stable_frames >= 3 and trim_steps < 8 and max_err > 0.30:
+                    delta = np.where(abs(err) > 0.30, np.clip(0.55 * err, -0.35, 0.35), 0.0)
+                    cand = np.clip(sent + delta, trim_low, trim_high)
+                    if float(np.max(abs(cand - sent))) > 1e-4:
+                        decoded, ticks = self._quantized_joint_goal_unrestricted(
+                            cand, actual[:5], sent,
+                            trim_low, trim_high,
+                            max_step=step_cap, max_feedback_step=SMOOTH_FEEDBACK_LIMIT_DEG,
+                        )
+                        if not np.allclose(decoded, sent, atol=1e-4):
+                            self._write_goals(ticks)
+                            sent = decoded
+                            trim_steps += 1
+                            stable_frames = 0
+                            trim_cooldown_until = now + 0.12
+                time.sleep(max(0.0, dt - (time.monotonic() - tick_start)))
+            actual, _ = self.motor_snapshot()
+            max_err = float(np.max(abs(target_q - actual[:5])))
+            if max_err <= tol:
+                self._last_settled_goal = (sent.copy(), actual[:5].copy())
+                self._log_motion("smooth_done", label=label, actual=actual, sent=sent, trim_steps=trim_steps)
+                return {"moved": True, "actual_deg": actual[:5].tolist()}
+            raise RuntimeError(f"{label} did not settle within {tol:g}° (max_err={max_err:.2f}°)")
+        except BaseException as error:
+            self._freeze_after_error(bounds, error, preserve_gripper_goal=False)
+            raise
 
     def _gravity_goal(self, target: np.ndarray, z_dir: str | None, limit_deg: float, *,
                       start: np.ndarray | None = None) -> np.ndarray:

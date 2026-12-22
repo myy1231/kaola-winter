@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from functools import partial
+from typing import Any
 
 import numpy as np
 
@@ -13,6 +14,95 @@ from ..core.servo_bus import SO101ServoBus
 # 19:32 专项起身的肩轴行程和切入多轴归位的实测包络下限。
 LOW_START_MM = 90.
 _SHOULDER_LIFT = "Shoulder lift"
+_OPEN_GRIPPER_TOL_TICKS = 15
+
+
+def unrestricted_observation_segments(
+    cfg: dict,
+    bounds: Bounds,
+    current: np.ndarray,
+) -> list[tuple[str, np.ndarray]]:
+    """生成无桌面/工作区拦截的柔和回观察位 1（home_deg）分段路点。
+
+    底座角差较大且上臂未到位时，先保持当前底座方向将上臂抬回 home 姿态，再转底座回 home。
+    """
+    home = np.asarray(cfg["home_deg"], dtype=float)
+    q = np.asarray(current, dtype=float)[:5]
+    tol = float(cfg["motion"]["fine_settle_deg"])
+    if float(np.max(abs(q - home))) <= tol:
+        return []
+    path: list[tuple[str, np.ndarray]] = []
+    if abs(q[0] - home[0]) > tol and float(np.max(abs(q[1:] - home[1:]))) > tol:
+        via = home.copy()
+        via[0] = float(np.clip(q[0], bounds[0][0], bounds[1][0]))
+        if float(np.max(abs(via - q))) > tol and abs(via[0] - home[0]) > tol:
+            path.append(("Startup lift", via))
+    path.append(("Observation 1", home))
+    return path
+
+
+def initialize_observation_start(
+    cfg: dict,
+    kin: SO101Kinematics,
+    arm: SO101ServoBus,
+    bounds: Bounds,
+    *,
+    poll: Callable[[], bool] | None = None,
+    motion_log: Callable[[dict], None] | None = None,
+    label_prefix: str = "Init",
+    on_before_motion: Callable[[], None] | None = None,
+) -> dict[str, Any]:
+    """无业务前置限制的 Task 2 启动初始化：先原地平滑张开夹爪，再平滑回到观察位 1。
+
+    解除空爪/持物、低位起姿及工作区/桌面净空拦截，仅保留舵机健康、关节限位与慢速平滑防猛甩。
+    """
+    del kin  # 保留统一签名，初始化阶段不施加笛卡尔工作区/桌高拦截。
+    home = np.asarray(cfg["home_deg"], dtype=float)
+    tol = float(cfg["motion"]["fine_settle_deg"])
+    open_tick = int(cfg["gripper_ticks"]["open_tick"])
+    if poll is not None and poll():
+        raise RuntimeError("Initialization canceled before servo configuration")
+    arm.configure_servo_mode(
+        int(cfg["motion"]["acceleration"]),
+        preserve_gripper_goal=False,
+        check_cartesian_safety=False,
+    )
+    if on_before_motion is not None:
+        on_before_motion()
+    grip_info = arm.open_gripper_smoothly(
+        bounds,
+        check_cancel=poll,
+        label=f"{label_prefix} open gripper",
+    )
+    actual, _ = arm.motor_snapshot()
+    segments = unrestricted_observation_segments(cfg, bounds, actual[:5])
+    for seg_label, goal in segments:
+        arm.move_joints_unrestricted(
+            goal,
+            bounds,
+            check_cancel=poll,
+            label=f"{label_prefix} {seg_label}",
+        )
+    actual, ticks = arm.motor_snapshot()
+    arm_err = float(np.max(abs(actual[:5] - home)))
+    if not arm_err <= tol:
+        raise RuntimeError(f"Observation 1 feedback error {arm_err:.2f} deg")
+    grip_tick = int(ticks["gripper"])
+    if abs(grip_tick - open_tick) > _OPEN_GRIPPER_TOL_TICKS:
+        raise RuntimeError(
+            f"Observation 1 gripper did not reach open_tick={open_tick} (actual={grip_tick})"
+        )
+    result = {
+        "actual_deg": actual[:5].tolist(),
+        "gripper_tick": grip_tick,
+        "moved": bool(segments),
+        "gripper_moved": bool(grip_info.get("moved", False)),
+        "segments": [label for label, _ in segments],
+        "unrestricted_init": True,
+    }
+    if motion_log is not None:
+        motion_log({"event": "observation_1", **result})
+    return result
 
 
 def check_observation_clearance(cfg: dict, kin: SO101Kinematics, start: np.ndarray, goal: np.ndarray) -> None:

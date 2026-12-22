@@ -29,7 +29,7 @@ from ..control.m21_state_machine import State as PickState
 from ..control.m22_state_machine import ActionType, M22StateMachine, State, StateAction, normalize_hand_status
 from ..control.observation_start import (
     LOW_START_MM, check_observation_clearance as _check_observation_clearance, execute_observation_path,
-    observation_path as _observation_path,
+    initialize_observation_start, observation_path as _observation_path,
 )
 from ..control.pbvs_controller import LookAtBothPBVSController
 from ..core.kinematics import Bounds, SO101Kinematics
@@ -50,6 +50,8 @@ from .run_m21_ibvs_pick import _annotated_overlay, _preflight_highgui, _save_ove
 def _arguments(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--init-only", action="store_true",
+                      help="Unrestricted startup init: smoothly open gripper to open_tick and move to Observation 1 (home_deg), then exit")
     mode.add_argument("--pick-only", action="store_true", help="Pick and lift the blue cube, then exit")
     mode.add_argument("--m22-only", action="store_true", help="Start with an already-grasped blue cube")
     for key, help_text in (
@@ -76,6 +78,12 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--sdk-path")
     parser.add_argument("--config", type=Path)
     args = parser.parse_args(argv)
+    if args.init_only and (
+        args.dry_run or args.track_only or args.relax_hover_xy or args.disable_hand_guard
+        or args.observe_samples is not None or args.sync_frames or args.wrist_frames is not None
+        or args.compare_frames or args.show
+    ):
+        parser.error("--init-only cannot be combined with dry-run, camera/frame recording, observe or tracking flags")
     if args.relax_hover_xy and (not args.pick_only or args.track_only or args.observe_samples is not None
                                 or args.dry_run):
         parser.error("--relax-hover-xy requires a live --pick-only grasp")
@@ -1844,6 +1852,35 @@ def _check_observation_pose(cfg: dict, actual: np.ndarray) -> None:
         raise RuntimeError(f"Observation 1 feedback error {error:.2f} deg")
 
 
+def _run_init_only(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
+    """独立无限制初始化：原地平滑张开夹爪至 open_tick，再平滑回观察位 1（home_deg）并保力矩停稳。"""
+    with ExitStack() as cleanup:
+        motion_log = None
+        if args.motion_log is not None:
+            motion_log = cleanup.enter_context(_MotionLog(args.motion_log, exclusive=False))
+        arm = SO101ServoBus(cfg, kin, motion_logger=motion_log, sync_health=True)
+        arm.connect()
+        cleanup.callback(arm.disconnect)
+        bounds = arm.read_joint_bounds()
+        live = _LiveArm(arm, bounds, args, motion_log)
+        cleanup.callback(live.close)
+        print("Task 2 初始化 / Init -> 先原地张开夹爪，再平滑回观察位 1 (home_deg)", flush=True)
+        result = initialize_observation_start(
+            cfg, kin, arm, bounds,
+            poll=live.poll,
+            motion_log=motion_log,
+            label_prefix="Init",
+            on_before_motion=lambda: cleanup.callback(live.cleanup),
+        )
+        print(
+            f"Task 2 初始化完成 / Init done  home={np.round(result['actual_deg'], 2).tolist()} "
+            f"gripper_tick={result['gripper_tick']} moved={result['moved']} gripper_moved={result['gripper_moved']}",
+            flush=True,
+        )
+        live.completed = True
+        return 0
+
+
 def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
     _validate_live_hand_guard(cfg, args)
     if args.save_overlay is not None:
@@ -1920,34 +1957,24 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
         live.gemini_frames = external_frames
         cleanup.callback(live.close)
         actual, ticks = arm.motor_snapshot()
-        kin.check_step_safety(actual[:5], actual[:5], bounds=bounds)
         live.poll()
-        if args.m22_only and not live.holding_ok(ticks["gripper"]):
-            raise RuntimeError("M2.2 only requires a verified, already-held blue cube")
-        prior = before_write = None
-        if enter_observation:
-            if kin.minimum_envelope_z_mm(actual[:5]) < LOW_START_MM:
-                # 低位重写实测 tick 会丢失重力预紧。只续接经稳定性复核的在用目标。
-                prior, verify_prior = arm.resume_open_pose(
-                    actual[:5], bounds, step_guard=partial(_check_observation_clearance, cfg, kin))
-
-                def before_write() -> None:
-                    # 复核失败时保留原目标。首写即使通信失败，也必须执行清理冻结。
-                    verify_prior()
-                    cleanup.callback(live.cleanup)
-
-            path = _observation_path(cfg, kin, bounds, actual[:5], ticks["gripper"], prior=prior)
-        if args.observe_samples is None and prior is None:
-            arm.configure_servo_mode(cfg["motion"]["acceleration"], preserve_gripper_goal=args.m22_only)
+        if args.m22_only:
+            kin.check_step_safety(actual[:5], actual[:5], bounds=bounds)
+            if not live.holding_ok(ticks["gripper"]):
+                raise RuntimeError("M2.2 only requires a verified, already-held blue cube")
+            arm.configure_servo_mode(cfg["motion"]["acceleration"], preserve_gripper_goal=True)
             cleanup.callback(live.cleanup)
-        if enter_observation:
-            print("M2.1 第一观察位 / Observation 1  home_deg", flush=True)
-            execute_observation_path(cfg, kin, arm, bounds, path, live.poll, before_write)
-            actual, _ = arm.motor_snapshot()
-            _check_observation_pose(cfg, actual)
-            if motion_log is not None:
-                motion_log({"event": "observation_1", "actual_deg": actual[:5].tolist(),
-                            "moved": bool(path)})
+        elif args.observe_samples is not None:
+            kin.check_step_safety(actual[:5], actual[:5], bounds=bounds)
+        elif enter_observation:
+            print("M2.1 初始化 / Init -> 原地张开夹爪并回第一观察位 Observation 1 (home_deg)", flush=True)
+            initialize_observation_start(
+                cfg, kin, arm, bounds,
+                poll=live.poll,
+                motion_log=motion_log,
+                label_prefix="M2.1",
+                on_before_motion=lambda: cleanup.callback(live.cleanup),
+            )
             start_gemini()
             # 预热与桌面采样期间手臂必须保持到位。只用采样后的新反馈初始化 FK 遮罩。
             actual, _ = arm.motor_snapshot()
@@ -2038,6 +2065,8 @@ def main(argv: list[str] | None = None) -> int:
 
         previous = signal.signal(signal.SIGTERM, terminate)
         try:
+            if args.init_only:
+                return _run_init_only(cfg, kin, args)
             return _run_live(cfg, kin, args)
         finally:
             signal.signal(signal.SIGTERM, previous)

@@ -22,6 +22,7 @@ import numpy as np
 from ..config.loader import load_config
 from ..control.ibvs_controller import StackedIBVSController
 from ..control.m21_state_machine import ActionType, M21StateMachine
+from ..control.observation_start import initialize_observation_start
 from ..core.kinematics import SO101Kinematics
 from ..core.servo_bus import MotionCanceled, SO101ServoBus, load_magnitude
 from ..core.wrist_stream import WristCameraStream
@@ -32,6 +33,8 @@ from ..perception.wrist_tracker import WristBlueTracker
 def _arguments(argv: list[str] | None) -> argparse.Namespace:
     """解析运行模式、可视化与配置参数，关闭 Gemini 时要求填写顶面高度。"""
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--init-only", action="store_true",
+                        help="Unrestricted init: smoothly open gripper and move to Observation 1 (home_deg), then exit")
     parser.add_argument("--track-only", action="store_true", help="Track at hover height")
     parser.add_argument("--dry-run", action="store_true", help="Validate configuration and FK/IK offline")
     parser.add_argument("--show", action="store_true", help="Show wrist overlay. Press Esc or Q to stop.")
@@ -163,7 +166,28 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
     with ExitStack() as cleanup:
         if args.show:
             cleanup.callback(cv2.destroyAllWindows)
-        # 先完成 RGB-D 裸桌自检和腕部预热，再连接舵机校验当前姿态。
+        arm.connect()
+        cleanup.callback(arm.disconnect)
+        bounds = arm.read_joint_bounds()
+        def hold_if_interrupted() -> None:
+            # 中断时写回反馈冻结，成功抬升后保留已到位的目标与夹持预载。
+            if not completed:
+                arm.hold_current_pose(bounds)
+
+        print("M2.1 初始化 / Init -> 先原地平滑张开夹爪，再平滑回观察位 1 (home_deg)", flush=True)
+        initialize_observation_start(
+            cfg, kin, arm, bounds,
+            poll=lambda: (arm.check_servo_health(), False)[1],
+            label_prefix="M2.1",
+            on_before_motion=lambda: cleanup.callback(hold_if_interrupted),
+        )
+        if args.init_only:
+            completed = True
+            return 0
+        gripper_open = arm.open_gripper_percent()
+        start_pose, _ = arm.motor_snapshot()
+        kin.check_step_safety(start_pose[:5], start_pose[:5], bounds=bounds)
+        # 完成归位后再启动 RGB-D 裸桌自检与腕部预热。
         if gemini is not None:
             gemini.start()
             cleanup.callback(gemini.close)
@@ -172,19 +196,6 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> int:
         cleanup.callback(wrist.close)
         for _ in range(cfg["camera_warmup_frames"]):
             wrist.read_latest()
-        arm.connect()
-        cleanup.callback(arm.disconnect)
-        bounds = arm.read_joint_bounds()
-        gripper_open = arm.open_gripper_percent()
-        start_pose, _ = arm.motor_snapshot()
-        kin.check_step_safety(start_pose[:5], start_pose[:5], bounds=bounds)
-        def hold_if_interrupted() -> None:
-            # 中断时写回反馈冻结，成功抬升后保留已到位的目标与夹持预载。
-            if not completed:
-                arm.hold_current_pose(bounds)
-
-        cleanup.callback(hold_if_interrupted)
-        arm.configure_servo_mode(cfg["motion"]["acceleration"])
 
         controller = StackedIBVSController(cfg, kin, bounds)
         machine = M21StateMachine(cfg, kin, controller, args.track_only, fixed_z,

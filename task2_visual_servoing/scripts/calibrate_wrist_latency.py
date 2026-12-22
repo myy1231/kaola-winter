@@ -23,6 +23,7 @@ import cv2
 import numpy as np
 
 from ..config.loader import load_config
+from ..control.observation_start import initialize_observation_start
 from ..core.kinematics import Bounds, SO101Kinematics
 from ..core.servo_bus import ARM_STEP_CEILING_DEG, SO101ServoBus
 from ..core.wrist_stream import WristCameraStream
@@ -59,6 +60,7 @@ def _parse_pattern(text: str) -> tuple[int, int]:
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--init-only", action="store_true", help="独立无限制初始化：原地平滑张开夹爪并回观察位 1 (home_deg)")
     mode.add_argument("--dry-run", action="store_true", help="纯离线校验轨迹、安全护栏与合成延迟闭环")
     mode.add_argument("--check-only", action="store_true", help="只读预检棋盘格可见性与像素边距（绝不动臂）")
     mode.add_argument("--replay", type=Path, metavar="SESSION_DIR", help="离线复算已有采集目录")
@@ -751,13 +753,26 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> None
         _warmup_wrist(stream, int(cfg.get("camera_warmup_frames", 5)))
         arm.connect()
         bounds = arm.read_joint_bounds()
-        arm.configure_servo_mode(acceleration=int(cfg["motion"]["acceleration"]))
-        open_grip = arm.open_gripper_percent()
-        current_pose, _ = arm.motor_snapshot()
-
         if args.use_current_pose:
+            arm.configure_servo_mode(
+                acceleration=int(cfg["motion"]["acceleration"]),
+                preserve_gripper_goal=False,
+                check_cartesian_safety=False,
+            )
+            arm.open_gripper_smoothly(bounds, label="latency_init_open_gripper")
+            current_pose, _ = arm.motor_snapshot()
+            kin.check_step_safety(current_pose[:5], current_pose[:5], bounds=bounds)
+            open_grip = arm.open_gripper_percent()
             q_center = current_pose[:5].copy()
         else:
+            print("[LIVE] 执行无限制初始化：先原地平滑张开夹爪，再平滑回观察位 1 (home_deg) ...")
+            initialize_observation_start(
+                cfg, kin, arm, bounds,
+                poll=lambda: (arm.check_servo_health(), False)[1],
+                label_prefix="latency_init",
+            )
+            open_grip = arm.open_gripper_percent()
+            current_pose, _ = arm.motor_snapshot()
             q_center = kin.topdown_ik(
                 np.asarray(args.center_xyz, dtype=float), args.tilt_deg, None,
                 bounds=bounds, seed=current_pose[:5],
@@ -967,11 +982,30 @@ def _run_live(cfg: dict, kin: SO101Kinematics, args: argparse.Namespace) -> None
     _print_summary(summary, out_dir)
 
 
+def _run_init_only(cfg: dict, kin: SO101Kinematics) -> None:
+    arm = SO101ServoBus(cfg, kin)
+    try:
+        arm.connect()
+        bounds = arm.read_joint_bounds()
+        print("[INIT] 先原地平滑张开夹爪，再平滑回观察位 1 (home_deg) ...")
+        res = initialize_observation_start(
+            cfg, kin, arm, bounds,
+            poll=lambda: (arm.check_servo_health(), False)[1],
+            label_prefix="latency_init",
+        )
+        print(f"[INIT] 完成: home={np.round(res['actual_deg'], 2).tolist()} gripper_tick={res['gripper_tick']}")
+    finally:
+        if arm.robot is not None:
+            arm.disconnect(disable_torque=False)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     cfg = load_config(args.config)
     kin = SO101Kinematics(cfg)
-    if args.dry_run:
+    if args.init_only:
+        _run_init_only(cfg, kin)
+    elif args.dry_run:
         _run_dry_run(cfg, kin, args)
     elif args.replay is not None:
         _run_replay(cfg, kin, args)

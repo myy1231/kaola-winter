@@ -4,6 +4,8 @@
 > **编写原则**：与即将开展的真机调试、参数微调、异常排障强相关的内容**结合当前代码逐层讲透**；纯数学推导和外围理论**只讲工程直觉并附优质外部链接**。  
 > **适用代码基线**：独立目录 [task2_visual_servoing/](../task2_visual_servoing/)（不改动 Task 1 的 `src/` 与 `config/local.json`）及 2026-12-11 重固机位封板标定 [gemini305_calibration.json](../task2_visual_servoing/config/gemini305_calibration.json)。
 >
+> **12 月 22 日晚统一无限制初始化与首抓实测**　新多源外参首抓 `run-20261222-175539-gVWZyi` 一次通过（固定指净空 `6.80/6.22 mm`，F6 停稳 `1816 / load=108`，抬升视觉复核 `3/3` 通过；极端 `F5=-68.5°` 双机差 `2.482 mm`、抬升倾角差 `12.77°` 待多角度复测）。现已在全部 Task 2 真机入口统一落地无限制初始化（见[`#observation-1`](#observation-1)）：非持物流程（`pick`、完整流程、手眼/时延标定）启动时默认先原地平滑张开夹爪至 `open_tick=2150`，再平滑回观察位 1 `home_deg`，不再报 `Observation 1 requires an empty open gripper`，并新增独立命令 `scripts/task2-so101 init` / `scripts/task2-so101-save init`（以及 `--save-frames` 作为 `--sync-frames` 别名）；持物 `stack` 与只读 `check`/`observe` 跳过初始化。
+>
 > **12 月 22 日多源手眼重标落地（离线全过，待受监护实测）**　已完成[多源联合手眼重标与任务导向验收升级](Task2视觉伺服与深度感知规划.md#handeye-multisource-apply)（`solve-multisource` 融合 16:46 零 FK 双指原始网格 + 高/低位 45 姿棋盘，不强制 PCB X；`verify` 升级为 `task_oriented_v2`，8 组跨 `F5` `74.8°` 蓝块最大中位 `1.99 mm`、最大单帧 `2.13 mm`、固定指法向 `[-1.79, +0.38] mm`，PCB X 与旧凸包照片降为诊断），三门全过并已原子写回 Task 2 `wrist_camera.json`（`t=[-10.530, 70.016, -95.992] mm`，旧配置已备份，Task 1 与 `task2.json` 护栏不变）。离线 378/378 单测、两种 `--dry-run`、IBVS `4/4`、P2 近中区 `48/48` 及 6 组实录对抗回放 `6/6` 零碰块全通，并经 1 轮 Codex（`gpt-6.3-astra high`）独立审查修复边界漏洞。保持 `pre_tilt_wrist_recheck=false` 与 `2.5 mm` 双机门卫，可按 `check → pick --track-only → pick --pick-only` 顺序进入受监护实测。
 >
 > **12 月 22 日新合入（仅离线通过）**　已合入[两段式高空预调角直插（变体 2）、F6 速度停稳防空抓与抬升后视觉复核](#pre-tilt-plunge-v2)：默认 `plunge_mode="pre_tilt_guarded"`（高空 `z_top+25 mm` 预调至最小可行俯角、`preferred_fixed_gap_mm=5.5 mm`，保留 `_PlungeFeedback` 轻守卫，`pre_tilt_wrist_recheck=false`）；闭爪 `close_gripper_and_verify` 要求抵达 `goal_tick` 且指爪速度停稳（`|Δtick| ≤ 1`）后连续确认并驻留 `0.15 s`，消除空抓 PWM 假阳性；抬升后（含 `--pick-only`）自动切回 Gemini 同步 RGB-D 做 3 帧离桌与姿态复核（约增 `1.8–2 s`），未通过则保力矩冻结原地中止。
@@ -162,9 +164,9 @@ flowchart TD
 
 <a id="observation-1"></a>
 
-**空爪启动与第一观察位**　从 2026-12-20 起，`scripts/task2-so101-save pick`、`pick --track-only` 与完整流程**会在 Gemini 自检前移动**。启动前确认空爪张开、抬升和转向空间无障碍、人员在工作区外监护。腕相机与 YOLO 预热后，首个运动是先按当前底座方向抬升再转向 Task 1 的第一观察位（`home_deg`）。已到位则保持。终端依次出现 `Observation 1`、`Bare-table check`，通过后才进入 `ACQUIRE_HOVER`。
+**无限制启动初始化与第一观察位（2026-12-22 晚更新）**　所有非持物真机流程（`scripts/task2-so101-save pick`、`pick --track-only`、完整流程、`calibrate_wrist_handeye.py capture`、`calibrate_wrist_latency.py` 与 `run_m21_ibvs_pick.py`）启动时均默认执行统一无限制初始化（`observation_start.initialize_observation_start`）：**先原地平滑张开夹爪至 `open_tick=2150`，再按当前底座方向平滑抬回并转至观察位 1（`home_deg`）**，解除空爪/持物、低位起姿与工作区/桌面净空的前置拦截（不再报 `Observation 1 requires an empty open gripper`），仅保留舵机健康、校准行程/关节软限位单调收敛、慢速平滑插值与跟踪堵转冻结保护。到位后再启动 Gemini 裸桌自检并进入正常流程。启动前若夹爪仍夹持蓝块，请先人工托住或确认下方桌面空旷。
 
-若提示夹爪可能持物、路径过低或反馈偏差过大，停止检查起姿和夹持状态。自检失败会保力矩冻结，保留已采满的 `startup_plane.npz`。独立 `check`、`observe` 保持原姿态只读。`dry-run` 离线。`stack` 要求已有持物，跳过空爪归位，继续先做自检。
+也可随时单独执行一键初始化复位（不启动相机与 YOLO）：`scripts/task2-so101 init` 或 `scripts/task2-so101-save init`（以及 `calibrate_wrist_handeye.py init`、`calibrate_wrist_latency.py --init-only`）。自检失败会保力矩冻结，保留已采满的 `startup_plane.npz`。独立 `check`、`observe` 保持原姿态只读；`dry-run` 离线；持物 `stack`（`--m22-only`）严格跳过开爪初始化，先核对持物状态再做自检。
 
 <a id="low-start"></a>
 

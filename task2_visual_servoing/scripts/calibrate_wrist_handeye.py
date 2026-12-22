@@ -40,6 +40,7 @@ from task2_visual_servoing.control.observation_start import (
     LOW_START_MM,
     check_observation_clearance,
     execute_observation_path,
+    initialize_observation_start,
     observation_path,
 )
 from task2_visual_servoing.core.kinematics import Bounds, SO101Kinematics
@@ -927,39 +928,15 @@ def run_capture(args: argparse.Namespace) -> int:
         arm.connect()
         bounds = arm.read_joint_bounds()
         arm.check_servo_health()
+        print(f"[CAPTURE] 执行无限制初始化：先原地平滑张开夹爪，再平滑回观察位 1 home_deg={np.round(home_q, 2).tolist()} ...")
+        initialize_observation_start(
+            cfg, kin, arm, bounds,
+            poll=lambda: (arm.check_servo_health(), False)[1],
+            label_prefix="handeye_init",
+        )
         actual, ticks = arm.motor_snapshot()
         kin.check_step_safety(actual[:5], actual[:5], bounds=bounds)
-
-        if args.low338:
-            if (np.max(abs(actual[:5] - home_q)) > cfg["motion"]["fine_settle_deg"]
-                    or abs(ticks["gripper"] - cfg["gripper_ticks"]["open_tick"]) > 10):
-                raise RuntimeError("low338 requires an already open, empty gripper at home")
-        # 严格复用 observation_start 安全归位路径（低位先单肩抬升再多轴回 home_deg），绝不低位直飞或边移臂边开爪
-        prior = before_write = None
-        if kin.minimum_envelope_z_mm(actual[:5]) < LOW_START_MM:
-            prior, verify_prior = arm.resume_open_pose(
-                actual[:5], bounds, step_guard=partial(check_observation_clearance, cfg, kin),
-            )
-            before_write = verify_prior
-        obs_path = observation_path(cfg, kin, bounds, actual[:5], ticks["gripper"], prior=prior)
-        if prior is None:
-            arm.configure_servo_mode(acceleration=int(cfg["motion"]["acceleration"]))
-        if obs_path:
-            print(f"[CAPTURE] 按 observation_start 安全路径回到第一观察位 home_deg={np.round(home_q, 2).tolist()} ...")
-            execute_observation_path(cfg, kin, arm, bounds, obs_path, lambda: (arm.check_servo_health(), False)[1], before_write)
-            if prior is not None:
-                arm.configure_servo_mode(acceleration=int(cfg["motion"]["acceleration"]))
-        actual, ticks = arm.motor_snapshot()
-        home_err = float(np.max(np.abs(actual[:5] - home_q)))
-        if home_err > float(cfg["motion"]["fine_settle_deg"]):
-            raise RuntimeError(f"Observation 1 home_deg feedback error {home_err:.2f}° exceeds settle tolerance")
-
-        # 仅在 home_deg 静止到位后原地张开夹爪至 open_tick（避免边移臂边开爪）
         open_grip = arm.open_gripper_percent()
-        if args.low338 and abs(ticks["gripper"] - cfg["gripper_ticks"]["open_tick"]) > 10:
-            raise RuntimeError("low338: gripper drift at home")
-        if abs(int(ticks["gripper"]) - int(cfg["gripper_ticks"]["open_tick"])) > 10:
-            arm.move_smooth_to(actual[:5], open_grip, bounds, fine=True, z_dir=None, label="handeye_open_at_home")
         time.sleep(0.3)
 
         # 优先使用首帧 Gemini 305 自动锚定标定板位姿；默认跳过裸桌自检（因桌面已铺设 2.65 mm 棋盘格）
@@ -2981,9 +2958,34 @@ def _fill_board_defaults(args: argparse.Namespace) -> None:
         args.square_mm = DEFAULT_CHECKERBOARD_SQUARE_MM if btype == "checkerboard" else DEFAULT_CHARUCO_SQUARE_MM
 
 
+def run_init(args: argparse.Namespace) -> int:
+    """独立无限制初始化：先原地平滑张开夹爪至 open_tick，再平滑回观察位 1（home_deg）。"""
+    cfg = load_config(args.config)
+    kin = SO101Kinematics(cfg)
+    arm = SO101ServoBus(cfg, kin)
+    try:
+        arm.connect()
+        bounds = arm.read_joint_bounds()
+        print("[INIT] 先原地平滑张开夹爪，再平滑回观察位 1 (home_deg) ...")
+        res = initialize_observation_start(
+            cfg, kin, arm, bounds,
+            poll=lambda: (arm.check_servo_health(), False)[1],
+            label_prefix="handeye_init",
+        )
+        print(f"[INIT] 完成: home={np.round(res['actual_deg'], 2).tolist()} gripper_tick={res['gripper_tick']}")
+        return 0
+    finally:
+        if arm.robot is not None:
+            arm.disconnect(disable_torque=False)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    # init
+    p_init = sub.add_parser("init", help="独立无限制初始化：原地平滑张开夹爪并回观察位 1 (home_deg)")
+    p_init.add_argument("--config", type=Path, default=None, help="Task 2 配置文件路径（默认 task2.json）")
 
     # capture
     p_cap = sub.add_parser("capture", help="受监护多姿态采集（支持 --dry-run 纯离线姿态规划与安全校核）")
@@ -3067,6 +3069,8 @@ def main(argv: list[str] | None = None) -> int:
         if args.board_thickness_mm is None:
             args.board_thickness_mm = 0.1 if getattr(args, "low338", False) else DEFAULT_BOARD_THICKNESS_MM
         _fill_board_defaults(args)
+    if args.cmd == "init":
+        return run_init(args)
     if args.cmd == "capture":
         return run_capture(args)
     if args.cmd == "solve":

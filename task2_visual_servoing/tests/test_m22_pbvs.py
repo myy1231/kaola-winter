@@ -530,7 +530,9 @@ class TestM22(unittest.TestCase):
         devices.gemini.plane_report = SimpleNamespace(passed=True, offset_error_mm=-1.3)
         devices.arm.read_joint_bounds.return_value = self.kin.bounds
         devices.arm.motor_snapshot.side_effect = [
-            (np.r_[q, 50.], {"gripper": 2150}) for q in (self.q, self.home, self.home)]
+            (np.r_[q, 50.], {"gripper": 2150}) for q in (self.q, self.q, self.home, self.home)]
+        devices.arm.open_gripper_smoothly.return_value = {"moved": False, "start_tick": 2150, "end_tick": 2150,
+                                                          "target_tick": 2150}
 
         def pick(*_args):
             self.assertAlmostEqual(_args[2].pick_table_z_mm, -1.1)
@@ -570,14 +572,16 @@ class TestM22(unittest.TestCase):
               redirect_stdout(io.StringIO())):
             self.assertEqual(runner._run_live(cfg, self.kin, runner._arguments([])), 0)
         run_stack.assert_called_once()
-        moves = devices.arm.move_smooth_to.call_args_list
+        devices.arm.open_gripper_smoothly.assert_called_once()
+        moves = devices.arm.move_joints_unrestricted.call_args_list
         self.assertEqual(len(moves), 2)
         self.assertAlmostEqual(moves[0].args[0][0], self.q[0])
         np.testing.assert_array_equal(moves[0].args[0][1:], self.home[1:])
         np.testing.assert_array_equal(moves[1].args[0], self.home)
-        self.assertTrue(all(m.args[1] is None for m in moves))
         calls = [c[0] for c in devices.mock_calls]
-        self.assertLess(max(i for i, name in enumerate(calls) if name == "arm.move_smooth_to"),
+        self.assertLess(calls.index("arm.open_gripper_smoothly"),
+                        min(i for i, name in enumerate(calls) if name == "arm.move_joints_unrestricted"))
+        self.assertLess(max(i for i, name in enumerate(calls) if name == "arm.move_joints_unrestricted"),
                         calls.index("gemini.start"))
         self.assertLess(calls.index("gemini.start"), calls.index("arm.set_pose_listener"))
 
@@ -593,8 +597,10 @@ class TestM22(unittest.TestCase):
         for fail in ("arrival", "plane", "drift"):
             with self.subTest(fail=fail):
                 arm, gemini = Mock(), Mock()
+                arm.freeze_confirmed = False
                 arm.read_joint_bounds.return_value = self.kin.bounds
-                poses = [self.q, self.q if fail == "arrival" else self.home,
+                arm.open_gripper_smoothly.return_value = {"moved": False}
+                poses = [self.q, self.q, self.q if fail == "arrival" else self.home,
                          self.q if fail == "drift" else self.home]
                 arm.motor_snapshot.side_effect = [(np.r_[q, 45.], {"gripper": 2146}) for q in poses]
                 if fail == "plane":
@@ -624,6 +630,7 @@ class TestM22(unittest.TestCase):
         devices.gemini.plane_report = SimpleNamespace(passed=True, offset_error_mm=-1.3)
         devices.arm.read_joint_bounds.return_value = self.kin.bounds
         devices.arm.motor_snapshot.return_value = (np.r_[self.home, 50.], {"gripper": 2150})
+        devices.arm.open_gripper_smoothly.return_value = {"moved": False}
         devices.yolo.device = "cuda:0"
         devices.yolo.imgsz = 640
         devices.yolo.conf = 0.45
@@ -636,8 +643,13 @@ class TestM22(unittest.TestCase):
             self.assertEqual(runner._run_live(self.cfg, self.kin, args), 0)
             self.assertEqual(runner.main(["--dry-run", "--pick-only"]), 0)
         self.assertIn("Grasp 0° and lift", stdout.getvalue())
-        devices.arm.configure_servo_mode.assert_called_once_with(self.cfg["motion"]["acceleration"],
-                                                                 preserve_gripper_goal=False)
+        devices.arm.configure_servo_mode.assert_called_once_with(
+            self.cfg["motion"]["acceleration"],
+            preserve_gripper_goal=False,
+            check_cartesian_safety=False,
+        )
+        devices.arm.open_gripper_smoothly.assert_called_once()
+        devices.arm.move_joints_unrestricted.assert_not_called()
         devices.arm.move_smooth_to.assert_not_called()
         devices.pick.assert_called_once()
         devices.arm.set_pose_listener.assert_called_with(None)
