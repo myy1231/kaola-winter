@@ -305,6 +305,27 @@ class ServoGravityTrimTest(EncoderTestCase):
 class ServoSafetyHardeningTest(EncoderTestCase):
     """Task 1 已验证的五项安全与平滑升级在 Task 2 伺服总线上的离线回归。"""
 
+    def test_start_feedback_rechecked_after_first_guard_before_smooth_write(self):
+        bus, arm, q = self.encoder()
+        arm._last_sent_q = q.copy()
+        checked = []
+
+        def sample():
+            bus.position[JOINTS[3]] += 6
+            return False
+
+        def valid(actual):
+            checked.append(actual.copy())
+            return max(abs(q - actual)) < .1
+
+        with self.assertRaisesRegex(servo_bus.MotionCanceled, "before first smooth write"):
+            arm.move_smooth_to(q + [0., -.4, 0., 0., 0.], None, self.bounds, fine=True,
+                               check_cancel=sample, start_pose_valid=valid, preserve_gripper_goal=True)
+        self.assertEqual(len(checked), 2)
+        self.assertAlmostEqual(checked[1][3] - checked[0][3], 6 * bus.degrees_per_tick)
+        self.assertEqual(self.goal_writes(bus), [{name: bus.position[name] for name in JOINTS}])
+        self.assertTrue(arm._freeze_confirmed)
+
     def test_frozen_descent_to_touchdown_keeps_every_command_within_fine_step(self):
         bus, arm, measured = self.encoder(frozen=True)
         limit = self.cfg["motion"]["fine_step_deg"]

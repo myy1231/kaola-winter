@@ -572,6 +572,12 @@ class SO101Kinematics:
             if self.gripper_height_over_stack(q, stack_xy_mm, stack_yaw_deg) < min_z_mm - 1e-7:
                 raise ValueError("Empty gripper intrudes into the stacked cube")
 
+    def retreat_skew_mm(self, start: np.ndarray, end: np.ndarray,
+                        tcp_mm: np.ndarray, xy_mm: np.ndarray) -> float:
+        """流式回抬时分别估计 F1–3 与 F4–5 先到位造成的最大底心横偏。"""
+        return max(float(np.linalg.norm(self.forward_tcp(q, tcp_mm)[:2, 3] - xy_mm))
+                   for q in (np.r_[start[:3], end[3:]], np.r_[end[:3], start[3:]]))
+
     def check_retreat_channel(self, start: np.ndarray, end: np.ndarray,
                               tcp_mm: np.ndarray, xy_mm: np.ndarray) -> None:
         """逐段确认持物底心向上且留在半径 1 mm 的垂直通道内。"""

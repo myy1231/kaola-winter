@@ -796,9 +796,12 @@ class PickStackHandoffTests(unittest.TestCase):
         low_sagged = ctrl.lowest_bottom_z(q_sagged, machine._retreat_carried)
         self.assertAlmostEqual(machine._retreat_floor, low_sagged - 1.0, places=5)
 
-        # 若继续在 q_sagged 停滞超过 0.5 s，应能规划出分段爬升 SMOOTH_MOVE 而非报错中止。
-        act_climb = machine.step(52.7, q_sagged, np.zeros(5), replace(green, timestamp_s=52.7),
-                                 replace(blue_sagged, timestamp_s=52.7), True, "clear", frame_timestamp_s=52.7)
+        # 反馈中断超过 0.5 s 不能视为已停稳，重新确认连续反馈后才切分段。
+        for t in (52.7, 52.76, 52.82):
+            act_climb = machine.step(t, q_sagged, np.zeros(5), replace(green, timestamp_s=t),
+                                     replace(blue_sagged, timestamp_s=t), True, "clear", frame_timestamp_s=t)
+            if t < 52.82:
+                self.assertEqual(act_climb.kind, ActionType.HOLD)
         self.assertEqual(act_climb.kind, ActionType.SMOOTH_MOVE, msg=act_climb.reason)
         self.assertIsNotNone(act_climb.retreat_xy_mm)
 

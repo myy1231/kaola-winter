@@ -149,6 +149,7 @@ class Task2HardeningTest(unittest.TestCase):
 
         step_returns = iter((retreat_action, retreat_action, done_action))
         m22.step = lambda *_a, **_kw: next(step_returns)
+        m22.retreat_stream_written = Mock(wraps=m22.retreat_stream_written)
         frame = runner._StackFrame(None, clock.now, replace(self.green, timestamp_s=clock.now),
                                    held_cube(self.kin, self.q, ctrl, np.zeros(3), 0., 40., clock.now),
                                    "clear", self.q, None, self.q)
@@ -171,6 +172,7 @@ class Task2HardeningTest(unittest.TestCase):
               redirect_stdout(io.StringIO())):
             self.assertEqual(runner._run_stack(self.cfg, self.kin, live, gemini, None), 0)
         self.assertEqual(z_dirs, [None, None])
+        m22.retreat_stream_written.assert_called_once()
         hold.assert_called_once_with(self.kin.bounds, preserve_gripper_goal=True)
 
     def test_wrist_speed_resume_message_requires_successful_stream_write_without_logging(self):

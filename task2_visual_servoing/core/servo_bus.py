@@ -1129,6 +1129,7 @@ class SO101ServoBus:
     def move_smooth_to(self, q_target_deg: np.ndarray, gripper_opening: float | None, bounds: Bounds,
                        *, fine: bool = False, check_cancel: Callable[[], bool] | None = None,
                        before_write_cancel: Callable[[], bool] | None = None,
+                       start_pose_valid: Callable[[np.ndarray], bool] | None = None,
                        z_dir: str | None = None, via_deg: tuple[np.ndarray, ...] = (),
                        step_guard: Callable[[np.ndarray, np.ndarray], None] | None = None,
                        preserve_gripper_goal: bool = False,
@@ -1174,10 +1175,12 @@ class SO101ServoBus:
             if not shoulder_only:
                 self._restore_acceleration()
             start, initial_ticks = self.motor_snapshot()
+            if start_pose_valid is not None and not start_pose_valid(start[:5]):
+                raise MotionCanceled("Feedback changed after smooth motion planning")
         except BaseException as error:
-            if stream_prev is not None:
+            if stream_prev is not None or start_pose_valid is not None:
                 self._freeze_after_error(bounds, error, preserve_gripper_goal=preserve_gripper_goal)
-                if isinstance(error, (ValueError, OSError)):
+                if stream_prev is not None and isinstance(error, (ValueError, OSError)):
                     raise RuntimeError(f"{context} failed to read initial pose after streaming: {error}") from error
             raise
         motion = self.cfg["motion"]
@@ -1481,6 +1484,8 @@ class SO101ServoBus:
                 if check_cancel is not None and check_cancel():
                     raise MotionCanceled("Guard canceled smooth motion")
                 actual, _ = self.motor_snapshot()
+                if step_idx == 0 and start_pose_valid is not None and not start_pose_valid(actual[:5]):
+                    raise MotionCanceled("Feedback changed before first smooth write")
                 now = time.monotonic()
                 tick_ms = (now - last_sample) * 1000
                 last_sample = now

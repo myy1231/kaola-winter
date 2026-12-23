@@ -4,6 +4,8 @@
 > **编写原则**：与即将开展的真机调试、参数微调、异常排障强相关的内容**结合当前代码逐层讲透**；纯数学推导和外围理论**只讲工程直觉并附优质外部链接**。  
 > **适用代码基线**：独立目录 [task2_visual_servoing/](../task2_visual_servoing/)（不改动 Task 1 的 `src/` 与 `config/local.json`）及 2026-12-11 重固机位封板标定 [gemini305_calibration.json](../task2_visual_servoing/config/gemini305_calibration.json)。
 >
+> **12 月 24 日 [回抬反馈同步](#m22-retreat-feedback)**　流式回抬增加腕部先行检查，分段前等待稳定并复核起点。离线通过，待受监护验证。
+>
 > **12 月 24 日 [回退 M2.2 悬停后保护增量](#soft-direct-lift)**　悬停后的持物净空采样和柔顺放置守卫恢复 `110c243` 父提交的执行口径。转运保预紧及 12° 放置法向继续生效，待受监护实机复测。
 >
 > **12 月 24 日 [M2.2 放置法向上限改为 12°](#m22-placement-tilt)**　01:10 摆位的三组近似持物姿态均可离线规划，待受监护复测松爪、撤离与落稳。
@@ -72,6 +74,7 @@
 ## 目录
 
 - [第 0 章：全局地图与四步渐进式真机开跑](#第-0-章全局地图与四步渐进式真机开跑)
+  - [M2.2 回抬反馈同步](#m22-retreat-feedback)
   - [M2.2 放置法向超限与复测](#m22-placement-tilt)
   - [零 FK 固定指自检、5 mm 粗异常门卫与 M2.2 转运预紧复测](#zero-fk-fixed-jaw-check)
   - [悬停后保护回退、全开确认与直接抬升](#soft-direct-lift)
@@ -106,6 +109,12 @@
 ---
 
 ## 第 0 章：全局地图与四步渐进式真机开跑
+
+<a id="m22-retreat-feedback"></a>
+
+### M2.2 回抬反馈同步
+
+清场、急停就绪、空爪且绿块固定，受监护运行 `scripts/task2-so101-save full --save-frames`。若自然触发回抬，核对首条成功 `stream` 后至少 0.5 s 无足够上升进展才切分段。出现 `Waiting for stable feedback` 表示等候五轴和底心停稳。分段起步前漂移会冻结复核，`outside vertical channel` 表示已越出 1 mm 通道并停机。确认持物状态并按现场规程处置，勿直接重启空爪初始化。验收要求实际回抬守住通道及底角净空，返回悬停复核，无错误松爪。详见[离线对照](Task2视觉伺服与深度感知规划.md#m22-retreat-feedback)。
 
 <a id="m22-placement-tilt"></a>
 

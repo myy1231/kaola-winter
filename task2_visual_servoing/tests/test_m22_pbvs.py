@@ -2488,6 +2488,77 @@ class TestM22(unittest.TestCase):
                 self.assertEqual(machine.state, State.ABORTED if fault == "dropped" else State.RETREAT_HOVER)
                 np.testing.assert_allclose(arm.motor_snapshot()[0][:5], q)
 
+    def test_retreat_first_write_restarts_stall_clock_once_and_requires_settled_feedback(self):
+        machine, ctrl, q = self._release_machine()
+        machine.state = State.RETREAT_HOVER
+
+        def step(t, pose):
+            return machine.step(t, pose, np.zeros(5), None, None, True, "clear", frame_timestamp_s=t)
+
+        self.assertEqual(step(65.059, q).kind, ActionType.STREAM_JOINTS)
+        self.assertEqual(step(65.556, q).kind, ActionType.STREAM_JOINTS)
+        machine.retreat_stream_written(65.571)
+        # 02:13:59 第 52 拍距首条成功写入仅 0.199 s。
+        self.assertEqual(step(65.770, q).kind, ActionType.STREAM_JOINTS)
+        for t in (65.86, 65.94, 66.02):
+            self.assertEqual(step(t, q).kind, ActionType.STREAM_JOINTS)
+            machine.retreat_stream_written(t)
+        moved = q.copy()
+        moved[4] += .18
+        self.assertEqual(step(66.08, moved).kind, ActionType.HOLD)
+        self.assertEqual(step(66.14, moved).kind, ActionType.HOLD)
+        action = step(66.20, moved)
+        self.assertEqual(action.kind, ActionType.SMOOTH_MOVE, action.reason)
+        np.testing.assert_array_equal(action.retreat_start_deg, moved)
+
+    def test_retreat_021359_rechecks_f4_drift_before_first_write(self):
+        machine, ctrl, _ = self._release_machine()
+        q = np.array([-2.505, -14.989, 18.901, 86.286, -49.978])
+        blue = ctrl.blue_pose(q)
+        action = StateAction(ActionType.SMOOTH_MOVE, carried=blue, retreat_start_deg=q,
+                             retreat_xy_mm=blue.xyz_mm[:2].copy())
+        self.assertTrue(machine.retreat_start_valid(action, q))
+        self.assertFalse(machine.retreat_start_valid(action, q + [0., 0., 0., 0., .2]))
+        drifted = q + [0., 0., 0., .527, 0.]
+        with self.assertRaisesRegex(RuntimeError, "outside vertical channel"):
+            machine.retreat_start_valid(action, drifted)
+        machine.state = State.RETREAT_HOVER
+        machine._retreat_xy = blue.xyz_mm[:2].copy()
+        machine._retreat_carried = blue
+        machine.retreat_stream_written(1.)
+        result = machine.step(1.1, drifted, np.zeros(5), None, None, True, "clear", frame_timestamp_s=1.1)
+        self.assertEqual(result.kind, ActionType.ABORT)
+        np.testing.assert_array_equal(machine._retreat_xy, action.retreat_xy_mm)
+
+    def test_retreat_021359_limits_wrist_lead_before_and_after_quantization(self):
+        ctrl = StackedPBVSController(self.cfg, self.kin,
+                                     grasp_q_deg=np.array([-34.066, 17.099, 1.758, 73.802, -72.132]),
+                                     grasp_yaw_deg=44.545)
+        ctrl.nominal_bottom_offset_tool_mm += [-1.32, .59, 1.01]
+        machine = M22StateMachine(self.cfg, self.kin, ctrl, disable_hand_guard=True)
+        machine.state = State.RETREAT_HOVER
+        machine.hover_tilt_deg = 15.
+        machine.locked_green = observation([239., -11., 37.6], 31.)
+        q50 = np.array([-2.505, -16.220, 20.044, 85.582, -50.505])
+        q51 = np.array([-2.505, -14.989, 18.901, 86.286, -49.978])
+        sent = np.array([-2.51, -15.16, 18.11, 87.08, -49.89])
+        machine.step(65.059, q50, np.zeros(5), None, None, True, "clear", frame_timestamp_s=65.059)
+        ctrl.reset()  # 第 50 拍量化拒绝
+        action = machine.step(65.556, q51, np.zeros(5), None, None, True, "clear", frame_timestamp_s=65.556)
+        guard = runner._carried_guard(self.kin, self.kin.bounds, action)
+        with self.assertRaisesRegex(ValueError, "Asynchronous wrist"):
+            guard(q51, sent)
+        guard(q51, action.q_deg)
+        self.assertGreater(machine._bottom_at(action.q_deg, action.carried)[2], action.carried.xyz_mm[2])
+        bus = EncoderBus(q51)
+        arm = bus.arm(self.cfg, self.kin)
+        measured = arm.motor_snapshot()[0][:5]
+        decoded = arm.send_stream_goal(action.q_deg, None, self.kin.bounds, step_guard=guard,
+                                       max_step_deg=action.command.max_step_deg, preserve_gripper_goal=True)
+        guard(measured, decoded)
+        self.assertGreater(machine._bottom_at(decoded, action.carried)[2],
+                           machine._bottom_at(measured, action.carried)[2])
+
     def test_quantized_retreat_stall_uses_guarded_vertical_climb(self):
         machine, ctrl, q = self._release_machine()
         bus = EncoderBus(np.clip(q, self.kin.bounds[0]+.09, self.kin.bounds[1]-.09))

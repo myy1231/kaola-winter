@@ -18,6 +18,10 @@ PLACE_TILT_MAX_DEG = 12.
 INITIAL_LOCK_TIMEOUT_S = 10.
 INITIAL_LOCK_WINDOW_S = 5.
 INITIAL_LOCK_JOINT_SPAN_DEG = .5
+RETREAT_STALL_S = .5
+RETREAT_STABLE_S = .10
+RETREAT_STABLE_DEG = .10
+RETREAT_STABLE_MM = .30
 
 
 @dataclass(frozen=True)
@@ -71,6 +75,7 @@ class StateAction:
     extraction_floor_z_mm: float | None = None
     stack_top_z_mm: float | None = None
     retreat_xy_mm: np.ndarray | None = None
+    retreat_start_deg: np.ndarray | None = None
 
 
 class M22StateMachine:
@@ -121,6 +126,8 @@ class M22StateMachine:
         self._retreat_carried: BlueBottomPose | None = None
         self._retreat_progress_since: float | None = None
         self._retreat_progress_z: float | None = None
+        self._retreat_written = False
+        self._retreat_stable: deque[tuple[float, np.ndarray, np.ndarray]] = deque()
 
     def _poll(self) -> None:
         if self.poll_fn is not None:
@@ -139,6 +146,8 @@ class M22StateMachine:
             self._retreat_xy = self._retreat_tilt = self._retreat_floor = self._retreat_start_z = None
             self._retreat_carried = None
             self._retreat_progress_since = self._retreat_progress_z = None
+            self._retreat_written = False
+            self._retreat_stable.clear()
 
     def _abort(self, reason: str) -> StateAction:
         self._pending = None
@@ -159,6 +168,7 @@ class M22StateMachine:
         retreat_move = action.kind == ActionType.SMOOTH_MOVE and action.retreat_xy_mm is not None
         if retreat_move and (success or interrupted) and not released:
             self._retreat_progress_since = self._retreat_progress_z = None
+            self._retreat_stable.clear()
             self.controller.reset()
             self.last_transition_reason = reason or "Vertical retreat segment completed"
         elif interrupted and not released:
@@ -640,12 +650,41 @@ class M22StateMachine:
         return StateAction(ActionType.STREAM_JOINTS, self.last_command.q_next_deg,
                            floor_z_mm=floor, carried=self.last_command.blue, command=self.last_command)
 
+    def retreat_stream_written(self, now: float) -> None:
+        """只给首次成功写入留出完整响应时间。重复写入不能掩盖无进展。"""
+        if self.state == State.RETREAT_HOVER and not self._retreat_written:
+            self._retreat_written = True
+            self._retreat_progress_since = now
+            self._retreat_stable.clear()
+
+    def _retreat_settled(self, now: float, q: np.ndarray, xyz: np.ndarray) -> bool:
+        samples = self._retreat_stable
+        if samples and (now <= samples[-1][0] or now - samples[-1][0] > .15):
+            samples.clear()
+        samples.append((now, q.copy(), xyz.copy()))
+        while len(samples) > 3 and now - samples[1][0] >= RETREAT_STABLE_S:
+            samples.popleft()
+        return (len(samples) >= 3 and now - samples[0][0] >= RETREAT_STABLE_S
+                and np.max(np.ptp([s[1] for s in samples], axis=0)) <= RETREAT_STABLE_DEG
+                and np.linalg.norm(np.ptp([s[2] for s in samples], axis=0)) <= RETREAT_STABLE_MM)
+
+    def retreat_start_valid(self, action: StateAction, actual: np.ndarray) -> bool:
+        """分段规划后再核对实测。越出原通道必须停止，通道内漂移可冻结后重规划。"""
+        xyz = self._bottom_at(actual, action.carried)
+        radial = np.linalg.norm(xyz[:2] - action.retreat_xy_mm)
+        if radial > 1.:
+            raise RuntimeError(f"Retreat feedback outside vertical channel ({radial:.3f} mm)")
+        start = action.retreat_start_deg
+        return (np.max(abs(actual - start)) <= RETREAT_STABLE_DEG
+                and np.linalg.norm(xyz - self._bottom_at(start, action.carried)) <= RETREAT_STABLE_MM)
+
     def _retreat(self, now: float, q: np.ndarray, green: CubePoseEstimate | None,
                  blue: BlueBottomPose, dt: float) -> StateAction:
         if (not self.frame_is_fresh(now, self._last_hand_stamp)
                 or (self.hand_guard and (self._hand_status != "clear" or self._hand_active))):
             self.controller.reset()
             self._retreat_progress_since = None
+            self._retreat_stable.clear()
             return StateAction(ActionType.HOLD, reason="Retreat waiting for fresh, clear depth")
         reference = self._anchor or self.locked_green
         if reference is None:
@@ -661,12 +700,17 @@ class M22StateMachine:
         blue = BlueBottomPose(xyz, blue.yaw_deg, self._retreat_carried.offset_tool_mm,
                              self._retreat_carried.rotation_tool_cube)
         current_low = self.controller.lowest_bottom_z(q, blue)
+        radial = np.linalg.norm(xyz[:2] - self._retreat_xy)
+        if self._retreat_written and radial > 1.:
+            return self._abort(f"Retreat feedback outside vertical channel ({radial:.3f} mm)")
         if current_low >= physical_floor:
             relaxed_floor = max(physical_floor, current_low - 1.)
             if relaxed_floor < self._retreat_floor:
                 self._retreat_floor = relaxed_floor
-            if np.linalg.norm(blue.xyz_mm[:2] - self._retreat_xy) > .5:
+            # 首次有效回抬写入前，允许沿用原有的高位重力下垂恢复。写入后固定轴线。
+            if not self._retreat_written and radial > .5:
                 self._retreat_xy = blue.xyz_mm[:2].copy()
+                self._retreat_stable.clear()
         z_goal = reference.top_z_mm + self.stack["hover_clearance_mm"] + self._drop_at(q, blue)
         above = blue.xyz_mm[2] >= z_goal - self.cfg["settle_z_mm"]
         if above and self._clear(now) and (self.locked_green is not None or green is not None):
@@ -674,11 +718,15 @@ class M22StateMachine:
             return StateAction(ActionType.HOLD)
         if above:
             return StateAction(ActionType.HOLD, reason="Waiting for clear workspace and fresh target")
+        settled = self._retreat_settled(now, q, xyz)
         if (self._retreat_progress_since is None
                 or blue.xyz_mm[2] >= self._retreat_progress_z + 1.):
             self._retreat_progress_since = now
             self._retreat_progress_z = blue.xyz_mm[2]
-        elif now-self._retreat_progress_since >= .5:
+        elif now-self._retreat_progress_since >= RETREAT_STALL_S:
+            if not settled:
+                self.controller.reset()
+                return StateAction(ActionType.HOLD, reason="Waiting for stable feedback before segmented retreat")
             hover_floor = reference.top_z_mm+self.stack["hover_clearance_mm"]
             return self._issue(self._plan_retreat_climb(q, blue, hover_floor))
         progress = np.clip((blue.xyz_mm[2]-self._retreat_start_z) /
@@ -717,7 +765,7 @@ class M22StateMachine:
                                    floor_z_mm=self._retreat_floor, carried=blue,
                                    reason="Segmented climb after quantized retreat stalled",
                                    path_floors_mm=(self._retreat_floor,)*len(path),
-                                   retreat_xy_mm=self._retreat_xy.copy())
+                                   retreat_xy_mm=self._retreat_xy.copy(), retreat_start_deg=q.copy())
         raise ValueError("No safe segmented climb after quantized retreat stalled")
 
     def step(self, now_s: float, q_deg: np.ndarray, q_dot_rad_s: np.ndarray,

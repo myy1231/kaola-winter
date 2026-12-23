@@ -410,7 +410,9 @@ class LookAtBothPBVSController:
                 continue
             if (retreat_xy_mm is not None and scale > 0. and
                     (next_bottom[2] < blue.xyz_mm[2]-1e-6
-                     or np.linalg.norm(next_bottom[:2]-retreat_xy_mm) > 1.)):
+                     or np.linalg.norm(next_bottom[:2]-retreat_xy_mm) > 1.
+                     or self.kin.retreat_skew_mm(q_deg, candidate, self.kin.tcp_offset_mm + blue.offset_tool_mm,
+                                                 retreat_xy_mm) > 1.)):
                 braked = True
                 continue
             previous_ref = q_deg if self._cmd_ref_q is None else self._cmd_ref_q

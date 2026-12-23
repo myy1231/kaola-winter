@@ -1762,6 +1762,9 @@ def _carried_guard(kin: SO101Kinematics, bounds: Bounds, action: StateAction,
         if action.retreat_xy_mm is not None:
             offset = kin.tcp_offset_mm + carried.offset_tool_mm
             kin.check_retreat_channel(a, b, offset, action.retreat_xy_mm)
+            if (action.kind == ActionType.STREAM_JOINTS
+                    and kin.retreat_skew_mm(a, b, offset, action.retreat_xy_mm) > 1.):
+                raise ValueError("Asynchronous wrist response would leave the vertical clearance channel")
         if soft_recovery_margin_mm > 0.0:
             corners = kin.carried_bottom_corners_mm(carried.offset_tool_mm, carried.rotation_tool_cube)
             tcp_a = kin.forward_tcp(a, kin.tcp_offset_mm)
@@ -1976,6 +1979,9 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
                     hard_floor_z_mm=seg_hard_floor if transit else None,
                 )
                 # 回抬只允许上行。auto 会先核验过补后能否退回目标，避免越过目标后反向微调被拒。
+                start_check = {}
+                if i == 0 and action.retreat_start_deg is not None:
+                    start_check["start_pose_valid"] = lambda actual: machine.retreat_start_valid(action, actual)
                 arm.move_smooth_to(q, None, bounds, fine=True,
                                    check_cancel=transit_guard if open_loop_transit else guard,
                                    label=f"M2.2 {action.reason}", z_dir="auto",
@@ -1984,7 +1990,7 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
                                    upward_preload_headroom=initial_lift,
                                    before_write_cancel=observation_expired,
                                    step_guard=seg_guard,
-                                   preserve_gripper_goal=True)
+                                   preserve_gripper_goal=True, **start_check)
                 start = i + 1
         else:
             step_guard = _carried_guard(kin, bounds, action)
@@ -2290,6 +2296,8 @@ def _run_stack(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini30
                         _report_hold(live, "M2.2", machine.state.name, str(error))
                         last_hold_reason = str(error)
                 else:
+                    if action.retreat_xy_mm is not None:
+                        machine.retreat_stream_written(time.monotonic())
                     hold = False
         elif action.kind in (ActionType.SMOOTH_MOVE, ActionType.EXECUTE_RELEASE):
             _execute_stack_move(live, machine, vision, action)
