@@ -2,6 +2,8 @@
 
 ## 共享进度 · 实机与 P0（2026-12-23）
 
+- **12 月 23 日 21:15 [WSL 串口与 Gemini 挂载恢复](#wsl-serial)**　Windows 显示两台设备均为 `Shared`，WSL 未枚举 USB 总线。加载 USB/IP 驱动并挂载后，从臂六轴连续 5 次位置回读成功，Gemini 15 帧 RGB-D 通过裸桌自检。本轮仅验证挂载与通信，仿真树无需改动。
+
 - **12 月 23 日 [M2.1 默认按夹取成功抬升](#m21-assume-grasp)**　正式入口闭爪完成后按成功继续，F6 负载、位置窗口和速度停稳仅供闭爪诊断。保留照常轮询、闭爪目标回读、抬升路径保护及 M2.2 交接后的持物检查。待受监护复测。
 
 - **12 月 23 日 [转运前静止校准](#stack-static-calibration)**　保持五轴和夹持后，同窗收集 8 帧绿块并要求至少 5 帧一致的蓝块 6-DoF。01:59 实录 5/8 入选，仍能规划转运。两组首窗敏感性对照后暂保留 3 mm / 5°。缺测或漂移先停等重采，10 s 未通过则明确中止。待受监护实测。
@@ -151,7 +153,7 @@
 | [`#hover-pitch-limit`](#hover-pitch-limit) | 22:22 首拍过期、F4 触顶掉高与回抬后不收敛，22:23 启动拒绝 |
 | [`#plunge-sat-deadlock`](#plunge-sat-deadlock) | 21:39 远伸下探第 43 步暂停超时：肩轴零上抬余量、饱和代偿死锁与原始 tick 包络加固 |
 | [`#plunge-bobbing-fix`](#plunge-bobbing-fix) | 20:55 实机下探取消与上下浮动死循环四重根因及离线回归 |
-| [`#wsl-serial`](#wsl-serial) | 从臂启动断线、Windows 已挂载但 WSL 未枚举的排查与复测 |
+| [`#wsl-serial`](#wsl-serial) | 从臂启动断线、Windows `Shared` 或 `Attached` 时 WSL 未枚举的排查与复测 |
 | [`#wslg-show`](#wslg-show) | WSLg 窗口与无设备预检 |
 | [`#pick-feedback`](#pick-feedback) | 末段跟随与双向高度保护、低位起身条件及离线回归 |
 | [`#pick-rgb`](#pick-rgb) | 2026-12-20 M2.1 双 RGB 接入、量化余量、切流与历史横偏 |
@@ -1183,11 +1185,13 @@ replay=(.venv-arm/bin/python -B -m task2_visual_servoing.scripts.replay_static_p
 
 <a id="wsl-serial"></a>
 
-### 从臂串口启动恢复
+### 从臂串口与 Gemini 的 WSL 挂载恢复
 
 **2026-12-20 20:51**　`205052-eb9vGS` 已通过显示预检和腕部 CUDA Graph 预热，随后在握手阶段空读。20:51:02 内核报告 USB/IP 连接重置和设备移除。Windows 仍能识别从臂，重新挂载后六轴只读核验通过。重置原因未确认。启动阶段允许按配置的 CH343 序列号恢复一次，运动期间不重连、不自动续跑。26 项相关回归和带窗口单抓离线预检通过。未主动断开设备复现，未实际抓取。[现场排查](Task2实机调试与协作学习手册.md#wsl-serial)与[核验记录](Task2腕部时序与缓降对照.md#serial-exclusion)。
 
 **2026-12-22 23:33**　`run-20261222-233328-JK9Wfs` 腕部预热完成后等待串口超时。Windows `usbipd state` 中从臂 `5B90100526`（当时 `3-1`）和 Gemini（当时 `2-2`）均显示挂载到本机，Ubuntu `6.18.58.1-microsoft-standard-WSL2` 中 `/sys/bus/usb` 和 `vhci_hcd` 均不存在。加载 `vhci_hcd`、`cdc_acm` 后，虚拟控制器的端口表仍为空。解除两台设备的残留挂载并逐台挂载后，从臂 by-id 恢复到 `ttyACM0`。腕部相机按 `dshow:USB HD Camera` 走 Windows，复测前已交还 Windows。`run-20261222-233616-zfTJFG` 的 `observe 8` 完成 8 周期。`run-20261222-233645-RUpIeA` 的 `observe 8 --save-frames` 再完成 8 周期，保存腕部 8 张、外置 5 张唯一帧，两轮配对核验均无异常。保存原图这轮的裸桌自检法向差 `0.77°`、高度差 `+0.38 mm`、内点 `69.9%`。验证期间保持现有力矩和位姿，未执行抓取。系统层操作仅在当前 WSL 实例生效，启动时的异常状态成因未确认。[复测与恢复步骤](Task2实机调试与协作学习手册.md#wsl-serial)。
+
+**2026-12-23 21:15**　Ubuntu `6.18.58.1-microsoft-standard-WSL2` 中无 `/sys/bus/usb/devices`，Windows `usbipd list` 中从臂 `5B90100526`（当时 `2-1`）与 Gemini 305 `CV284600007R`（当时 `3-2`）均为 `Shared`。载入 `vhci_hcd` 和 `cdc_acm` 后，按本次 BUSID 逐台执行 `usbipd attach --wsl --busid <BUSID>`，两台均转为 `Attached`。从臂 by-id 指向 `/dev/ttyACM0`，六轴 EEPROM 与本机校准一致，`Present_Position` 连续 5 次均回读六轴。Gemini 以 5 Gbit/s 枚举，运行 `.venv-arm/bin/python -B -m task2_visual_servoing.scripts.check_green_cube_rgbd --plane-only`，获得 15 帧通过 75% 有效深度门限的 `848×530` RGB-D，裸桌法向差 `0.624°`、高度差 `+0.300 mm`、内点 `71.5%`。诊断结束后释放串口和相机取流连接，两台设备保持挂载。复查时以本次 `usbipd list` 和设备序列号为准。抓取与叠放验收沿用受监护实测流程。
 
 <a id="wslg-show"></a>
 
