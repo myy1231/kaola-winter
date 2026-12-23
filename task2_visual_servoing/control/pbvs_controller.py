@@ -398,7 +398,8 @@ class LookAtBothPBVSController:
                 else:
                     self.kin.check_carried_cube_clearance(
                         q_deg, candidate, blue.offset_tool_mm, min_blue_bottom_z_mm,
-                        bounds=self.bounds, max_step_deg=feedback_limit, cube_rotation_tool=blue.rotation_tool_cube)
+                        bounds=self.bounds, max_step_deg=feedback_limit, cube_rotation_tool=blue.rotation_tool_cube,
+                        dense_sampling=False)
                 distance = self.kin.workspace_signed_margin_mm(blue.xyz_mm[:2])
                 next_bottom = self.kin.forward_tcp(
                     candidate, self.kin.tcp_offset_mm + blue.offset_tool_mm)[:3, 3]

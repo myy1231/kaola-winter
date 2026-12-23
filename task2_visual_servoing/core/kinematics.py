@@ -532,7 +532,8 @@ class SO101Kinematics:
                                      bottom_offset_tool_mm: np.ndarray, min_bottom_z_mm: float, *,
                                      bounds: Bounds | None = None, max_step_deg: float | None = None,
                                      require_workspace: bool = True,
-                                     cube_rotation_tool: np.ndarray | None = None) -> None:
+                                     cube_rotation_tool: np.ndarray | None = None,
+                                     dense_sampling: bool = True) -> None:
         """逐段检查机臂安全与持物底角的最低高度（base 系 mm）。"""
         self.check_step_safety(q_curr_deg, q_next_deg, bounds=bounds, max_step_deg=max_step_deg,
                                require_workspace=require_workspace)
@@ -540,9 +541,8 @@ class SO101Kinematics:
         if not np.isfinite(corners).all() or not np.isfinite(min_bottom_z_mm):
             raise ValueError("Invalid carried-cube clearance geometry")
         span = float(np.max(abs(np.asarray(q_next_deg) - q_curr_deg)))
-        if span <= 1e-12:
-            steps = 0
-        else:
+        steps = 0 if dense_sampling else int(np.ceil(span / 0.5))
+        if dense_sampling and span > 1e-12:
             steps = max(2, int(np.ceil(span / 0.25)))
             steps += steps % 2  # 保证偶数段、奇数采样点，任何非零段必然覆盖精确中点 0.5
         for q in np.linspace(q_curr_deg, q_next_deg, steps + 1):

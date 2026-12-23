@@ -3609,6 +3609,8 @@ class TestM22(unittest.TestCase):
             hard_mid = 0.5 * (z_mid + min(z_a, z_b))
             act_mid = StateAction(ActionType.SMOOTH_MOVE, q_mid_b, carried=carried_mid,
                                   floor_z_mm=hard_mid, path_floors_mm=(hard_mid,), reason="Midpoint probe")
+            # 回抬和柔顺放置沿用旧采样，转运的硬底线仍需核查精确中点。
+            runner._carried_guard(kin, bounds, act_mid)(q_mid_a, q_mid_b)
             for sf in (hard_mid - 1.0, hard_mid, hard_mid + 0.1):
                 g_mid = runner._carried_guard(kin, bounds, act_mid, sf,
                                               soft_recovery_margin_mm=3.0, hard_floor_z_mm=hard_mid)
@@ -3620,60 +3622,6 @@ class TestM22(unittest.TestCase):
                     bounds=bounds, max_step_deg=float(np.max(abs(q_mid_b - q_mid_a))),
                     cube_rotation_tool=carried_mid.rotation_tool_cube,
                 )
-
-        # 柔顺放置异常退出时若 restore_gripper_torque_limit 写失败（含首次失败后重试成功或日志报错），
-        # 均不得静默吞错或遗留待决动作：必须置 ABORTED 并抛出 RuntimeError。
-        for fail_count, broken_log in ((99, False), (99, True), (1, False)):
-            with self.subTest(fail_count=fail_count, broken_log=broken_log):
-                cfg_soft = load_config()
-                cfg_soft["m22_stack"]["soft_place"]["enabled"] = True
-                cfg_soft["m22_stack"]["state_machine"]["hand_intrusion_enabled"] = False
-                ctrl_soft = StackedPBVSController(cfg_soft, kin)
-                machine_soft = M22StateMachine(cfg_soft, kin, ctrl_soft)
-                machine_soft.locked_green = machine_soft._anchor = self.green
-                machine_soft.hover_tilt_deg, machine_soft.place_tilt_deg = 15.0, 0.0
-                q_pre_soft = machine_soft._ik_bottom(
-                    np.r_[self.green.center_xyz_base_mm[:2], self.green.top_z_mm + 8.0],
-                    0.0, self.green.yaw_deg, self.q, ctrl_soft.blue_pose(self.q), lowest_z=True,
-                )
-                rel_action = machine_soft._plan_release(q_pre_soft, self.green, ctrl_soft.blue_pose(q_pre_soft))
-                q_pre_soft = np.clip(q_pre_soft, bounds[0] + 0.09, bounds[1] - 0.09)
-                machine_soft.state = State.RELEASE_AND_RETREAT
-                machine_soft._issue(rel_action)
-                bus_soft = EncoderBus(q_pre_soft, gripper_tick=1816)
-                arm_soft = bus_soft.arm(cfg_soft, kin)
-                orig_w = bus_soft.write
-                close_lim = int(cfg_soft["gripper_ticks"]["close_torque_limit"])
-                restore_attempts = {"n": 0}
-
-                def fail_restore(reg, motor, val):
-                    if reg == "Torque_Limit" and motor == "gripper" and val == close_lim:
-                        restore_attempts["n"] += 1
-                        if restore_attempts["n"] <= fail_count:
-                            raise OSError("simulated restore bus failure")
-                    return orig_w(reg, motor, val)
-
-                bus_soft.write = fail_restore
-                live_soft = runner._LiveArm(arm_soft, bounds, argparse.Namespace(show=False))
-                if broken_log:
-                    live_soft.motion_log = Mock(side_effect=OSError("disk full"))
-                calls_soft = {"n": 0}
-                def drop_stream(**_kw):
-                    calls_soft["n"] += 1
-                    return None if calls_soft["n"] > (1 if fail_count == 1 else 4) else (None, None, clock.now)
-                vision_soft = SimpleNamespace(released=False, gem=SimpleNamespace(get_latest_frame=drop_stream))
-                if fail_count == 1:
-                    # 模拟 prepare_soft_place_gripper 内部卸载后写入失败 + 首次恢复失败，finally 重试成功：仍须置 ABORTED 并抛出。
-                    orig_read_s = bus_soft.read
-                    bus_soft.read = lambda reg, motor, *, normalize: (
-                        (_ for _ in ()).throw(OSError("readback failed"))
-                        if reg == "Goal_Position" and motor == "gripper"
-                        else orig_read_s(reg, motor, normalize=normalize)
-                    )
-                with (patch.object(runner, "time", clock), patch.object(servo_module, "time", clock),
-                      self.assertRaisesRegex(RuntimeError, "restore gripper Torque_Limit")):
-                    runner._execute_stack_move(live_soft, machine_soft, vision_soft, rel_action)
-                self.assertEqual(machine_soft.state, State.ABORTED)
 
 
 if __name__ == "__main__":

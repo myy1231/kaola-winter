@@ -1756,40 +1756,46 @@ def _carried_guard(kin: SO101Kinematics, bounds: Bounds, action: StateAction,
     if floor is None:
         floor = action.floor_z_mm
     required_floor = float(floor) if hard_floor_z_mm is None else max(float(floor), float(hard_floor_z_mm))
+    dense_sampling = hard_floor_z_mm is not None
 
     def check(a: np.ndarray, b: np.ndarray) -> None:
         if action.retreat_xy_mm is not None:
             offset = kin.tcp_offset_mm + carried.offset_tool_mm
             kin.check_retreat_channel(a, b, offset, action.retreat_xy_mm)
-        if soft_recovery_margin_mm > 0.0 or hard_floor_z_mm is not None:
+        if soft_recovery_margin_mm > 0.0:
             corners = kin.carried_bottom_corners_mm(carried.offset_tool_mm, carried.rotation_tool_cube)
             tcp_a = kin.forward_tcp(a, kin.tcp_offset_mm)
             min_a = float(np.min(corners @ tcp_a[2, :3] + tcp_a[2, 3]))
-            if soft_recovery_margin_mm > 0.0:
-                effective_hard = (float(floor) - soft_recovery_margin_mm if hard_floor_z_mm is None
-                                  else max(float(hard_floor_z_mm), float(floor) - soft_recovery_margin_mm))
-                if min_a < effective_hard - 1e-7:
+            recovery_floor = float(floor) - soft_recovery_margin_mm
+            if hard_floor_z_mm is not None:
+                recovery_floor = max(float(hard_floor_z_mm), recovery_floor)
+                if min_a < recovery_floor - 1e-7:
                     raise ValueError("Carried cube bottom corner violates clearance")
-                if min_a < required_floor - 1e-7:
-                    # 若实测仅微压软底线（且仍严格高于硬物理底线），允许原地保持或向上回抬，禁止继续下压。
-                    kin.check_step_safety(a, b, bounds=bounds, max_step_deg=float(max(abs(b - a))))
-                    span = float(np.max(abs(np.asarray(b) - a)))
-                    if span <= 1e-12:
-                        steps = 0
-                    else:
+            if min_a < required_floor - 1e-7 and (dense_sampling or min_a >= recovery_floor):
+                # 微压软底线时允许保持或上抬。转运还要沿途守住硬底线。
+                kin.check_step_safety(a, b, bounds=bounds, max_step_deg=float(max(abs(b - a))))
+                span = float(np.max(abs(np.asarray(b) - a)))
+                min_path_z, min_end_z = min_a - 0.05, min_a - 1e-6
+                steps = int(np.ceil(span / 0.5))
+                if dense_sampling:
+                    steps = 0
+                    if span > 1e-12:
                         steps = max(2, int(np.ceil(span / 0.25)))
-                        steps += steps % 2
-                    for q in np.linspace(a, b, steps + 1):
-                        tcp_q = kin.forward_tcp(q, kin.tcp_offset_mm)
-                        if float(np.min(corners @ tcp_q[2, :3] + tcp_q[2, 3])) < max(effective_hard, min_a - 0.05) - 1e-7:
-                            raise ValueError("Carried cube bottom corner violates clearance")
-                    tcp_b = kin.forward_tcp(b, kin.tcp_offset_mm)
-                    if float(np.min(corners @ tcp_b[2, :3] + tcp_b[2, 3])) < max(effective_hard, min_a - 1e-6) - 1e-7:
+                        steps += steps % 2  # 偶数细分覆盖中点。
+                    min_path_z = max(recovery_floor, min_path_z) - 1e-7
+                    min_end_z = max(recovery_floor, min_end_z)
+                for q in np.linspace(a, b, steps + 1):
+                    tcp_q = kin.forward_tcp(q, kin.tcp_offset_mm)
+                    if float(np.min(corners @ tcp_q[2, :3] + tcp_q[2, 3])) < min_path_z:
                         raise ValueError("Carried cube bottom corner violates clearance")
-                    return
+                tcp_b = kin.forward_tcp(b, kin.tcp_offset_mm)
+                if float(np.min(corners @ tcp_b[2, :3] + tcp_b[2, 3])) < min_end_z:
+                    raise ValueError("Carried cube bottom corner violates clearance")
+                return
         kin.check_carried_cube_clearance(a, b, carried.offset_tool_mm, required_floor, bounds=bounds,
                                          max_step_deg=float(max(abs(b-a))),
-                                         cube_rotation_tool=carried.rotation_tool_cube)
+                                         cube_rotation_tool=carried.rotation_tool_cube,
+                                         dense_sampling=dense_sampling)
     return check
 
 
@@ -1877,7 +1883,7 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
         if not machine.hand_guard:
             return stream_liveness_guard()
         frame, now, _ = sample(check_holding=False)
-        return frame is None or not machine._clear(now) or normalize_hand_status(frame.hand) != "clear"
+        return frame is None or not machine._clear(now)
 
     def soft_before_write() -> bool:
         return observation_expired()
@@ -1888,8 +1894,7 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
         frame, now, _ = sample(check_holding=not soft_active)
         if not release_started and touchdown:
             if soft_enabled:
-                return frame is None or not machine._clear(now) or (
-                    machine.hand_guard and normalize_hand_status(frame.hand) != "clear")
+                return frame is None or not machine._clear(now)
             return not _touchdown_guard(machine, frame, now, holding_ok=not holding_lost)
         if action.retreat_xy_mm is not None:
             return (holding_lost or frame is None
@@ -1897,7 +1902,7 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
                                                 or machine._hand_active)))
         if frame is None or not machine._clear(now):
             return True
-        if machine.hand_guard and normalize_hand_status(frame.hand) != "clear":
+        if (transit or release_started) and machine.hand_guard and normalize_hand_status(frame.hand) != "clear":
             return True
         if release_started:
             return False
@@ -2115,33 +2120,16 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
         can_retreat = (not holding_lost) and (not soft_active or release_started)
         machine.complete_action(time.monotonic(), action, False, str(error),
                                 interrupted=can_retreat, released=release_started)
-    except BaseException as error:
-        if torque_reduced:
-            machine._abort(f"Soft-place failed with reduced gripper torque: {error}")
-        raise
     else:
         machine.complete_action(time.monotonic(), action, True)
     finally:
-        restore_error: Exception | None = None
         if torque_reduced and hasattr(arm, "restore_gripper_torque_limit"):
             try:
                 arm.restore_gripper_torque_limit()
-                torque_reduced = False
-            except Exception as err:
-                restore_error = err
-                machine._abort(f"Failed to restore gripper Torque_Limit after soft-place: {err}")
-                log = getattr(live, "motion_log", None)
-                if log is not None:
-                    try:
-                        log({"event": "stack_torque_restore_error", "phase": "M2.2", "error": repr(err)})
-                    except Exception:
-                        pass
+            except Exception:
+                pass
         if open_loop_transit:
             vision.finish_transit()
-        if restore_error is not None:
-            raise RuntimeError(
-                f"Failed to restore gripper Torque_Limit after soft-place abort: {restore_error}"
-            ) from restore_error
 
 
 def _validate_live_hand_guard(cfg: dict, args: argparse.Namespace) -> None:

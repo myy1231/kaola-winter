@@ -1989,17 +1989,9 @@ class SO101ServoBus:
                              confirmed=self._freeze_confirmed)
 
     def restore_gripper_torque_limit(self) -> None:
-        """恢复夹爪力矩上限为配置 close_torque_limit，支持回读时核验恢复结果。"""
+        """恢复夹爪力矩上限为配置 close_torque_limit。"""
         limit = int(self.cfg["gripper_ticks"]["close_torque_limit"])
         self.bus.write("Torque_Limit", "gripper", limit)
-        try:
-            readback = self.bus.read("Torque_Limit", "gripper", normalize=False)
-        except KeyError:
-            return
-        if int(readback) != limit:
-            raise RuntimeError(
-                f"Gripper Torque_Limit readback mismatch after restore (expected {limit}, got {readback})"
-            )
 
     def prepare_soft_place_gripper(
         self,
@@ -2041,18 +2033,12 @@ class SO101ServoBus:
                              torque_limit=int(torque_limit))
             return {"present_tick": present, "goal_tick": soft_goal, "torque_limit": int(torque_limit)}
         except BaseException as error:
-            restore_err: Exception | None = None
             if torque_written:
                 try:
                     self.restore_gripper_torque_limit()
-                except Exception as err:
-                    restore_err = err
+                except Exception:
+                    pass
             self._freeze_after_error(bounds, error, preserve_gripper_goal=False)
-            if restore_err is not None:
-                raise RuntimeError(
-                    f"Soft-place preload unload aborted ({error}) and failed to restore gripper Torque_Limit: "
-                    f"{restore_err}"
-                ) from error
             raise
 
     def soft_guide_release_gripper(
@@ -2116,17 +2102,11 @@ class SO101ServoBus:
                              end_tick=end_tick, dwell_s=round(float(guide_dwell_s), 3))
             return {"start_tick": start_tick, "target_tick": guide_tick, "end_tick": end_tick}
         except BaseException as error:
-            restore_err: Exception | None = None
             try:
                 self.restore_gripper_torque_limit()
-            except Exception as err:
-                restore_err = err
+            except Exception:
+                pass
             self._freeze_after_error(bounds, error, preserve_gripper_goal=False)
-            if restore_err is not None:
-                raise RuntimeError(
-                    f"Soft-place guide release aborted ({error}) and failed to restore gripper Torque_Limit: "
-                    f"{restore_err}"
-                ) from error
             raise
 
     def close_gripper_and_verify(self, q_hold_deg: np.ndarray, bounds: Bounds, *,

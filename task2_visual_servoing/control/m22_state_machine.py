@@ -293,14 +293,15 @@ class M22StateMachine:
         return now - self._stable_since >= duration
 
     def _plan_step(self, a: np.ndarray, b: np.ndarray, carried: BlueBottomPose | None = None,
-                   floor: float | None = None) -> None:
+                   floor: float | None = None, *, dense_sampling: bool = False) -> None:
         step = float(np.max(abs(b-a)))
         if carried is None:
             self.kin.check_step_safety(a, b, bounds=self.bounds, max_step_deg=step)
         else:
             self.kin.check_carried_cube_clearance(a, b, carried.offset_tool_mm, floor,
                                                  bounds=self.bounds, max_step_deg=step,
-                                                 cube_rotation_tool=carried.rotation_tool_cube)
+                                                 cube_rotation_tool=carried.rotation_tool_cube,
+                                                 dense_sampling=dense_sampling)
 
     def _ik_bottom(self, point: np.ndarray, tilt: float, yaw: float, seed: np.ndarray,
                    blue: BlueBottomPose, *, lowest_z: bool = False,
@@ -476,7 +477,7 @@ class M22StateMachine:
                 rx, ry = blue.xyz_mm[:2]
                 raised = self._ik_bottom(np.r_[rx, ry, transit_z], tilt, start_yaw, q,
                                          blue, lowest_z=True, fixed_yaw=True)
-                self._plan_step(q, raised, blue, lift_floor)
+                self._plan_step(q, raised, blue, lift_floor, dense_sampling=True)
                 path = [raised]
                 floors = [lift_floor]
                 prev = raised
@@ -487,12 +488,12 @@ class M22StateMachine:
                     target_yaw = start_yaw + fraction * yaw_delta
                     prev_goal = self._ik_bottom(np.r_[target_xy, transit_z], tilt, target_yaw, prev,
                                                 blue, lowest_z=True, fixed_yaw=True)
-                    self._plan_step(prev, prev_goal, blue, floor)
+                    self._plan_step(prev, prev_goal, blue, floor, dense_sampling=True)
                     path.append(prev_goal)
                     floors.append(transit_floor)
                     prev = prev_goal
                 # 高位横移到达绿块正上方后，开环直降至 PBVS 入口悬停高度 (+32 mm)。
-                self._plan_step(prev, hover, blue, hover_floor)
+                self._plan_step(prev, hover, blue, hover_floor, dense_sampling=True)
                 path.append(hover)
                 floors.append(hover_floor)
             except ValueError:
