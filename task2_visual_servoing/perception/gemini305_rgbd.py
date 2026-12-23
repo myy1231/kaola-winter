@@ -359,9 +359,11 @@ class BareTableSamples:
         edges = self.texture_std > 10.
         if edges.any():
             xy = self.points_cam_mm[:, :2] / self.points_cam_mm[:, 2:]
-            distance, _ = cKDTree(xy[edges]).query(xy, distance_upper_bound=.05)
-            # 848 档约 12–20 px 线性恢复。仅降低精修权重，保留全 ROI 内点率检查。
-            quality *= .01 + .99 * np.clip((distance - .03) / .02, 0., 1.)
+            full_penalty_radius, recovery_radius = .04, .07
+            distance, _ = cKDTree(xy[edges]).query(xy, distance_upper_bound=recovery_radius)
+            # 848 档约 16–28 px 线性恢复。仅降低精修权重，保留全 ROI 内点率检查。
+            recovery = (distance - full_penalty_radius) / (recovery_radius - full_penalty_radius)
+            quality *= .01 + .99 * np.clip(recovery, 0., 1.)
         return quality
 
 

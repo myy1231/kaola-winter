@@ -79,11 +79,12 @@ class BareTableTest(unittest.TestCase):
                 self.assertGreater(report.initial_normal_error_deg, 1.)
                 self.assertLess(report.normal_error_deg, .3)
                 self.assertGreater(report.effective_points, .1 * report.roi_points)
-                for angle in (-1.1, 1.1):
-                    with self.assertRaisesRegex(RuntimeError, "self-check failed"):
-                        stream._check_startup_plane(*table_window(stream, angle))
-                    self.assertAlmostEqual(stream.plane_report.normal_error_deg, 1.1, places=4)
-                    self.assertEqual(stream.plane_report.failed_checks, ("normal",))
+                for angle in (-1.1, -1.01, 1.01, 1.1):
+                    with self.subTest(angle=angle):
+                        with self.assertRaisesRegex(RuntimeError, "self-check failed"):
+                            stream._check_startup_plane(*table_window(stream, angle))
+                        self.assertAlmostEqual(stream.plane_report.normal_error_deg, abs(angle), places=4)
+                        self.assertEqual(stream.plane_report.failed_checks, ("normal",))
                 for height in (-3.1, 3.1):
                     with self.assertRaisesRegex(RuntimeError, "self-check failed"):
                         stream._check_startup_plane(*table_window(stream, height_mm=height))
@@ -99,17 +100,17 @@ class BareTableTest(unittest.TestCase):
         self.assertIsNone(BareTableSamples(points, z[:1], samples.texture_std).quality())
 
     def test_edge_distance_uses_camera_rays_across_depth_steps(self):
-        z = np.array([360., 400., 400., 400.])
-        points = np.c_[z * [0., .02, .04, .06], np.zeros(4), z]
-        samples = BareTableSamples(points, np.tile(z, (15, 1)), np.array([25., 5., 5., 5.]))
-        np.testing.assert_allclose(samples.quality(), [.01, .01, .505, 1.])
+        z = np.array([360., 400., 400., 400., 400.])
+        points = np.c_[z * [0., .035, .04, .055, .07], np.zeros(len(z)), z]
+        samples = BareTableSamples(points, np.tile(z, (15, 1)), np.array([25., 5., 5., 5., 5.]))
+        np.testing.assert_allclose(samples.quality(), [.01, .01, .01, .505, 1.])
 
-    def test_stable_raised_border_cannot_dominate_or_hide_a_tilt(self):
+    def test_thin_border_on_flat_and_over_limit_planes(self):
         x, y = np.meshgrid(np.arange(-100, 101, 4), np.arange(-100, 101, 4))
         x, y = x.ravel(), y.ravel()
         # 右侧薄框高 3 mm，只有一列高反差，邻列同样稳定且比桌面纹理强。
         texture = np.where(x == 88, 25., np.where(x >= 80, 5., 1.))
-        for tilt in (0., -1.1, 1.1):
+        for tilt in (0., -1.1, -1.05, 1.05, 1.1):
             with self.subTest(tilt=tilt):
                 z = 400. + x * np.tan(np.deg2rad(tilt)) + 3. * (x >= 80)
                 points = np.c_[x, y, z]
