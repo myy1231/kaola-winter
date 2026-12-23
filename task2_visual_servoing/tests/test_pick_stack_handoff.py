@@ -178,6 +178,34 @@ class PickStackHandoffTests(unittest.TestCase):
             def open_gripper_percent(self):
                 return 65.0
 
+            def restore_gripper_torque_limit(self):
+                pass
+
+            def prepare_soft_place_gripper(self, _bounds, *, preload_offset_ticks=8, torque_limit=95,
+                                           check_cancel=None, before_write_cancel=None):
+                if check_cancel is not None:
+                    self.assertFalse(check_cancel())
+                if before_write_cancel is not None:
+                    self.assertFalse(before_write_cancel())
+                return {"present_tick": state["tick"], "goal_tick": state["tick"] - preload_offset_ticks,
+                        "torque_limit": torque_limit}
+
+            def soft_guide_release_gripper(self, _bounds, *, guide_delta_ticks=15, guide_dwell_s=0.18,
+                                           torque_limit=95, check_cancel=None, before_write_cancel=None,
+                                           on_gripper_write=None):
+                if check_cancel is not None:
+                    self.assertFalse(check_cancel())
+                if before_write_cancel is not None:
+                    self.assertFalse(before_write_cancel())
+                start = state["tick"]
+                target = min(open_tick, start + guide_delta_ticks)
+                state["tick"] = target
+                state["load"] = 0
+                if on_gripper_write is not None:
+                    on_gripper_write(target)
+                clock.sleep(guide_dwell_s)
+                return {"start_tick": start, "target_tick": target, "end_tick": target}
+
             def send_stream_goal(self, q_deg, *_a, **_kw):
                 state["q"] = np.asarray(q_deg, float).copy()
                 clock.sleep(0.03)
@@ -232,8 +260,11 @@ class PickStackHandoffTests(unittest.TestCase):
         class FakeVision:
             released = False
 
-            def __init__(self, _c, _k, _g, machine):
-                self.machine = machine
+            def __init__(self, _c, _k, gemini, machine):
+                self.gem, self.machine = gemini, machine
+
+            def finish_transit(self):
+                pass  # 合成观测每次直接使用最新姿态，无帧缓存。
 
             def observe(self, stamp, q):
                 blue = None if self.released else held_cube(kin, q, self.machine.controller, np.zeros(3), 0.0, 40.0, stamp)
@@ -510,7 +541,33 @@ class PickStackHandoffTests(unittest.TestCase):
             connect = disconnect = configure_servo_mode = check_servo_health = soft_brake = hold_current_pose = lambda self, *a, **k: None
             read_joint_bounds = lambda self: kin.bounds
             open_gripper_percent = lambda self: 65.0
+            restore_gripper_torque_limit = lambda self: None
             motor_snapshot = lambda self: (np.r_[state["q"], 45.0], {"gripper": state["tick"]})
+
+            def prepare_soft_place_gripper(self, _bounds, *, preload_offset_ticks=8, torque_limit=95,
+                                           check_cancel=None, before_write_cancel=None):
+                if check_cancel is not None:
+                    self.assertFalse(check_cancel())
+                if before_write_cancel is not None:
+                    self.assertFalse(before_write_cancel())
+                return {"present_tick": state["tick"], "goal_tick": state["tick"] - preload_offset_ticks,
+                        "torque_limit": torque_limit}
+
+            def soft_guide_release_gripper(self, _bounds, *, guide_delta_ticks=15, guide_dwell_s=0.18,
+                                           torque_limit=95, check_cancel=None, before_write_cancel=None,
+                                           on_gripper_write=None):
+                if check_cancel is not None:
+                    self.assertFalse(check_cancel())
+                if before_write_cancel is not None:
+                    self.assertFalse(before_write_cancel())
+                start = state["tick"]
+                target = min(open_tick, start + guide_delta_ticks)
+                state["tick"] = target
+                state["load"] = 0
+                if on_gripper_write is not None:
+                    on_gripper_write(target)
+                clock.sleep(guide_dwell_s)
+                return {"start_tick": start, "target_tick": target, "end_tick": target}
 
             def send_stream_goal(self, q_deg, *_a, **_kw):
                 state["q"] = np.asarray(q_deg, float).copy()
@@ -539,8 +596,11 @@ class PickStackHandoffTests(unittest.TestCase):
             released = False
             green = self.green
 
-            def __init__(self, _c, _k, _g, machine):
-                self.machine = machine
+            def __init__(self, _c, _k, gemini, machine):
+                self.gem, self.machine = gemini, machine
+
+            def finish_transit(self):
+                pass  # 合成观测每次直接使用最新姿态，无帧缓存。
 
             def observe(self, stamp, q):
                 blue = None if self.released else held_cube(kin, q, self.machine.controller, np.zeros(3), 0.0, 40.0, stamp)
@@ -777,8 +837,10 @@ class PickStackHandoffTests(unittest.TestCase):
         self.assertAlmostEqual(transit_action.path_floors_mm[0], max(physical_floor, start_low - 3.0), places=5)
         self.assertGreaterEqual(transit_action.path_floors_mm[0], physical_floor)
         expected_transit_floor = max(physical_floor, transit_green.top_z_mm + self.cfg["m22_stack"]["transit_clearance_mm"] - 5.0)
-        for seg_floor in transit_action.path_floors_mm[1:]:
+        expected_hover_floor = max(physical_floor, transit_green.top_z_mm + self.cfg["m22_stack"]["hover_clearance_mm"] - 2.0)
+        for seg_floor in transit_action.path_floors_mm[1:-1]:
             self.assertAlmostEqual(seg_floor, expected_transit_floor, places=5)
+        self.assertAlmostEqual(transit_action.path_floors_mm[-1], expected_hover_floor, places=5)
         # 复现实机 F2 下垂 2 ticks (+0.176°, -0.53 mm)：首段 step_guard 不应再误锁死。
         q_sagged_2ticks = q_transit + np.array([0.0, 0.176, 0.0, 0.0, 0.0])
         runner._carried_guard(self.kin, self.kin.bounds, transit_action, transit_action.path_floors_mm[0])(

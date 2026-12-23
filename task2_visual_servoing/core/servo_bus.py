@@ -1877,6 +1877,127 @@ class SO101ServoBus:
             self._log_motion("freeze", reason=str(error), preserve_gripper_goal=preserve_gripper_goal,
                              confirmed=self._freeze_confirmed)
 
+    def restore_gripper_torque_limit(self) -> None:
+        """恢复夹爪力矩上限为配置 close_torque_limit。"""
+        limit = int(self.cfg["gripper_ticks"]["close_torque_limit"])
+        self.bus.write("Torque_Limit", "gripper", limit)
+
+    def prepare_soft_place_gripper(
+        self,
+        bounds: Bounds,
+        *,
+        preload_offset_ticks: int = 8,
+        torque_limit: int = 95,
+        check_cancel: Callable[[], bool] | None = None,
+        before_write_cancel: Callable[[], bool] | None = None,
+    ) -> dict[str, int]:
+        """两步 SOFT_PLACE 步骤 1：下探前卸载多余弹性预紧并降低夹爪力矩上限，防止碰压推偏绿块。"""
+        cfg = self.cfg["gripper_ticks"]
+        close_limit = int(cfg["close_torque_limit"])
+        if not 20 <= int(torque_limit) <= close_limit:
+            raise ValueError(f"Soft-place torque_limit {torque_limit} outside [20, {close_limit}]")
+        if not 0 <= int(preload_offset_ticks) <= 30:
+            raise ValueError(f"Soft-place preload_offset_ticks {preload_offset_ticks} outside [0, 30]")
+        torque_written = False
+        try:
+            if check_cancel is not None and check_cancel():
+                raise MotionCanceled("Guard canceled soft-place gripper preload unload")
+            _, ticks = self.motor_snapshot()
+            present = int(ticks["gripper"])
+            low, high = cfg["holding_tick_range"]
+            if not low <= present <= high:
+                raise RuntimeError(f"Soft-place start gripper tick {present} outside holding_tick_range [{low}, {high}]")
+            soft_goal = max(int(cfg["close_goal_tick"]), present - int(preload_offset_ticks))
+            self._check_ticks({"gripper": soft_goal})
+            if before_write_cancel is not None and before_write_cancel():
+                raise MotionCanceled("Observation expired before soft-place preload unload write")
+            self.bus.write("Torque_Limit", "gripper", int(torque_limit))
+            torque_written = True
+            if before_write_cancel is not None and before_write_cancel():
+                raise MotionCanceled("Observation expired after soft-place torque write")
+            self._write_goals({"gripper": soft_goal})
+            readback = int(self.bus.read("Goal_Position", "gripper", normalize=False))
+            self._check_goal_readback({"gripper": soft_goal}, {"gripper": readback}, "Soft-place preload unload")
+            self._log_motion("soft_place_unload", present_tick=present, goal_tick=soft_goal,
+                             torque_limit=int(torque_limit))
+            return {"present_tick": present, "goal_tick": soft_goal, "torque_limit": int(torque_limit)}
+        except BaseException as error:
+            if torque_written:
+                try:
+                    self.restore_gripper_torque_limit()
+                except Exception:
+                    pass
+            self._freeze_after_error(bounds, error, preserve_gripper_goal=False)
+            raise
+
+    def soft_guide_release_gripper(
+        self,
+        bounds: Bounds,
+        *,
+        guide_delta_ticks: int = 15,
+        guide_dwell_s: float = 0.18,
+        torque_limit: int = 95,
+        check_cancel: Callable[[], bool] | None = None,
+        before_write_cancel: Callable[[], bool] | None = None,
+        on_gripper_write: Callable[[int], None] | None = None,
+    ) -> dict[str, int]:
+        """两步 SOFT_PLACE 步骤 2a：到位后增 tick 形成 ~1.5-2 mm 导向窄槽，驻留令蓝块竖直落座。"""
+        cfg = self.cfg["gripper_ticks"]
+        open_tick = int(cfg["open_tick"])
+        close_limit = int(cfg["close_torque_limit"])
+        if not 20 <= int(torque_limit) <= close_limit:
+            raise ValueError(f"Soft-place torque_limit {torque_limit} outside [20, {close_limit}]")
+        if not 1 <= int(guide_delta_ticks) <= 60:
+            raise ValueError(f"Soft-place guide_delta_ticks {guide_delta_ticks} outside [1, 60]")
+        try:
+            if check_cancel is not None and check_cancel():
+                raise MotionCanceled("Guard canceled soft-place guide release")
+            _, ticks = self.motor_snapshot()
+            start_tick = int(ticks["gripper"])
+            guide_tick = min(open_tick, start_tick + int(guide_delta_ticks))
+            self._check_ticks({"gripper": guide_tick})
+            cal = self.bus.calibration["gripper"]
+            step = int((cal.range_max - cal.range_min) * self.cfg["motion"]["gripper_step"] / 100.0)
+            step = min(16, max(1, step))
+            if before_write_cancel is not None and before_write_cancel():
+                raise MotionCanceled("Observation expired before soft-place guide release write")
+            self.bus.write("Torque_Limit", "gripper", int(torque_limit))
+            command = start_tick
+            while command != guide_tick:
+                stamp = time.monotonic()
+                if check_cancel is not None and check_cancel():
+                    raise MotionCanceled("Guard canceled soft-place guide release")
+                command += int(np.clip(guide_tick - command, -step, step))
+                self._check_ticks({"gripper": command})
+                if before_write_cancel is not None and before_write_cancel():
+                    raise MotionCanceled("Observation expired before soft-place guide release write")
+                self._write_goals({"gripper": command})
+                if on_gripper_write is not None:
+                    on_gripper_write(command)
+                readback = int(self.bus.read("Goal_Position", "gripper", normalize=False))
+                self._check_goal_readback({"gripper": command}, {"gripper": readback}, "Soft-place guide release")
+                time.sleep(max(0.0, 0.025 - (time.monotonic() - stamp)))
+            until = time.monotonic() + max(0.0, float(guide_dwell_s))
+            while time.monotonic() < until:
+                if check_cancel is not None and check_cancel():
+                    raise MotionCanceled("Guard canceled soft-place guide dwell")
+                time.sleep(0.02)
+            _, live_ticks = self.motor_snapshot()
+            end_tick = int(live_ticks["gripper"])
+            if guide_tick > start_tick and end_tick < guide_tick - max(6, int(guide_delta_ticks) // 2):
+                raise RuntimeError(
+                    f"Soft-place guide opening stalled (start={start_tick}, target={guide_tick}, actual={end_tick})")
+            self._log_motion("soft_place_guide", start_tick=start_tick, target_tick=guide_tick,
+                             end_tick=end_tick, dwell_s=round(float(guide_dwell_s), 3))
+            return {"start_tick": start_tick, "target_tick": guide_tick, "end_tick": end_tick}
+        except BaseException as error:
+            try:
+                self.restore_gripper_torque_limit()
+            except Exception:
+                pass
+            self._freeze_after_error(bounds, error, preserve_gripper_goal=False)
+            raise
+
     def close_gripper_and_verify(self, q_hold_deg: np.ndarray, bounds: Bounds, *,
                                  check_cancel: Callable[[], bool] | None = None,
                                  before_write_cancel: Callable[[], bool] | None = None) -> tuple[bool, int, int]:

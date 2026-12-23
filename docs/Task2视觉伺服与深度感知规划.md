@@ -2,6 +2,8 @@
 
 ## 共享进度 · 实机与 P0（2026-12-23）
 
+- **12 月 23 日 [M2.2 +8 mm 漏斗 PBVS 精修、写死绿块与两步柔顺 SOFT_PLACE（离线与 QA 全过，待受监护复测）](#m22-pbvs-soft-place)**　按组长定版落地整套 M2.2 精修与柔顺放块方案：① **FK 遮罩补全**：`core/kinematics.py` 修复浅抓固定指 `Z∈[-22.1,-9.6]` 中段遮罩缺口并给腕部 PCB 视觉遮罩增加 `+1.5 mm` 余量（桌面物理净空包络 `_envelope_tool_mm` 不变）；② **初始 8 帧静态 6-DoF 一次校准 + 绿块彻底写死**：`LOCK_GREEN_TARGET` 8 帧锁定绿块后全程跳过绿块分割/拟合（撤臂回 Home 后仍保留独立验收），同步用静止 8 帧 6-DoF 校准持物 `R_tool_cube`/吃深/偏航（3D 一致投影 `_nominal_cube_yaw`），后续全程跑快速 4-DoF 蓝块追踪；③ **+8 mm 漏斗 PBVS 与抗振荡**：`_plan_transit` 择优背离相机的 F5 90° 分支并直落 `+32 mm` 悬停入口，`GUARDED_DESCENT` 按漏斗暂缓降 Z（`funnel_pause_xy/yaw=3.0`）、短丢蓝 `0.25 s` 缓冲、`≤12 mm` 锁偏航（先锁后 `observe_blue`）、深度残差 `≤2.2 mm` 门控并修复静摩擦下 F4 顶限 `90°` 的限位抖动，终修停稳 `+8 mm`；④ **两步柔顺 `SOFT_PLACE` 与固定指让位撤离**：到位后先降力矩（`Torque_Limit=95`）并卸除 `8 tick` 预紧垂直下探至 `+1.5 mm`（豁免持物负载锁但保留外置流在线、臂轴健康与异常/中断全路径自动恢复 `close_torque_limit=220`），到位后增 `+15 tick` 形成窄槽导向驻留 `0.18 s`（校验未卡死）再恢复满力矩张开至 `2150`；空爪撤离先锁偏航沿 `+X_tool` 让位 `4 mm` / 上升 `6 mm` 再垂直抽离回 `home_deg`。经 1 轮 Codex（`gpt-6.2-sol xhigh`）独立只读对抗审查并修复全部 5 项安全/边界缺陷（异常全路径恢复夹爪力矩、写前帧龄二次校验、默认 `SOFT_PLACE` 流在线检查与导向卡死保护、首帧低位锁偏航时序、`loader.py` 参数上界与未知键校验）。离线验证：`015927` 实录 `TRACK_HOVER` 帧回放 `rmse_med 3.31→0.73 px`、`iou_med 0.851→0.958`、单帧视觉耗时 `95.1→29.9 ms`（>30 Hz）；单测 `test_m22_pbvs`（93/93含 7 项 `SOFT_PLACE` 故障注入）+ `test_task2_hardening`（8/8）+ `test_pick_stack_handoff`（9/9）全过；两种 `--dry-run` 全过；8 组静止绿块离线 PBVS 仿真场景 `8/8` 全过（`dXY 0.04–0.15 mm`、`dYaw 0.01–0.47°`、零安全违规）。未连接真机，下一步受监护实机跑 `scripts/task2-so101-save stack --show --save-frames`（或 `full --save-frames`）验收。
+
 - **12 月 23 日 [运行日志改存 E 盘](#task2-run-log-path)**　`task2-so101-save` 将新日志和双路录帧写入 `/mnt/e/kaola-winter/task2-so101-runs/`，旧日志沿原路径读取。
 
 - **12 月 23 日 [M2.2 固定绿块](#m22-fixed-green)**　01:48 实机已连续搬运完成，悬停因绿块偏航与 XY 抖动重锁 24 次。按组长要求改为首次 8 帧融合后固定目标，删除绿块自身 XY/偏航漂移检查。原日志离线重放重锁 24→0，仍有 7 次缺测。待静止双块实机验证对齐、开爪和回家。仿真树无需改动。
@@ -9,6 +11,8 @@
 - **12 月 23 日 [M2.2 连续搬运](#m22-transit-0134)**　01:34 实机在第八段停稳超时，未开爪。起升与横移分开，同净空横移连续执行，转运按四帧整窗停稳。实录目标离线重放两组进入悬停跟踪，9 个离线场景全部回家，8 个通过全部判据。零滑移偏航 0.607° 超过仿真 0.5°。现场守卫配置未变，待监护复测。仿真树无需改动。
 
 - **12 月 23 日 [裸桌自检与薄框边缘](#table-edges)**　双块和橙框在场时，精修降低高反差边缘及邻点权重。历史启动重放 80 → 84/84，当前摆位独立开流 5/5 通过，同窗旧版 0/5。保留 1°、3 mm、40% 和标定。待清空工作区及换摆位复核，未启臂，仿真树无需改动。
+
+- **12 月 22 日 [浅抓参数试验](#shallow-grasp-trial)**　本地抓取深度 10 mm，闭爪目标从 1796 调到 1800 tick，待单抓试验。上一档 1796 tick 的单抓与联动离线预检通过。
 
 - **12 月 22 日 23:33 [WSL 从臂串口恢复](#wsl-serial)**　Windows 显示已挂载，Ubuntu 未枚举 USB 总线。加载 USB/IP 驱动并重新挂载从臂与 Gemini 后，裸桌自检、8 周期实机只读采样与双路原图保存均通过。抓取留待现场监护复测。
 
@@ -82,6 +86,7 @@
 | [五、独立代码基线与 Task 1 迁移规范](#五独立代码基线与-task-1-迁移规范) | `task2_visual_servoing/` 隔离边界与只读复用资产 |
 | [Task 2 运行日志路径](#task2-run-log-path) | E 盘写入、原路径回放与离线验证 |
 | [六、前置依赖与已封板标定基线](#六前置依赖与已封板标定基线) | 2026-12-11 封板指标、2026-12-19 实机事故排查（掉高/误锁/自检/自臂遮挡） |
+| [M2.2 +8 mm 漏斗 PBVS 与两步 SOFT_PLACE](#m22-pbvs-soft-place) | 遮罩补全、8 帧静态 6-DoF 校准与写死绿块、+8 mm 漏斗精修、两步柔顺放块与 Codex QA 修复 |
 | [M2.2 固定绿块](#m22-fixed-green) | 01:48 悬停 24 次重锁、295 帧深度对照、静止假设与回归 |
 | [M2.2 连续搬运与停稳](#m22-transit-0134) | 01:34 末段误停、转运和回抬前馈、量化重放及偏航遗留 |
 | [裸桌自检与薄框边缘](#table-edges) | 12 月 23 日法向超限复现、边缘距离加权、历史窗口与现场独立开流 |
@@ -89,6 +94,7 @@
 | [`#contact-338`](#contact-338) | 19:12 碰块的外参、投影与轨迹余量复核 |
 | [抬升后持物与倾角复核](#post-lift-check) | 22:06 和 22:08 排查、倾角拟合与合成对照 |
 | [初始悬停偏航预对准](#hover-prealign) | 正式默认、四次单抓、F5 选边回退与误差对照 |
+| [浅抓参数试验](#shallow-grasp-trial) | 10 mm 抓深、闭爪目标与离线预检 |
 | [闭爪前自适应微调](#plunge-trim) | 22:01 闭爪前停稳、提前停调、48 摆位与响应扰动对照 |
 | [单抓周期对照](#pick-cycle-cost) | 末段微调耗时、选角与接触的权衡、抬升异常复现 |
 | [`#pre-tilt-plunge-v2`](#pre-tilt-plunge-v2) | 2026-12-22 两段式高空预调角直插（变体 2）、F6 停稳防空抓与抬升视觉复核合入与离线验证 |
@@ -284,6 +290,36 @@ Task 2 旨在将系统从 Task 1 的 **“静态开环规划 + 悬停精修（Lo
       3. **状态机 Z 边界、写前实时缓存复核与叠加图防溢出**：[m21_state_machine.py](../task2_visual_servoing/control/m21_state_machine.py) `_external()` 过滤非有限值与越界顶高；[run_task2_pick_stack.py](../task2_visual_servoing/scripts/run_task2_pick_stack.py) `_run_live()` 用独立 `ExitStack` 挂接/清理 M2.1 位姿监听与张爪自臂遮挡（切入 M2.2 或异常时立即解除），并在 `_run_pick` 的 `STREAM_JOINTS (IBVS_DESCENT)`、`SMOOTH_MOVE (external，含 3D XYZ 锚点)`、`EXECUTE_GRASP` 下探与首次闭爪 `before_write_cancel` 中加入零串口 I/O 的实时 `gemini.get_latest_cube()` 复核；[run_m21_ibvs_pick.py](../task2_visual_servoing/scripts/run_m21_ibvs_pick.py) `_draw_marker_safe()` 拦截非有限值及越界畸变投影并显式转 Python `int`。
     - **离线与真实录像回放验证**：Task 2 全量单测 `185/185`（覆盖张爪包络、位姿断档采集/检测竞态、四侧/旋转斜切/缺深度对抗遮挡、4 阶段含 Z 偏移写前缓存复核与 `drawMarker` 溢出）、`--dry-run`、`--dry-run --pick-only` 与 IBVS 4 场景仿真全过；配对真实录像 `rec-20261219-014300` + `run-20261219-014443-X7TMnQ/motion.jsonl` 生产链路回放结果：`1280×800` 与 `848×530` 在 `f=1100..1310` 均为 **`211/211`** 连续命中、`0` 机械臂误锁、下探段 `f=1296..1310` 最大漂移 **`5.309 mm`（`vsRef 4.755 mm`）/ `5.429 mm`（`vsRef 4.519 mm`）`< 7.5 mm`**，腕部相机物理遮埋蓝块顶面的 `f=1315..1330` 均安全拒绝 **`0/16`**。**待验证项**：受监护实机依次复测 `task2-so101-save check` → `task2-so101-save pick --track-only --show`（确认 `Initial hover` 一次到位切入 `IBVS_TRACK` 且无反复取消/崩溃）→ `task2-so101-save pick` → 全流程叠放。
 
+<a id="m22-pbvs-soft-place"></a>
+
+### 2026-12-23 M2.2 +8 mm 漏斗 PBVS 精修、写死绿块与两步柔顺 SOFT_PLACE
+
+**背景与诊断（基于 `run-20261223-015927-PYWO45` 与 MuJoCo 全工作区可见性扫参）**
+- 实录 `015927` `TRACK_HOVER` 暴露 4 项根因：① 浅抓后 `core/kinematics.py` 固定指遮罩在 `Z∈[-22.1, -9.6]` 出现 `12.5 mm` 缺口，导致蓝指漏入蓝块轮廓诱发 `F5 ±10°` 振荡；② 腕部相机 PCB 外角轻微漏出导致 `rmse` 尖峰误拒；③ `_StackVision.observe` 锁定绿块后仍每帧跑绿块 3D 拟合，把整循环拉慢至 `95.1 ms`（~10.5 Hz）；④ 实抓吃深 `11.7–14.9 mm` 且自带 `5.6°–11.8°` 倾角，未校准 4-DoF 引入 `1.5–3.1 mm` 系统 XY 偏差。
+- 全工作区 7 摆位 × 6 偏航 × 全合法 `F5` 分支 × 7 高度（`+20 → +2 mm`）MuJoCo 网格遮挡扫参确认：**`+8 mm`** 是浅抓下可稳定维持高可见度（`PASS 98.2%`、`XY p95 0.93 mm`、`Z p95 0.66 mm`）且开环下探关节行程极小（中位 `|Δq| = 2.38°`）的最优 PBVS 终修停稳高度，而 `+2 mm` 存在 PCB 遮挡悬崖。
+
+**定版实现**
+1. **FK 视觉遮罩补全（`core/kinematics.py`）**：固定指 `tip` 纳入全 Z 范围且 `X > cube_x_max + 1.0` 的全部点消除中段缺口；新增 `+1.5 mm` 视觉余量 `fk_housing` 统一用于开/闭爪视觉遮罩（物理桌面碰撞包络 `_envelope_tool_mm` 保持原始 CAD 尺寸不变）。
+2. **8 帧静态 6-DoF 一次校准 + 绿块彻底写死（`control/pbvs_controller.py`、`control/m22_state_machine.py`、`scripts/run_task2_pick_stack.py`）**：
+   - `LOCK_GREEN_TARGET` 收集 8 帧融合锁定 `locked_green` 后，`_StackVision.observe`（含同时间戳缓存分支）全程不再执行任何绿块分割与 3D 拟合，状态机也不再依赖实时绿块观测（撤臂回 `home_deg` 后的 10 帧叠放验收仍由 `verify_stacked_cubes_rgbd` 独立执行）。
+   - 锁定 8 帧期间自动开启 `estimate_tilt=True` 收集蓝块样本，调用 `controller.calibrate_held_pose()` 一次性锁定工具系真实倾角 `nominal_rotation_tool`、实际吃深 `nominal_bottom_offset_tool_mm` 与偏航，随后全程切回快速 4-DoF 跟踪；控制与 IK 统一改用 3D 一致偏航投影 `_nominal_cube_yaw` / `tool_yaw_for_cube_yaw`。
+3. **+8 mm 漏斗 PBVS 与抗振荡（`control/pbvs_controller.py`、`control/m22_state_machine.py`、`config/task2.json`）**：
+   - `_plan_transit` 在最优放置倾角 `0.5°` 内优先选取让腕部 PCB（`+Y_tool`）背离 Gemini 305 的 `F5` 90° 分支，并开环直落至 `+32 mm` 悬停入口（`hover_clearance_mm=32.0`）。
+   - `GUARDED_DESCENT` 引入漏斗暂缓降 Z（`funnel_pause_xy_mm=3.0`、`funnel_pause_yaw_deg=3.0`）、短丢蓝 `descent_lost_grace_s=0.25 s`、`≤12 mm` 锁偏航（在 `step()` 调用 `observe_blue` 之前生效）、深度残差 `max_surface_residual_mm=2.2 mm` 与遮挡 `>15°` 偏航跳变门控，并修复 `pbvs_controller.solve()` 静摩擦下 `F4` 顶限 `90°` 的限位反复抖动。
+4. **两步柔顺 `SOFT_PLACE` 与固定指让位撤离（`core/servo_bus.py`、`scripts/run_task2_pick_stack.py`、`control/m22_state_machine.py`、`config/loader.py`）**：
+   - 新增 `m22_stack.soft_place`（默认 `enabled=true`、`preload_offset_ticks=8`、`torque_limit=95`、`guide_delta_ticks=15`、`guide_dwell_s=0.18`、`retreat_fixed_jaw_offset_mm=4.0`、`retreat_offset_lift_mm=6.0`），并在 `loader.py` 严格校验参数上界（`torque_limit ≤ close_torque_limit`）与未知键。
+   - 步骤 1（`prepare_soft_place_gripper` + `M2.2 soft_plunge`）：卸除多余弹性预紧并降力矩后沿锁定 XY 垂直下探至 `+1.5 mm`，豁免持物负载锁与低位蓝块视觉否决，保留臂轴健康、外置 RGB-D 流在线核验与写前帧龄检查；若下探前/途中中断，原地冻结中止（不带松弛夹持上抬）并**在全路径 `except`/`finally` 自动恢复 `close_torque_limit=220`**。
+   - 步骤 2（`soft_guide_release_gripper` + `restore_gripper_torque_limit` + `open_gripper`）：到位后增 `+15 tick` 形成约 `1.5–2 mm` 导向窄槽驻留 `0.18 s`（校验实测 tick 未卡死），再恢复满力矩平滑张开至 `open_tick=2150`（确认离开 `holding_tick_range`）。
+   - 空爪撤离（`_plan_release`）：锁定 `tool_yaw`（`fixed_yaw=True`），先沿 `+X_tool`（背离固定指侧）水平让位 `4.0 mm` 同时上升 `6.0 mm`，再垂直抽离并回 `home_deg`。
+
+**独立对抗审查与离线验证**
+- **Codex 独立只读审查（`gpt-6.2-sol xhigh`，1 轮）**：识别出 5 项高风险/边界缺陷并已全部在本地修复并补入 7 项故障注入单测（`test_soft_place_fault_injection_restores_torque_and_enforces_freshness`）：① 预载失败或下探中断时未恢复 `Torque_Limit`；② 降力矩写入后缺二次帧龄核验与导向卡死校验；③ 默认 `SOFT_PLACE` 跳过流在线检查；④ 越过 `12 mm` 首帧在锁偏航前已执行 `observe_blue`；⑤ 同帧缓存返回锁定前 `green` 及 `loader.py` 未按 `close_torque_limit` 校验上界/未知键。
+- **离线结果（无真机运动）**：
+  - `015927` 实录 `TRACK_HOVER` 原图回放：前 8 帧 6-DoF 校准出 `depth=11.68 mm, tilt=8.05°, yaw_off=-4.01°`；后续 23 帧 4-DoF 追踪 `rmse_med = 0.73 px`（原 `3.31 px`）、`iou_med = 0.958`（原 `0.851`）、单帧视觉中位耗时 `29.9 ms`（原 `95.1 ms`）。
+  - 单测：`test_m22_pbvs` **93/93**、`test_task2_hardening` **8/8**、`test_pick_stack_handoff` **9/9** 全过；`--dry-run` 与 `--dry-run --pick-only` 全过。
+  - 离线 PBVS 仿真（`test_task2_pbvs_sim_offline.py` 8 组静止绿块场景，移除 `SOFT_PLACE` 写监控豁免）：`static_aligned`（`0.13 mm / 0.09°`）、`full_m21_to_m22_vertical_grasp`（`0.06 mm / 0.33°`）、`hand_intrusion_retreat`（`0.04 mm / 0.01°`）、`realistic_grasp_flexure`（`0.09 mm / 0.22°`）、`far_workspace_tilt_fallback`（`0.05 mm / 0.17°`）、`quantized_sts3215_zero_slip`（`0.08 mm / 0.47°`）、`quantized_sts3215_tool_x_slip`（`0.15 mm / 0.04°`）、`production_executor_quantized`（`0.14 mm / 0.01°`）**8/8 全过，零安全/写时效违规**。
+- **共用接口变更（供 `codex/task2-sim` 同步参考）**：`task2.json` 新增 `m22_stack.pbvs.{yaw_lock_clearance_mm,max_surface_residual_mm}`、`m22_stack.state_machine.{hover_align_xy_mm,hover_align_yaw_deg,funnel_pause_xy_mm,funnel_pause_yaw_deg,descent_lost_grace_s}` 与 `m22_stack.soft_place.*`（旧配置缺省均自动回退默认值）；`SO101ServoBus` 新增 `prepare_soft_place_gripper`、`soft_guide_release_gripper`、`restore_gripper_torque_limit`；`SO101Kinematics.topdown_ik` 新增可选 `fixed_yaw=False`；`motion.jsonl` 新增 `stack_blue_calibration`、`stack_soft_place_unload`、`stack_soft_place_guide` 事件。未修改 `codex/task2-sim` 或 Task 1 文件。
+
 <a id="m22-fixed-green"></a>
 
 ### 2026-12-23 M2.2 固定绿块与悬停重锁排查
@@ -463,6 +499,14 @@ Task 2 旨在将系统从 Task 1 的 **“静态开环规划 + 悬停精修（Lo
 **并行标定对照。** 另用本机未提交的 `tool_x_xy_mm=1.85` 等运动学改动同时跑两组，27 份仍有 8 份启用，启用组到缓降平均省 1.70 s。扰动回放到闭爪前 41 → 42/48，共同通过组计划 XY 均值 0.421 → 0.473 mm。该标定不属于本次提交。静止目标、合成腕部顶面及编码器模型无法验证真实碰撞、移块时的可见性或成功率。下一步先受监护跟踪对照，再验证下探净空与抬升复核。
 
 **验证。** 冻结基线加本次改动按模块运行单测 408/408 通过，默认轻量 IBVS 4/4、单抓与联动离线预检通过。含并行标定改动的工作区 404/408，通过剔除本次改动复测 399/403，失败项相同（下探反馈 3 项、固定指余量 1 项）。未修改标定或调整断言。未连接设备。
+
+<a id="shallow-grasp-trial"></a>
+
+### 2026-12-22 浅抓参数试验
+
+本地 `task2.json` 试设 `state_machine.grasp_depth_mm=10.0` 和 `gripper_ticks.close_goal_tick=1800`。闭爪目标比上一档 1796 tick 再少合 4 tick，闭爪扭矩上限和持物窗口沿用原配置。对 40 mm 蓝块，规划闭爪 TCP 在实测桌面上方 30 mm，预抓后标称下探 35 mm。联动入口共用这两个参数。
+
+上一档 1796 tick 的主入口 `--dry-run --pick-only` 与 `--dry-run` 均通过。预调角与末段反馈的 42 项测试通过 35 项。仅在测试进程恢复原参数后通过 39 项，另 4 项分别依赖原闭爪目标和历史抓深对应的抬升轨迹。1800 tick 档待单抓试验，本次按组长要求跳过验证。原值 18 mm 和 1792 tick 可用于同摆位对照。
 
 <a id="plunge-trim"></a>
 

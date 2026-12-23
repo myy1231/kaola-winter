@@ -1420,6 +1420,13 @@ class _StackVision:
         self.blue_hint: CubePoseEstimate | None = None
         self.blue_hint_q: np.ndarray | None = None
         self.released = False
+        self._transit_end_s: float | None = None
+
+    def finish_transit(self) -> None:
+        """转运期间没有配对关节历史，悬停或回抬只接收停车后的新帧。"""
+        self._transit_end_s = self._now()
+        self.history.clear()
+        self.latest = self.blue_hint = self.blue_hint_q = None
 
     def observe(self, stamp_q: float, q_deg: np.ndarray) -> _StackFrame | None:
         self.history.append((stamp_q, q_deg.copy()))
@@ -1427,11 +1434,18 @@ class _StackVision:
         if data is None:
             return None
         rgb, depth, stamp = data
+        if self._transit_end_s is not None and stamp <= self._transit_end_s:
+            return None
         if not self.machine.frame_is_fresh(self._now(), stamp):
             return None
         previous = self.latest
         if previous is not None and previous.stamp == stamp:
-            return previous if self.machine.frame_is_fresh(self._now(), previous.stamp) else None
+            if not self.machine.frame_is_fresh(self._now(), previous.stamp):
+                return None
+            if self.machine.locked_green is not None and previous.green is not None:
+                self.latest = replace(previous, green=None)
+                return self.latest
+            return previous
         q_image, _ = _sample_q(self.history, stamp)
         robot = project_fk_exclusion_mask(rgb.shape, self.K, self.dist, self.T, self.kin, q_image, dilate_px=3)
         common = dict(workspace_xy_mm=self.workspace, erode_px=self.settings["erode_px"], timestamp_s=stamp)
@@ -1449,23 +1463,34 @@ class _StackVision:
                 blue_hint, center_xyz_base_mm=current_tool[:3, 3] + current_tool[:3, :3] @ local,
                 yaw_deg=blue_hint.yaw_deg + self.kin.tool_yaw_deg(q_image) - self.kin.tool_yaw_deg(self.blue_hint_q),
                 rotation_base_cube=rotation)
+        locked = self.machine.locked_green
+        soft_place_enabled = bool(self.machine.soft_place.get("enabled", False))
+        # 仅在初始 8 帧静态锁定阶段启用 6-DoF 一次校准持物倾角/吃深/偏航（或非柔顺模式的触地阶段），
+        # 其余全程用已校准的倾角先验跑快速 4-DoF 跟踪。
+        need_6dof = (
+            (self.machine.state == State.LOCK_GREEN_TARGET and locked is None)
+            or (self.machine.state == State.RELEASE_AND_RETREAT and not soft_place_enabled)
+        )
         blue = None if self.released else detect_held_blue_cube_rgbd(
             rgb, depth, self.K, self.dist, self.T, self.held_roi, self.kin, q_image, self.settings["blue_hsv"],
             cube_edge_mm=self.edge, grasp_depth_mm=self.grasp, expected_tilt_R=controller.model_tilt_rotation(q_image),
             bottom_offset_tool_mm=nom, max_visual_offset_mm=controller.cfg["max_visual_offset_mm"],
             ignore_mask=robot, tracking_hint=blue_hint, min_z_mm=self.table+3.,
-            estimate_tilt=self.machine.state == State.RELEASE_AND_RETREAT, **common)
-        green_ignore = robot | color_mask(rgb, self.settings["blue_hsv"], min_saturation=165)
-        locked = self.machine.locked_green
-        green = fit_cube_pose_rgbd(
-            rgb, depth, self.K, self.dist, self.T, self.roi, self.settings["green_hsv"],
-            min_saturation=self.settings["green_min_saturation"], min_z_mm=self.table+8.,
-            cube_edge_mm=self.edge, ignore_mask=green_ignore,
-            fixed_top_z_mm=locked.top_z_mm if locked is not None else None,
-            top_z_tol_mm=self.machine.stack["green_height_tol_mm"], tracking_hint=green_hint,
-            allow_occluded_top=locked is not None, **common)
-        if green is not None:
-            self.green_hint = green
+            estimate_tilt=need_6dof, **common)
+        # 绿块在初始 8 帧锁定后写死，后续不再做任何绿块分割与 3D 拟合。
+        if locked is not None:
+            green = None
+        else:
+            green_ignore = robot | color_mask(rgb, self.settings["blue_hsv"], min_saturation=165)
+            green = fit_cube_pose_rgbd(
+                rgb, depth, self.K, self.dist, self.T, self.roi, self.settings["green_hsv"],
+                min_saturation=self.settings["green_min_saturation"], min_z_mm=self.table+8.,
+                cube_edge_mm=self.edge, ignore_mask=green_ignore,
+                fixed_top_z_mm=None,
+                top_z_tol_mm=self.machine.stack["green_height_tol_mm"], tracking_hint=green_hint,
+                allow_occluded_top=False, **common)
+            if green is not None:
+                self.green_hint = green
         if blue is not None:
             self.blue_hint, self.blue_hint_q = blue, q_image.copy()
         hand = None
@@ -1505,7 +1530,8 @@ class _StackVision:
 
     def overlay(self, frame: _StackFrame) -> np.ndarray:
         canvas = frame.rgb.copy()
-        for cube, color in ((frame.green, (45, 240, 30)), (frame.blue, (255, 255, 0))):
+        green_draw = frame.green if frame.green is not None else self.machine.locked_green
+        for cube, color in ((green_draw, (45, 240, 30)), (frame.blue, (255, 255, 0))):
             if cube is not None:
                 draw_cube_wireframe(canvas, cube, self.K, self.dist, self.T, color, self.edge)
         contours, _ = cv2.findContours(frame.robot_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -1549,12 +1575,16 @@ def _touchdown_guard(machine: M22StateMachine, frame: _StackFrame | None, now: f
         control.observe_blue(blue_q, blue, machine.nominal_dt)
     else:
         control.observe_blue(np.zeros(5), None, machine.nominal_dt)
+    green_ref = machine.locked_green if machine.locked_green is not None else (
+        None if frame is None else frame.green)
+    green_ok = (machine.locked_green is not None
+                or (frame is not None and frame.green is not None and frame.green.timestamp_s == frame.stamp))
     if (frame is None or not fresh_blue or not control.visual_available
-            or frame.green is None or frame.green.timestamp_s != frame.stamp
+            or green_ref is None or not green_ok
             or not machine.release_guard_ok(now, frame.green, holding_ok=holding_ok,
                                             hand_intrusion=frame.hand, frame_timestamp_s=frame.stamp)):
         return False
-    return machine.release_pose_ok(frame.green, blue, final=final)
+    return machine.release_pose_ok(green_ref, blue, final=final)
 
 
 def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _StackVision,
@@ -1563,10 +1593,16 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
     release_started = False
     opening_written = False
     holding_lost = False
+    soft_active = False
+    torque_reduced = False
     last_valid_stamp: float | None = None
     touchdown = action.kind == ActionType.EXECUTE_RELEASE
+    soft_cfg = machine.soft_place
+    soft_enabled = touchdown and bool(soft_cfg.get("enabled", False))
+    transit = action.kind == ActionType.SMOOTH_MOVE and action.retreat_xy_mm is None
+    open_loop_transit = transit and not machine.hand_guard
 
-    def sample(*, opening_guard: bool = False) -> tuple[_StackFrame | None, float, np.ndarray]:
+    def sample(*, opening_guard: bool = False, check_holding: bool = True) -> tuple[_StackFrame | None, float, np.ndarray]:
         nonlocal holding_lost, release_started, last_valid_stamp
         live.poll()
         before = time.monotonic()
@@ -1576,7 +1612,7 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
             # 反馈已越过持物窗口，开爪已经发生，此后只执行释放后的守卫。
             release_started = vision.released = True
         frame = vision.observe((before + time.monotonic())*.5, actual[:5])
-        if not release_started:
+        if check_holding and not release_started:
             holding_lost = not live.holding_ok(ticks["gripper"])
         now = time.monotonic()
         if frame is not None and not machine.frame_is_fresh(now, frame.stamp):
@@ -1588,9 +1624,42 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
     def observation_expired() -> bool:
         return last_valid_stamp is None or not machine.frame_is_fresh(time.monotonic(), last_valid_stamp)
 
+    def stream_liveness_guard() -> bool:
+        """零视觉拟合开销的同步流在线核验（不依赖绿/蓝检测，仅确认外置 RGB-D 仍在实时吐帧）。"""
+        nonlocal last_valid_stamp
+        live.poll()
+        gem = getattr(vision, "gem", None)
+        if gem is None:
+            last_valid_stamp = time.monotonic()
+            return False
+        data = gem.get_latest_frame(max_age_s=machine.cfg["external_max_age_s"])
+        last_valid_stamp = None if data is None else data[2]
+        return observation_expired()
+
+    def transit_guard() -> bool:
+        """按锁定的三维目标走预规划轨迹，只核验同步流时效和持物状态。"""
+        nonlocal holding_lost
+        stream_bad = stream_liveness_guard()
+        holding_lost = not live.holding_ok()
+        return holding_lost or stream_bad
+
+    def soft_plunge_guard() -> bool:
+        """两步 SOFT_PLACE 期间豁免夹爪持物负载锁与低位蓝块视觉否决，保留臂轴健康、外置流在线与可选手部守卫。"""
+        if not machine.hand_guard:
+            return stream_liveness_guard()
+        frame, now, _ = sample(check_holding=False)
+        return frame is None or not machine._clear(now)
+
+    def soft_before_write() -> bool:
+        return observation_expired()
+
     def guard() -> bool:
-        frame, now, _ = sample()
+        if release_started and not machine.hand_guard:
+            return stream_liveness_guard()
+        frame, now, _ = sample(check_holding=not soft_active)
         if not release_started and touchdown:
+            if soft_enabled:
+                return frame is None or not machine._clear(now)
             return not _touchdown_guard(machine, frame, now, holding_ok=not holding_lost)
         if action.retreat_xy_mm is not None:
             return (holding_lost or frame is None
@@ -1600,7 +1669,8 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
             return True
         if release_started:
             return machine.hand_guard and normalize_hand_status(frame.hand) != "clear"
-        return holding_lost or machine.fresh_green(now, frame.green) is None
+        green_missing = machine.locked_green is None and machine.fresh_green(now, frame.green) is None
+        return holding_lost or green_missing
 
     def guard_opening() -> bool:
         frame, now, _ = sample(opening_guard=True)
@@ -1613,7 +1683,7 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
         arm.hold_current_pose(bounds)
         blocked_since = time.monotonic()
         while True:
-            frame, now, _ = sample()
+            frame, now, _ = sample(check_holding=False)
             status = normalize_hand_status(None if frame is None else frame.hand)
             if frame is not None and (not machine.hand_guard or status == "clear"):
                 if machine._clear(now):
@@ -1635,6 +1705,8 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
                                    check_cancel=guard, before_write_cancel=observation_expired, step_guard=step_guard)
                 return
             except MotionCanceled:
+                if not machine.hand_guard:
+                    raise
                 wait_for_post_release_clear()
                 if extraction_via:
                     # 空爪抽离的路点按高度递增，恢复时不能再向下回到已越过的路点。
@@ -1643,7 +1715,6 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
 
     try:
         if not touchdown:
-            transit = action.retreat_xy_mm is None
             points = (*action.via_deg, action.q_deg)
             floors = action.path_floors_mm
             if len(points) != len(floors):
@@ -1655,7 +1726,8 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
                     continue
                 live.poll()
                 # 回抬只允许上行。auto 会先核验过补后能否退回目标，避免越过目标后反向微调被拒。
-                arm.move_smooth_to(q, None, bounds, fine=True, check_cancel=guard,
+                arm.move_smooth_to(q, None, bounds, fine=True,
+                                   check_cancel=transit_guard if open_loop_transit else guard,
                                    label=f"M2.2 {action.reason}", z_dir="auto",
                                    via_deg=points[start:i], carried_transit=transit,
                                    before_write_cancel=observation_expired,
@@ -1664,11 +1736,7 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
                 start = i + 1
         else:
             step_guard = _carried_guard(kin, bounds, action)
-            live.poll()
-            arm.move_smooth_to(action.q_deg, None, bounds, fine=True, check_cancel=guard,
-                               label="M2.2 touchdown", z_dir=None,
-                               before_write_cancel=observation_expired,
-                               via_deg=action.via_deg, step_guard=step_guard, preserve_gripper_goal=True)
+
             def empty_guard(floor: float):
                 def check(a: np.ndarray, b: np.ndarray) -> None:
                     kin.check_empty_retreat_step(
@@ -1677,42 +1745,105 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
                 return check
 
             extraction_guard = empty_guard(action.extraction_floor_z_mm)
-            refresh = getattr(live, "refresh_health_before_window", None)
-            if callable(refresh):
-                refresh(machine.cfg["external_max_age_s"] + .10)
-            frame, now, actual = sample()
-            if not _touchdown_guard(machine, frame, now, holding_ok=not holding_lost, final=True):
-                raise MotionCanceled("Live paired touchdown pose, holding load or clear-depth guard failed")
-            opening = arm.open_gripper_percent()
-            initial_tick = arm.motor_snapshot()[1]["gripper"]
+            live.poll()
+            if soft_enabled:
+                # 两步 SOFT_PLACE 步骤 1：卸除弹性预紧并降力矩后竖直柔顺下探至 +1.5 mm。
+                if soft_plunge_guard():
+                    raise MotionCanceled("Guard blocked before soft-place preload unload")
+                torque_reduced = True
+                unload = arm.prepare_soft_place_gripper(
+                    bounds,
+                    preload_offset_ticks=int(soft_cfg["preload_offset_ticks"]),
+                    torque_limit=int(soft_cfg["torque_limit"]),
+                    check_cancel=soft_plunge_guard,
+                    before_write_cancel=soft_before_write,
+                )
+                soft_active = True
+                log = getattr(live, "motion_log", None)
+                if log is not None:
+                    log({"event": "stack_soft_place_unload", "phase": "M2.2", **unload})
+                arm.move_smooth_to(action.q_deg, None, bounds, fine=True,
+                                   check_cancel=soft_plunge_guard,
+                                   label="M2.2 soft_plunge", z_dir=None,
+                                   before_write_cancel=soft_before_write,
+                                   via_deg=action.via_deg, step_guard=step_guard,
+                                   preserve_gripper_goal=True)
+                # 步骤 2a：到位后增 tick (+15 tick) 形成窄槽导向落座并驻留。
+                initial_tick = arm.motor_snapshot()[1]["gripper"]
 
-            def remember_opening(tick: int) -> None:
-                nonlocal opening_written
-                opening_written |= tick > initial_tick
+                def remember_soft_opening(tick: int) -> None:
+                    nonlocal opening_written, release_started
+                    if tick > initial_tick:
+                        opening_written = True
+                        release_started = vision.released = True
 
-            try:
-                arm.move_smooth_to(actual[:5], opening, bounds, fine=True,
-                                   label="M2.2 open_gripper", z_dir=None,
-                                   check_cancel=guard_opening, before_write_cancel=observation_expired,
-                                   step_guard=step_guard,
-                                   preserve_gripper_goal=True, on_gripper_write=remember_opening)
-            except MotionCanceled:
-                if opening_written and not release_started:
-                    sample(opening_guard=True)
-                if not release_started:
-                    raise
-                wait_for_post_release_clear()
-                # 释放已发生：改以释放后实测姿态原地续开夹爪，并切换空爪守卫，避免退回旧姿态或被带载净空误拦。
-                post_release_move(None, opening, extraction_guard, label="M2.2 open_gripper", fine=True, z_dir=None)
-            _, ticks = arm.motor_snapshot()
-            if not opening_written:
-                raise MotionCanceled("Gripper opening write was never issued")
-            if ticks["gripper"] <= arm.cfg["gripper_ticks"]["holding_tick_range"][1]:
-                raise RuntimeError("Gripper release unconfirmed; feedback remained within holding_tick_range")
-            release_started = vision.released = True
+                guide = arm.soft_guide_release_gripper(
+                    bounds,
+                    guide_delta_ticks=int(soft_cfg["guide_delta_ticks"]),
+                    guide_dwell_s=float(soft_cfg["guide_dwell_s"]),
+                    torque_limit=int(soft_cfg["torque_limit"]),
+                    check_cancel=soft_plunge_guard,
+                    before_write_cancel=soft_before_write,
+                    on_gripper_write=remember_soft_opening,
+                )
+                if log is not None:
+                    log({"event": "stack_soft_place_guide", "phase": "M2.2", **guide})
+                if not opening_written:
+                    raise MotionCanceled("Soft-place guide opening write was never issued")
+                release_started = vision.released = True
+                # 步骤 2b：恢复标准夹爪力矩并平滑张开至 open_tick (2150)。
+                arm.restore_gripper_torque_limit()
+                torque_reduced = False
+                opening = arm.open_gripper_percent()
+                actual = arm.motor_snapshot()[0]
+                post_release_move(actual[:5], opening, extraction_guard,
+                                  label="M2.2 open_gripper", fine=True, z_dir=None)
+                _, ticks = arm.motor_snapshot()
+                if ticks["gripper"] <= arm.cfg["gripper_ticks"]["holding_tick_range"][1]:
+                    raise RuntimeError("Gripper release unconfirmed; feedback remained within holding_tick_range")
+            else:
+                arm.move_smooth_to(action.q_deg, None, bounds, fine=True, check_cancel=guard,
+                                   label="M2.2 touchdown", z_dir=None,
+                                   before_write_cancel=observation_expired,
+                                   via_deg=action.via_deg, step_guard=step_guard, preserve_gripper_goal=True)
+                refresh = getattr(live, "refresh_health_before_window", None)
+                if callable(refresh):
+                    refresh(machine.cfg["external_max_age_s"] + .10)
+                frame, now, actual = sample()
+                if not _touchdown_guard(machine, frame, now, holding_ok=not holding_lost, final=True):
+                    raise MotionCanceled("Live paired touchdown pose, holding load or clear-depth guard failed")
+                opening = arm.open_gripper_percent()
+                initial_tick = arm.motor_snapshot()[1]["gripper"]
+
+                def remember_opening(tick: int) -> None:
+                    nonlocal opening_written
+                    opening_written |= tick > initial_tick
+
+                try:
+                    arm.move_smooth_to(actual[:5], opening, bounds, fine=True,
+                                       label="M2.2 open_gripper", z_dir=None,
+                                       check_cancel=guard_opening, before_write_cancel=observation_expired,
+                                       step_guard=step_guard,
+                                       preserve_gripper_goal=True, on_gripper_write=remember_opening)
+                except MotionCanceled:
+                    if opening_written and not release_started:
+                        sample(opening_guard=True)
+                    if not release_started:
+                        raise
+                    wait_for_post_release_clear()
+                    # 释放已发生：改以释放后实测姿态原地续开夹爪，并切换空爪守卫，避免退回旧姿态或被带载净空误拦。
+                    post_release_move(None, opening, extraction_guard, label="M2.2 open_gripper", fine=True, z_dir=None)
+                _, ticks = arm.motor_snapshot()
+                if not opening_written:
+                    raise MotionCanceled("Gripper opening write was never issued")
+                if ticks["gripper"] <= arm.cfg["gripper_ticks"]["holding_tick_range"][1]:
+                    raise RuntimeError("Gripper release unconfirmed; feedback remained within holding_tick_range")
+                release_started = vision.released = True
             until = time.monotonic() + machine.cfg["release_settle_s"]
             while time.monotonic() < until:
                 if guard():
+                    if not machine.hand_guard:
+                        raise MotionCanceled("Guard canceled post-release settle")
                     wait_for_post_release_clear()
                     until = time.monotonic() + machine.cfg["release_settle_s"]
                 time.sleep(.02)
@@ -1723,10 +1854,20 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
             post_release_move(action.home_deg, None, empty_guard(action.stack_top_z_mm),
                               label="M2.2 return_home", z_dir="auto")
     except MotionCanceled as error:
+        # 已降低夹爪力矩开始柔顺下探但在落座前中断时，原地冻结中止而非带松弛夹持上抬。
+        can_retreat = (not holding_lost) and (not soft_active or release_started)
         machine.complete_action(time.monotonic(), action, False, str(error),
-                                interrupted=not holding_lost, released=release_started)
+                                interrupted=can_retreat, released=release_started)
     else:
         machine.complete_action(time.monotonic(), action, True)
+    finally:
+        if torque_reduced and hasattr(arm, "restore_gripper_torque_limit"):
+            try:
+                arm.restore_gripper_torque_limit()
+            except Exception:
+                pass
+        if open_loop_transit:
+            vision.finish_transit()
 
 
 def _validate_live_hand_guard(cfg: dict, args: argparse.Namespace) -> None:
@@ -1767,6 +1908,7 @@ def _run_stack(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini30
     hold = False
     last_hold_reason: str | None = None
     shown_warning = False
+    logged_blue_cal = False
     sample_id = 0
     while True:
         cycle = time.monotonic()
@@ -1825,6 +1967,17 @@ def _run_stack(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini30
         if machine.state != prev_state:
             _report_state(live, "M2.2", machine)
             prev_state = machine.state
+        if not logged_blue_cal and machine.blue_calibration is not None:
+            cal = machine.blue_calibration
+            print(
+                f"M2.2 持物 6-DoF 校准 / Held 6-DoF cal  depth={cal['grasp_depth_mm']} mm "
+                f"tilt={cal['tilt_deg']}° yaw_off={cal['yaw_offset_deg']}° "
+                f"delta={cal['offset_delta_mm']} mm (n={cal['samples']})",
+                flush=True,
+            )
+            if log is not None:
+                log({"event": "stack_blue_calibration", "phase": "M2.2", **cal})
+            logged_blue_cal = True
         if machine.place_tilt_warning and not shown_warning:
             print(f"放置法向 / Cube normal tilt {machine.actual_place_cube_tilt_deg:g}° exceeds configured warning.")
             shown_warning = True

@@ -292,14 +292,18 @@ class Task2HardeningTest(unittest.TestCase):
         covered = np.vstack((rear, tip))
         unmasked_fixed = fixed[(fixed[:, 0] > cube_x_max + 1.0) & (fixed[:, 2] >= -19.5)]
         self.assertGreater(len(unmasked_fixed), 100)
-        self.assertEqual(len(tip), len(unmasked_fixed))
+        self.assertGreaterEqual(len(tip), len(unmasked_fixed))
+        # 全 Z 范围的固定指外侧点均被纳入，消除 Z∈[-22.1, -9.6] 中段遮罩缺口。
+        self.assertLess(float(tip[:, 2].min()), -22.0)
+        self.assertGreater(float(tip[:, 2].max()), 0.0)
         self.assertGreater(float(tip[:, 0].min()), cube_x_max + 1.0)
         self.assertLess(float(covered[:, 0][covered[:, 2] >= -19.5].min()), 1.0)
 
-        # At [265, 50] vertical 0° descent (clr=10 mm), wrist bracket occludes ~70% of perimeter;
+        # At [265, 50] vertical 0° descent (clr=10 mm, 18 mm deep grasp), wrist bracket occludes ~70% of perimeter;
         # detect_held_blue_cube_rgbd must keep valid high-IoU fits above min_blue_confidence.
-        ctrl = StackedPBVSController(self.cfg, self.kin)
-        m22 = M22StateMachine(self.cfg, self.kin, ctrl)
+        cfg18 = {**self.cfg, "state_machine": {**self.cfg["state_machine"], "grasp_depth_mm": 18.0}}
+        ctrl = StackedPBVSController(cfg18, self.kin)
+        m22 = M22StateMachine(cfg18, self.kin, ctrl)
         top = self.cam.table_z + self.cam.edge
         green_far = observation([265., 50., top], 12.)
         q_vert = m22._ik_bottom(np.r_[265., 50., top + 10.], 0., 12., self.home,
@@ -328,8 +332,11 @@ class Task2HardeningTest(unittest.TestCase):
 
     def test_post_release_open_gripper_recovery_holds_fresh_pose_with_empty_guard(self):
         """P2-1: Interrupted post-release opening resumes from live post-release pose with extraction_guard."""
-        ctrl = StackedPBVSController(self.cfg, self.kin)
-        m22 = M22StateMachine(self.cfg, self.kin, ctrl)
+        cfg = load_config()
+        cfg["m22_stack"]["state_machine"]["hand_intrusion_enabled"] = True
+        cfg["m22_stack"]["soft_place"]["enabled"] = False
+        ctrl = StackedPBVSController(cfg, self.kin)
+        m22 = M22StateMachine(cfg, self.kin, ctrl)
         m22.locked_green = m22._anchor = self.green
         m22.hover_tilt_deg, m22.place_tilt_deg = 15., 0.
         q_pre = m22._ik_bottom(np.r_[239., -27., self.green.top_z_mm + 8.], 0., 12., self.home,

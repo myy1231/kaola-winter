@@ -54,8 +54,9 @@ class TestM22(unittest.TestCase):
     def setUpClass(cls):
         cv2.setNumThreads(1)
         cls.cfg = load_config()
-        # 入侵、深度空洞、释放暂停等用例需要显式启用守卫，关闭状态另读现场配置验证。
+        # 入侵、深度空洞、释放暂停等传统守卫用例显式启用手部守卫并关闭两步柔顺放置；默认配置另行端到端验证。
         cls.cfg["m22_stack"]["state_machine"]["hand_intrusion_enabled"] = True
+        cls.cfg["m22_stack"]["soft_place"]["enabled"] = False
         cls.kin = SO101Kinematics(cls.cfg)
         cls.cam = GeminiRenderer(cls.cfg)
         cls.gem = cls.cfg["gemini305"]
@@ -387,7 +388,7 @@ class TestM22(unittest.TestCase):
 
     def test_lock_guards_and_recovery(self):
         ctrl = StackedPBVSController(self.cfg, self.kin)
-        for cause in ("height", "hand", "lost", "drop"):
+        for cause in ("blue_lost", "hand", "green_ignored", "drop"):
             machine = M22StateMachine(self.cfg, self.kin, ctrl)
             elapsed, q = 0., self.q
             dt = 1./30
@@ -408,14 +409,11 @@ class TestM22(unittest.TestCase):
             q = machine._ik_bottom(np.r_[self.green.center_xyz_base_mm[:2], 66.], 15.,
                                    self.green.yaw_deg, q, ctrl.blue_pose(q), lowest_z=True)
             machine._clearance = 29.
-            for step in range(3):
+            steps = 12 if cause == "blue_lost" else 3
+            for step in range(steps):
                 t = elapsed + dt * (step+1)
-                green = replace(self.green, timestamp_s=t)
-                if cause == "height":
-                    green = replace(green, measured_top_z_mm=self.green.top_z_mm + 5.)
-                elif cause == "lost":
-                    green = None
-                blue = held_cube(self.kin, q, ctrl, np.zeros(3), 0., 40., t)
+                green = None if cause == "green_ignored" else replace(self.green, timestamp_s=t)
+                blue = None if cause == "blue_lost" else held_cube(self.kin, q, ctrl, np.zeros(3), 0., 40., t)
                 action = machine.step(t, q, np.zeros(5), green, blue, cause != "drop", cause == "hand",
                                       frame_timestamp_s=t)
                 if machine.state == State.RETREAT_HOVER or action.kind == ActionType.ABORT:
@@ -423,6 +421,10 @@ class TestM22(unittest.TestCase):
             if cause == "drop":
                 self.assertEqual(action.kind, ActionType.ABORT)
                 self.assertEqual(machine.state, State.ABORTED)
+            elif cause == "green_ignored":
+                # 绿块 8 帧锁定后写死，缺失实时绿块不中断下降。
+                self.assertEqual(machine.state, State.GUARDED_DESCENT)
+                self.assertEqual(action.kind, ActionType.STREAM_JOINTS)
             else:
                 self.assertEqual(machine.state, State.RETREAT_HOVER, cause)
                 if cause == "hand":
@@ -1105,7 +1107,7 @@ class TestM22(unittest.TestCase):
                             machine._plan_transit(q_vertical, self.green, blue, skip_transit=True)
                     else:
                         machine._plan_transit(q_vertical, self.green, blue, skip_transit=True)
-                self.assertEqual(tilts[:12], [a for a in (0., 5., 10., 15., 20., 25.) for _ in range(2)])
+                self.assertEqual(tilts[:48], [a for a in (0., 5., 10., 15., 20., 25.) for _ in range(8)])
                 self.assertAlmostEqual(machine.actual_place_cube_tilt_deg, roll, places=5)
                 self.assertEqual(machine.place_tilt_deg, 0.)
                 self.assertTrue(machine.place_tilt_warning)
@@ -1149,13 +1151,15 @@ class TestM22(unittest.TestCase):
         machine, _, _ = self._release_machine()
         machine._clear_since = .1
         machine._last_hand_stamp = .99
-        noisy = observation(self.green.center_xyz_base_mm + [6., 0., 0.], self.green.yaw_deg+7., 1.)
-        self.assertTrue(machine.release_guard_ok(1., noisy, holding_ok=True, hand_intrusion="clear",
+        # 绿块锁定后不再要求实时绿块观测，仍校验持物、帧时效与手部清场。
+        self.assertTrue(machine.release_guard_ok(1., None, holding_ok=True, hand_intrusion="clear",
                                                  frame_timestamp_s=1.))
-        for obs in (None, replace(noisy, timestamp_s=0.),
-                    replace(noisy, measured_top_z_mm=self.green.top_z_mm-5.)):
-            self.assertFalse(machine.release_guard_ok(1., obs, holding_ok=True, hand_intrusion="clear",
-                                                      frame_timestamp_s=1.))
+        self.assertFalse(machine.release_guard_ok(1., None, holding_ok=False, hand_intrusion="clear",
+                                                  frame_timestamp_s=1.))
+        self.assertFalse(machine.release_guard_ok(1., None, holding_ok=True, hand_intrusion="clear",
+                                                  frame_timestamp_s=0.))
+        self.assertFalse(machine.release_guard_ok(1., None, holding_ok=True, hand_intrusion="intrusion",
+                                                  frame_timestamp_s=1.))
 
     def test_lost_depth_holds_in_retreat_and_returns_inside_vertical_channel(self):
         machine, ctrl, q = self._release_machine()
@@ -1311,8 +1315,11 @@ class TestM22(unittest.TestCase):
         self.assertEqual(machine.state, State.RETREAT_HOVER)
         self.assertEqual(bus.position["gripper"], 1818)
         self.assertFalse(any(values.get("gripper", 0)>1818 for _, values in bus.writes))
+        # 绿块锁定后不再重测绿块；若持物蓝块随后偏离，最终开爪守卫仍拒绝放行。
         frame = observe(clock.now, arm.motor_snapshot()[0][:5])
-        self.assertFalse(runner._touchdown_guard(machine, frame, clock.now, holding_ok=True, final=True))
+        shifted_blue = replace(frame.blue, center_xyz_base_mm=frame.blue.center_xyz_base_mm + [10., 0., 0.])
+        self.assertFalse(runner._touchdown_guard(machine, replace(frame, blue=shifted_blue),
+                                                 clock.now, holding_ok=True, final=True))
 
     def test_snapshot_stall_after_guard_blocks_transit_and_opening_writes(self):
         for phase in ("transit", "opening", "transit freeze failure"):
@@ -2344,9 +2351,13 @@ class TestM22(unittest.TestCase):
         action = StateAction(ActionType.SMOOTH_MOVE, path[-1], tuple(path[1:-1]), carried=blue,
                              floor_z_mm=floor, path_floors_mm=(lift_floor,) + (floor,) * 7)
 
-        for biased in (False, True):
-            with self.subTest(biased=biased):
-                machine = M22StateMachine(cfg, self.kin, ctrl, disable_hand_guard=True)
+        cfg["m22_stack"]["state_machine"]["hand_intrusion_enabled"] = True
+        durations = {}
+        for guarded, biased in ((True, False), (False, False), (False, True)):
+            with self.subTest(guarded=guarded, biased=biased):
+                machine = M22StateMachine(cfg, self.kin, ctrl, disable_hand_guard=not guarded)
+                for stamp in (.1, .3, .5, .7, .9):
+                    machine.update_hand(stamp, "clear", stamp)
                 machine.locked_green = green
                 machine._issue(action)
                 bus = EncoderBus(path[0])
@@ -2358,7 +2369,7 @@ class TestM22(unittest.TestCase):
                 def observe(stamp, q):
                     clock.sleep(.067)
                     return runner._StackFrame(None, stamp, replace(green, timestamp_s=stamp),
-                                              None, None, q, None, q)
+                                              None, "clear", q, None, q)
 
                 def write(register, values, **kwargs):
                     EncoderBus.sync_write(bus, register, values, **kwargs)
@@ -2369,9 +2380,17 @@ class TestM22(unittest.TestCase):
                             bus.position[name] += round(np.interp(pan, path[:, 0], error))
 
                 bus.sync_write = write
-                live = SimpleNamespace(arm=arm, bounds=self.kin.bounds, poll=lambda: None, holding_ok=lambda t: True)
-                with patch.object(runner, "time", clock), patch.object(servo_module, "time", clock):
-                    runner._execute_stack_move(live, machine, SimpleNamespace(observe=observe), action)
+                live = SimpleNamespace(arm=arm, bounds=self.kin.bounds, poll=lambda: None, holding_ok=lambda t=None: True)
+                vision = runner._StackVision(cfg, self.kin, self.cam, machine, clock=clock.monotonic)
+                vision.gem = SimpleNamespace(get_latest_frame=lambda **kw: (None, None, clock.now))
+                start = clock.now
+                with (patch.object(runner, "time", clock), patch.object(servo_module, "time", clock),
+                      patch.object(vision, "observe", side_effect=observe) as fit):
+                    runner._execute_stack_move(live, machine, vision, action)
+                durations[guarded, biased] = clock.now - start
+                self.assertEqual(fit.called, guarded)
+                if not guarded:
+                    self.assertIsNone(vision.observe(clock.now, path[-1]))
                 self.assertEqual(machine.state, State.TRACK_HOVER)
                 starts = [e for e in events if e["event"] == "smooth_start"]
                 self.assertEqual([e["transit_waypoints"] for e in starts], [1, 7])
@@ -2383,6 +2402,34 @@ class TestM22(unittest.TestCase):
                 self.assertLessEqual(np.abs(np.diff(sent, axis=0)).max(), cfg["motion"]["fine_step_deg"])
                 if biased:
                     self.assertEqual([e["trim_steps"] for e in events if e["event"] == "smooth_done"], [0, 0])
+
+        # 假时钟下比较同一轨迹，慢视觉每次拟合耗时 67 ms，正常发令周期 25 ms。
+        self.assertLess(durations[False, False], durations[True, False] * .5)
+
+    def test_open_loop_transit_stops_on_stream_or_grip_loss(self):
+        for fault in ("missing", "stale", "dropped"):
+            with self.subTest(fault=fault):
+                clock = self._clock()
+                ctrl = StackedPBVSController(self.cfg, self.kin)
+                machine = M22StateMachine(self.cfg, self.kin, ctrl, disable_hand_guard=True)
+                machine.locked_green = self.green
+                bus = EncoderBus(self.q)
+                arm = bus.arm(self.cfg, self.kin)
+                q = arm.motor_snapshot()[0][:5]
+                action = machine._issue(machine._plan_transit(q, self.green, ctrl.blue_pose(q)))
+                live = runner._LiveArm(arm, self.kin.bounds, argparse.Namespace(show=False))
+                vision = Mock()
+                vision.gem.get_latest_frame.return_value = (
+                    None if fault == "missing" else (None, None, clock.now - (.35 if fault == "stale" else 0.)))
+                if fault == "dropped":
+                    bus.load = 0
+                with (patch.object(runner, "time", clock), patch.object(servo_module, "time", clock),
+                      patch.object(arm, "hold_current_pose", wraps=arm.hold_current_pose) as freeze):
+                    runner._execute_stack_move(live, machine, vision, action)
+                freeze.assert_called_once()
+                vision.observe.assert_not_called()
+                self.assertEqual(machine.state, State.ABORTED if fault == "dropped" else State.RETREAT_HOVER)
+                np.testing.assert_allclose(arm.motor_snapshot()[0][:5], q)
 
     def test_quantized_retreat_stall_uses_guarded_vertical_climb(self):
         machine, ctrl, q = self._release_machine()
@@ -2738,6 +2785,330 @@ class TestM22(unittest.TestCase):
         self.assertIn("Primary failure. Already included note.", output)
         self.assertIn("Extra operator action required.", output)
         self.assertEqual(output.count("Already included note."), 1)
+
+    def test_m22_locked_green_skips_green_detection_and_uses_6dof_only_for_initial_calibration(self):
+        cfg = load_config()
+        ctrl = StackedPBVSController(cfg, self.kin)
+        machine = M22StateMachine(cfg, self.kin, ctrl)
+        clock = self._clock(start=1.0)
+        cam = GeminiRenderer(cfg)
+        vision = runner._StackVision(cfg, self.kin, cam, machine, clock=clock.monotonic)
+        q = self.q.copy()
+        tilt_rot = Rotation.from_euler("xy", [4.5, -3.5], degrees=True).as_matrix()
+        slip = np.array([2.2, -1.8, -3.5])
+        yaw_off = -3.2
+        tcp = self.kin.forward_tcp(q, self.kin.tcp_offset_mm)
+        R_true = tcp[:3, :3] @ ctrl.nominal_rotation_tool @ tilt_rot @ Rotation.from_euler("z", yaw_off, degrees=True).as_matrix()
+        bottom = tcp[:3, 3] + tcp[:3, :3] @ (ctrl.nominal_bottom_offset_tool_mm + slip)
+        yaw_true = float(np.rad2deg(np.arctan2(R_true[1, 0], R_true[0, 0])))
+        blue_true = observation(bottom + 40.0 * R_true[:, 2], yaw_true, 1.0, R_true)
+
+        blue_estimate_tilts: list[bool] = []
+        green_fit_calls = 0
+
+        def fake_detect_blue(*_args, estimate_tilt=False, timestamp_s=None, **_kwargs):
+            blue_estimate_tilts.append(bool(estimate_tilt))
+            return replace(blue_true, timestamp_s=timestamp_s, tilt_measured=bool(estimate_tilt),
+                           surface_residual_median_mm=0.6, edge_rmse_px=0.9)
+
+        def fake_fit_green(*_args, timestamp_s=None, **_kwargs):
+            nonlocal green_fit_calls
+            green_fit_calls += 1
+            return replace(self.green, timestamp_s=timestamp_s)
+
+        with (patch.object(runner, "detect_held_blue_cube_rgbd", side_effect=fake_detect_blue),
+              patch.object(runner, "fit_cube_pose_rgbd", side_effect=fake_fit_green),
+              patch.object(machine, "_plan_transit", return_value=None)):
+            for i in range(cfg["m22_stack"]["green_lock_frames"]):
+                clock.sleep(1. / 30.)
+                cam.render(self.green, blue_true, stamp=clock.now, noise=False)
+                frame = vision.observe(clock.now, q)
+                self.assertIsNotNone(frame.green)
+                machine.step(clock.now, q, np.zeros(5), frame.green, frame.blue, True, frame.hand,
+                             frame_timestamp_s=frame.stamp, blue_q_deg=frame.blue_q_image)
+            self.assertEqual(machine.state, State.TRACK_HOVER)
+            self.assertIsNotNone(machine.locked_green)
+            self.assertIsNotNone(machine.blue_calibration)
+            self.assertTrue(ctrl.calibrated)
+            self.assertEqual(green_fit_calls, cfg["m22_stack"]["green_lock_frames"])
+            self.assertTrue(all(blue_estimate_tilts))
+            # 校准后名义持物吃深与偏航应贴合真实值。
+            self.assertAlmostEqual(machine.blue_calibration["grasp_depth_mm"],
+                                   cfg["state_machine"]["grasp_depth_mm"] + 3.5, delta=0.5)
+            expected_yaw_off = float(wrap_angle_90(yaw_true - self.kin.tool_yaw_deg(q)))
+            self.assertAlmostEqual(machine.blue_calibration["yaw_offset_deg"], expected_yaw_off, delta=0.5)
+            self.assertGreater(machine.blue_calibration["tilt_deg"], 4.0)
+
+            # 锁定后后续帧严禁再调用任何绿块检测，且蓝块切回快速 4-DoF (estimate_tilt=False)。
+            for _ in range(5):
+                clock.sleep(1. / 30.)
+                cam.render(self.green, blue_true, stamp=clock.now, noise=False)
+                frame = vision.observe(clock.now, q)
+                self.assertIsNone(frame.green)
+            self.assertEqual(green_fit_calls, cfg["m22_stack"]["green_lock_frames"])
+            self.assertEqual(blue_estimate_tilts[-5:], [False] * 5)
+
+    def test_pbvs_yaw_gating_and_low_height_yaw_lock(self):
+        cfg = load_config()
+        ctrl = StackedPBVSController(cfg, self.kin)
+        blue = ctrl.blue_pose(self.q)
+        # 正常高可见度帧初始化偏航偏移。
+        good = replace(observation(blue.xyz_mm + [1.0, 0.0, 40.0], blue.yaw_deg + 3.0, 0.1),
+                       surface_residual_median_mm=0.9, visible_edge_fraction=0.75)
+        for i in range(1, 20):
+            ctrl.observe_blue(self.q, replace(good, timestamp_s=i * 0.1), 0.1)
+        self.assertAlmostEqual(ctrl.yaw_offset_deg, 3.0, delta=0.1)
+        before_yaw = ctrl._grasp_yaw_offset_deg
+        # 表面深度残差超 2.2 mm 或遮挡下偏航跳变 >15° 时，不更新偏航偏移但仍保持位置可用。
+        bad_surf = replace(observation(blue.xyz_mm + [1.5, 0.0, 40.0], blue.yaw_deg + 25.0, 2.5),
+                           surface_residual_median_mm=3.1, visible_edge_fraction=0.65)
+        ctrl.observe_blue(self.q, bad_surf, 0.1)
+        self.assertTrue(ctrl.visual_available)
+        self.assertAlmostEqual(ctrl._grasp_yaw_offset_deg, before_yaw, delta=1e-9)
+        self.assertAlmostEqual(ctrl.yaw_offset_deg, before_yaw, delta=1e-9)
+        occluded_jump = replace(observation(blue.xyz_mm + [1.5, 0.0, 40.0], blue.yaw_deg + 25.0, 2.6),
+                                surface_residual_median_mm=1.0, visible_edge_fraction=0.40)
+        ctrl.observe_blue(self.q, occluded_jump, 0.1)
+        self.assertTrue(ctrl.visual_available)
+        self.assertAlmostEqual(ctrl._grasp_yaw_offset_deg, before_yaw, delta=1e-9)
+        # 低位锁偏航后，即使残差很小的帧也不再驱动偏航偏移变化。
+        ctrl.set_yaw_locked(True)
+        shifted = replace(observation(blue.xyz_mm + [2.0, 0.0, 40.0], blue.yaw_deg + 10.0, 2.7),
+                          surface_residual_median_mm=0.5, visible_edge_fraction=0.80)
+        ctrl.observe_blue(self.q, shifted, 0.1)
+        self.assertTrue(ctrl.visual_available)
+        self.assertAlmostEqual(ctrl._grasp_yaw_offset_deg, before_yaw, delta=1e-9)
+
+    def test_funnel_descent_pauses_z_locks_yaw_and_tolerates_brief_blue_dropout(self):
+        cfg = load_config()
+        ctrl = StackedPBVSController(cfg, self.kin)
+        machine = M22StateMachine(cfg, self.kin, ctrl)
+        machine.locked_green = machine._anchor = self.green
+        machine.hover_tilt_deg = 15.0
+        machine.place_tilt_deg = 0.0
+        machine.state = State.GUARDED_DESCENT
+        machine._clearance = 11.5
+        q = machine._ik_bottom(np.r_[self.green.center_xyz_base_mm[:2] + [3.5, 0.0], self.green.top_z_mm + 11.5],
+                               5.0, self.green.yaw_deg, self.q, ctrl.blue_pose(self.q), lowest_z=True)
+        # dXY = 3.5 mm 介于 funnel_pause_xy_mm (3.0) 与 descent_max_xy_mm (6.0) 之间：暂停降 Z 但不回抬。
+        t = 1.0
+        blue = held_cube(self.kin, q, ctrl, np.zeros(3), 0.0, 40.0, t)
+        action = machine.step(t, q, np.zeros(5), None, blue, True, None, frame_timestamp_s=t)
+        self.assertEqual(machine.state, State.GUARDED_DESCENT)
+        self.assertEqual(action.kind, ActionType.STREAM_JOINTS)
+        self.assertEqual(machine._clearance, 11.5)
+        self.assertTrue(ctrl.yaw_locked)
+        # 短暂丢蓝 (< 0.25 s) 先原地 HOLD 等待而非立即回抬；超时后才回抬。
+        action_hold = machine.step(t + 0.10, q, np.zeros(5), None, None, True, None, frame_timestamp_s=t + 0.10)
+        self.assertEqual(machine.state, State.GUARDED_DESCENT)
+        self.assertEqual(action_hold.kind, ActionType.HOLD)
+        action_retreat = machine.step(t + 0.40, q, np.zeros(5), None, None, True, None, frame_timestamp_s=t + 0.40)
+        self.assertEqual(machine.state, State.RETREAT_HOVER)
+        self.assertIn("lost", machine.last_transition_reason.lower())
+        self.assertEqual(action_retreat.kind, ActionType.STREAM_JOINTS)
+
+    def test_two_step_soft_place_and_fixed_jaw_offset_retreat(self):
+        cfg = load_config()
+        ctrl = StackedPBVSController(cfg, self.kin)
+        machine = M22StateMachine(cfg, self.kin, ctrl)
+        machine.locked_green = machine._anchor = self.green
+        machine.hover_tilt_deg = 15.0
+        machine.place_tilt_deg = 0.0
+        q_pre = machine._ik_bottom(np.r_[self.green.center_xyz_base_mm[:2], self.green.top_z_mm + 8.0],
+                                   0.0, self.green.yaw_deg, self.q, ctrl.blue_pose(self.q), lowest_z=True)
+        action = machine._plan_release(q_pre, self.green, ctrl.blue_pose(q_pre))
+        self.assertEqual(action.kind, ActionType.EXECUTE_RELEASE)
+        # 撤离首两步应保持 F5 恒定，并沿 +X_tool 朝背离固定指方向让位 ~4 mm。
+        td = action.q_deg
+        tool_td = self.kin.forward_tool(td)
+        tcp_td = self.kin.forward_tcp(td)[:3, 3]
+        tcp_off = self.kin.forward_tcp(action.retreat_deg[1])[:3, 3]
+        delta_xy = tcp_off[:2] - tcp_td[:2]
+        x_dir = tool_td[:2, 0] / np.linalg.norm(tool_td[:2, 0])
+        self.assertAlmostEqual(float(delta_xy @ x_dir), 4.0, delta=0.6)
+        self.assertAlmostEqual(float(tcp_off[2] - tcp_td[2]), 6.0, delta=0.6)
+        self.assertLess(abs(float(action.retreat_deg[1][4] - td[4])), 2.5)
+
+        # 执行两步 SOFT_PLACE，验证降力卸载 -> 柔顺下探 -> +15 tick 导向驻留 -> 恢复力矩并全开 -> 撤离回 home。
+        machine.state = State.RELEASE_AND_RETREAT
+        machine._issue(action)
+        clock = self._clock()
+        bus = EncoderBus(np.clip(q_pre, self.kin.bounds[0] + 0.09, self.kin.bounds[1] - 0.09), gripper_tick=1816)
+        arm = bus.arm(cfg, self.kin)
+        # 柔顺下探期间故意让夹爪负载降为 0，验证豁免 holding_ok 锁而不误中止。
+        live = runner._LiveArm(arm, self.kin.bounds, argparse.Namespace(show=False))
+        live.holding_ok = lambda _t=None: False
+        vision = SimpleNamespace(released=False, observe=lambda *_a: None)
+        with patch.object(runner, "time", clock), patch.object(servo_module, "time", clock):
+            runner._execute_stack_move(live, machine, vision, action)
+        self.assertEqual(machine.state, State.DONE)
+        self.assertTrue(vision.released)
+        torque_writes = [vals["gripper"] for reg, vals in bus.writes if reg == "Torque_Limit" and "gripper" in vals]
+        self.assertIn(cfg["m22_stack"]["soft_place"]["torque_limit"], torque_writes)
+        self.assertEqual(torque_writes[-1], cfg["gripper_ticks"]["close_torque_limit"])
+        grip_goals = [vals["gripper"] for reg, vals in bus.writes if reg == "Goal_Position" and "gripper" in vals]
+        self.assertEqual(grip_goals[0], 1816 - cfg["m22_stack"]["soft_place"]["preload_offset_ticks"])
+        self.assertIn(1816 - cfg["m22_stack"]["soft_place"]["preload_offset_ticks"]
+                      + cfg["m22_stack"]["soft_place"]["guide_delta_ticks"], grip_goals)
+        self.assertEqual(bus.position["gripper"], cfg["gripper_ticks"]["open_tick"])
+        np.testing.assert_allclose(arm.motor_snapshot()[0][:5], self.home, atol=0.5)
+
+    def test_plan_transit_prefers_away_from_camera_f5_branch(self):
+        cfg = load_config()
+        ctrl = StackedPBVSController(cfg, self.kin)
+        machine = M22StateMachine(cfg, self.kin, ctrl)
+        # 在工作区中心 [239, -27] 测试存在两个合法 F5 90° 分支时，选择让 +Y_tool (PCB) 背离相机的分支。
+        green = observation([239., -27., 37.6], 12.0)
+        q_start = self.q.copy()
+        blue = ctrl.blue_pose(q_start)
+        action = machine._plan_transit(q_start, green, blue)
+        self.assertIsNotNone(action)
+        chosen_q = machine._ik_bottom(
+            np.r_[green.center_xyz_base_mm[:2], green.top_z_mm + cfg["m22_stack"]["pre_release_clearance_mm"]],
+            machine.place_tilt_deg, machine._target_yaw_deg, q_start, blue, lowest_z=True, fixed_yaw=True)
+        chosen_score = machine._pcb_camera_score(
+            chosen_q, np.r_[green.center_xyz_base_mm[:2], green.top_z_mm + cfg["m22_stack"]["pre_release_clearance_mm"]])
+        scores = []
+        for delta in (0., 90., -90., 180.):
+            try:
+                cand_q = machine._ik_bottom(
+                    np.r_[green.center_xyz_base_mm[:2], green.top_z_mm + cfg["m22_stack"]["pre_release_clearance_mm"]],
+                    machine.place_tilt_deg, green.yaw_deg + delta, q_start, blue, lowest_z=True, fixed_yaw=True)
+                machine._ik_bottom(
+                    np.r_[green.center_xyz_base_mm[:2], green.top_z_mm + cfg["m22_stack"]["contact_clearance_mm"]],
+                    machine.place_tilt_deg, green.yaw_deg + delta, cand_q, blue, lowest_z=True, fixed_yaw=True)
+                machine._ik_bottom(
+                    np.r_[green.center_xyz_base_mm[:2], green.top_z_mm + cfg["m22_stack"]["hover_clearance_mm"]],
+                    machine.hover_tilt_deg, green.yaw_deg + delta, cand_q, blue, lowest_z=True, fixed_yaw=True)
+            except ValueError:
+                continue
+            scores.append(machine._pcb_camera_score(
+                cand_q, np.r_[green.center_xyz_base_mm[:2], green.top_z_mm + cfg["m22_stack"]["pre_release_clearance_mm"]]))
+        self.assertGreaterEqual(len(scores), 1)
+        self.assertAlmostEqual(chosen_score, min(scores), delta=1e-4)
+
+    def test_soft_place_fault_injection_restores_torque_and_enforces_freshness(self):
+        cfg = load_config()
+        close_limit = cfg["gripper_ticks"]["close_torque_limit"]
+
+        # 1) loader 拒绝超过 close_torque_limit 的 torque_limit 以及未知 soft_place 键。
+        baseline = Path(__file__).resolve().parents[1] / "config" / "task2.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "task2.json"
+            bad = json.loads(baseline.read_text())
+            bad["m22_stack"]["soft_place"]["torque_limit"] = close_limit + 1
+            p.write_text(json.dumps(bad))
+            with self.assertRaisesRegex(ValueError, "torque_limit"):
+                load_config(p)
+            bad = json.loads(baseline.read_text())
+            bad["m22_stack"]["soft_place"]["unknown_flag"] = 1
+            p.write_text(json.dumps(bad))
+            with self.assertRaisesRegex(ValueError, "Unknown m22_stack.soft_place keys"):
+                load_config(p)
+
+        # 2) 卸载前流中断：直接中止且不得降力矩或下探。
+        ctrl = StackedPBVSController(cfg, self.kin)
+        machine = M22StateMachine(cfg, self.kin, ctrl)
+        machine.locked_green = machine._anchor = self.green
+        machine.hover_tilt_deg, machine.place_tilt_deg = 15.0, 0.0
+        q_pre = machine._ik_bottom(np.r_[self.green.center_xyz_base_mm[:2], self.green.top_z_mm + 8.0],
+                                   0.0, self.green.yaw_deg, self.q, ctrl.blue_pose(self.q), lowest_z=True)
+        action = machine._plan_release(q_pre, self.green, ctrl.blue_pose(q_pre))
+        machine.state = State.RELEASE_AND_RETREAT
+        machine._issue(action)
+        clock = self._clock()
+        bus = EncoderBus(np.clip(q_pre, self.kin.bounds[0] + 0.09, self.kin.bounds[1] - 0.09), gripper_tick=1816)
+        arm = bus.arm(cfg, self.kin)
+        live = runner._LiveArm(arm, self.kin.bounds, argparse.Namespace(show=False))
+        vision_dead = SimpleNamespace(released=False, gem=SimpleNamespace(get_latest_frame=lambda **_kw: None))
+        with patch.object(runner, "time", clock), patch.object(servo_module, "time", clock):
+            runner._execute_stack_move(live, machine, vision_dead, action)
+        self.assertEqual(machine.state, State.RETREAT_HOVER)
+        self.assertEqual([v for r, v in bus.writes if r == "Torque_Limit"], [])
+
+        # 3) 降力矩写入后发生 350 ms 停滞：拒绝写入过期目标并立即恢复 close_torque_limit。
+        bus2 = EncoderBus(np.clip(q_pre, self.kin.bounds[0] + 0.09, self.kin.bounds[1] - 0.09), gripper_tick=1816)
+        arm2 = bus2.arm(cfg, self.kin)
+        orig_write2 = bus2.write
+
+        def slow_torque_write(reg, motor, val):
+            orig_write2(reg, motor, val)
+            if reg == "Torque_Limit" and val < close_limit:
+                clock.sleep(0.35)
+
+        bus2.write = slow_torque_write
+        stamp0 = clock.now
+        with (patch.object(servo_module, "time", clock),
+              self.assertRaisesRegex(MotionCanceled, "after soft-place torque write")):
+            arm2.prepare_soft_place_gripper(
+                self.kin.bounds, preload_offset_ticks=8, torque_limit=95,
+                before_write_cancel=lambda: clock.now - stamp0 > 0.30,
+            )
+        torques2 = [v["gripper"] for r, v in bus2.writes if r == "Torque_Limit" and "gripper" in v]
+        self.assertEqual(torques2, [95, close_limit])
+
+        # 4) 柔顺下探途中流中断：原地冻结中止（不带松弛夹爪上抬）并恢复 close_torque_limit。
+        machine3 = M22StateMachine(cfg, self.kin, StackedPBVSController(cfg, self.kin))
+        machine3.locked_green = machine3._anchor = self.green
+        machine3.hover_tilt_deg, machine3.place_tilt_deg = 15.0, 0.0
+        machine3.state = State.RELEASE_AND_RETREAT
+        machine3._issue(action)
+        bus3 = EncoderBus(np.clip(q_pre, self.kin.bounds[0] + 0.09, self.kin.bounds[1] - 0.09), gripper_tick=1816)
+        arm3 = bus3.arm(cfg, self.kin)
+        live3 = runner._LiveArm(arm3, self.kin.bounds, argparse.Namespace(show=False))
+        calls3 = {"n": 0}
+
+        def drop_stream_mid_plunge(**_kw):
+            calls3["n"] += 1
+            return None if calls3["n"] > 4 else (None, None, clock.now)
+
+        vision3 = SimpleNamespace(released=False, gem=SimpleNamespace(get_latest_frame=drop_stream_mid_plunge))
+        with patch.object(runner, "time", clock), patch.object(servo_module, "time", clock):
+            runner._execute_stack_move(live3, machine3, vision3, action)
+        self.assertEqual(machine3.state, State.ABORTED)
+        torques3 = [v["gripper"] for r, v in bus3.writes if r == "Torque_Limit" and "gripper" in v]
+        self.assertEqual(torques3[0], 95)
+        self.assertEqual(torques3[-1], close_limit)
+
+        # 5) 导向张开物理卡死未动：报错中止且恢复 close_torque_limit。
+        bus4 = EncoderBus(np.clip(q_pre, self.kin.bounds[0] + 0.09, self.kin.bounds[1] - 0.09), gripper_tick=1816)
+        arm4 = bus4.arm(cfg, self.kin)
+        orig_sw4 = bus4.sync_write
+
+        def stuck_gripper_write(reg, vals, *, normalize):
+            orig_sw4(reg, vals, normalize=normalize)
+            if "gripper" in vals:
+                bus4.position["gripper"] = 1816
+
+        bus4.sync_write = stuck_gripper_write
+        with (patch.object(servo_module, "time", clock),
+              self.assertRaisesRegex(RuntimeError, "Soft-place guide opening stalled")):
+            arm4.soft_guide_release_gripper(self.kin.bounds, guide_delta_ticks=15, guide_dwell_s=0.05, torque_limit=95)
+        torques4 = [v["gripper"] for r, v in bus4.writes if r == "Torque_Limit" and "gripper" in v]
+        self.assertEqual(torques4[-1], close_limit)
+
+        # 6) 越过 yaw_lock_clearance_mm 首帧必须在 observe_blue 之前锁偏航，防止首帧污染。
+        ctrl5 = StackedPBVSController(cfg, self.kin)
+        machine5 = M22StateMachine(cfg, self.kin, ctrl5)
+        machine5.locked_green = machine5._anchor = self.green
+        machine5.hover_tilt_deg, machine5.place_tilt_deg = 15.0, 0.0
+        machine5.state = State.GUARDED_DESCENT
+        machine5._clearance = 11.5
+        ctrl5.set_yaw_locked(False)
+        before_yaw5 = ctrl5._grasp_yaw_offset_deg
+        blue_noisy = held_cube(self.kin, q_pre, ctrl5, np.zeros(3), 10.0, 40.0, 2.0)
+        machine5.step(2.0, q_pre, np.zeros(5), None, blue_noisy, True, None, frame_timestamp_s=2.0)
+        self.assertTrue(ctrl5.yaw_locked)
+        self.assertAlmostEqual(ctrl5._grasp_yaw_offset_deg, before_yaw5, delta=1e-9)
+
+        # 7) 锁定绿块后即使重复消费同一时间戳帧，也不得再返回锁定前缓存的 green 对象。
+        cam6 = GeminiRenderer(cfg)
+        vision6 = runner._StackVision(cfg, self.kin, cam6, machine5, clock=clock.monotonic)
+        cam6.render(self.green, blue_noisy, stamp=clock.now, noise=False)
+        vision6.latest = runner._StackFrame(None, clock.now, self.green, blue_noisy, None, q_pre, None, q_pre)
+        cached = vision6.observe(clock.now, q_pre)
+        self.assertIsNotNone(cached)
+        self.assertIsNone(cached.green)
 
 
 if __name__ == "__main__":

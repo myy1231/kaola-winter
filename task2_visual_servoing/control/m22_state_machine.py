@@ -70,6 +70,7 @@ class M22StateMachine:
                  poll_fn: Callable[[], None] | None = None):
         self.stack = cfg["m22_stack"]
         self.cfg = self.stack["state_machine"]
+        self.soft_place = self.stack.get("soft_place", {})
         self.kin = kin
         self.controller = controller
         self.bounds = controller.bounds
@@ -79,8 +80,11 @@ class M22StateMachine:
         self.track_only = track_only
         self.hand_guard = self.cfg["hand_intrusion_enabled"] and not disable_hand_guard
         self.poll_fn = poll_fn
+        ext_T = cfg.get("gemini305", {}).get("calibration", {}).get("T_base_ext")
+        self._ext_cam_pos_mm = None if ext_T is None else np.asarray(ext_T, dtype=float)[:3, 3]
         self.state = State.LOCK_GREEN_TARGET
         self.locked_green: CubePoseEstimate | None = None
+        self.blue_calibration: dict[str, object] | None = None
         self.hover_tilt_deg: float | None = None
         self.place_tilt_deg: float | None = None
         self.actual_place_cube_tilt_deg: float | None = None
@@ -88,8 +92,12 @@ class M22StateMachine:
         self.last_transition_reason = "startup"
         self.last_command: PBVSCommand | None = None
         self._green_frames = deque(maxlen=self.stack["green_lock_frames"])
-        self._last_green_stamp = self._last_hand_stamp = None
+        self._blue_cal_frames: deque[tuple[np.ndarray, CubePoseEstimate]] = deque(
+            maxlen=self.stack["green_lock_frames"])
+        self._last_green_stamp = self._last_blue_cal_stamp = self._last_hand_stamp = None
+        self._target_yaw_deg: float | None = None
         self._start = self._last = self._stable_since = None
+        self._blue_lost_since: float | None = None
         self._hand_count = 0
         self._unknown_count = 0
         self._hand_status: HandStatus = "unknown"
@@ -111,8 +119,11 @@ class M22StateMachine:
         self.state = state
         self.last_transition_reason = reason
         self._stable_since = None
+        self._blue_lost_since = None
         if reset_controller:
             self.controller.reset()
+        if state in (State.LOCK_GREEN_TARGET, State.TRACK_HOVER, State.RETREAT_HOVER):
+            self.controller.set_yaw_locked(False)
         if state == State.RETREAT_HOVER:
             self._retreat_xy = self._retreat_tilt = self._retreat_floor = self._retreat_start_z = None
             self._retreat_carried = None
@@ -225,16 +236,18 @@ class M22StateMachine:
         tilt = np.rad2deg(np.arccos(np.clip(rotation[2, 2], -1., 1.)))
         return bottom, float(lowest), float(tilt)
 
-    def release_guard_ok(self, now: float, green: CubePoseEstimate | None, *,
+    def release_guard_ok(self, now: float, green: CubePoseEstimate | None = None, *,
                          holding_ok: bool, hand_intrusion: HandStatus | bool | None,
                          frame_timestamp_s: float | None) -> bool:
-        """下探和开爪前逐步复核持物、静止绿块及当前手部遮挡。"""
+        """下探和开爪前复核持物、锁定锚点及当前手部遮挡；绿块锁定后不再重测。"""
         self.update_hand(now, hand_intrusion, frame_timestamp_s)
-        live_green = self.fresh_green(now, green)
+        if self.locked_green is None:
+            live_green = self.fresh_green(now, green)
+            if live_green is None:
+                return False
         return (holding_ok and self.frame_is_fresh(now, frame_timestamp_s)
                 and self._anchor is not None and self._clear(now)
-                and (not self.hand_guard or normalize_hand_status(hand_intrusion) == "clear")
-                and live_green is not None)
+                and (not self.hand_guard or normalize_hand_status(hand_intrusion) == "clear"))
 
     def release_pose_ok(self, green: CubePoseEstimate, blue: CubePoseEstimate, *, final: bool = True) -> bool:
         """持续核查下探通道，开爪时额外核查实测法向和拟合残差。"""
@@ -244,7 +257,9 @@ class M22StateMachine:
         xy = np.linalg.norm(bottom[:2]-green.center_xyz_base_mm[:2])
         yaw = abs(wrap_angle_90(blue.yaw_deg-green.yaw_deg))
         if not final:
-            return (xy <= self.cfg["descent_max_xy_mm"] and yaw <= self.cfg["descent_max_yaw_deg"]
+            touchdown_xy = min(self.cfg["descent_max_xy_mm"], 4.0)
+            touchdown_yaw = min(self.cfg["descent_max_yaw_deg"], 4.0)
+            return (xy <= touchdown_xy and yaw <= touchdown_yaw
                     and lowest >= green.top_z_mm+.4)
         return (xy <= min(self.cfg["verify_max_xy_mm"], self.cfg["settle_xy_mm"]+.5)
                 and yaw <= min(self.cfg["verify_max_yaw_deg"], self.cfg["settle_yaw_deg"]+.3)
@@ -272,18 +287,20 @@ class M22StateMachine:
                                                  cube_rotation_tool=carried.rotation_tool_cube)
 
     def _ik_bottom(self, point: np.ndarray, tilt: float, yaw: float, seed: np.ndarray,
-                   blue: BlueBottomPose, *, lowest_z: bool = False) -> np.ndarray:
+                   blue: BlueBottomPose, *, lowest_z: bool = False,
+                   fixed_yaw: bool = False) -> np.ndarray:
         target = np.asarray(point, dtype=float).copy()
         tcp = self.kin.tcp_offset_mm + blue.offset_tool_mm
-        tool_yaw = yaw - self.controller.yaw_offset_deg
+        tool_yaw = self.controller.tool_yaw_for_cube_yaw(seed, yaw)
         # 由期望底心求 IK，最低底角目标用一次高度修正再解。
         q = self.kin.topdown_ik(target, tilt, tool_yaw, tcp_mm=tcp, bounds=self.bounds,
-                                seed=seed, exact_yaw=True)
+                                seed=seed, exact_yaw=True, fixed_yaw=fixed_yaw)
         if lowest_z:
             drop = self._drop_at(q, blue)
             target[2] += drop
-            q = self.kin.topdown_ik(target, tilt, tool_yaw, tcp_mm=tcp, bounds=self.bounds,
-                                    seed=q, exact_yaw=True)
+            tool_yaw2 = self.controller.tool_yaw_for_cube_yaw(q, yaw)
+            q = self.kin.topdown_ik(target, tilt, tool_yaw2, tcp_mm=tcp, bounds=self.bounds,
+                                    seed=q, exact_yaw=True, fixed_yaw=fixed_yaw)
         return q
 
     def _bottom_at(self, q: np.ndarray, blue: BlueBottomPose) -> np.ndarray:
@@ -292,59 +309,86 @@ class M22StateMachine:
     def _drop_at(self, q: np.ndarray, blue: BlueBottomPose) -> float:
         return float(self._bottom_at(q, blue)[2] - self.controller.lowest_bottom_z(q, blue))
 
+    def _pcb_camera_score(self, q_deg: np.ndarray, target_xyz_mm: np.ndarray) -> float:
+        """越小越好：让腕部 PCB (+Y_tool) 背离外置 Gemini 305 相机以降低低位遮挡。"""
+        if self._ext_cam_pos_mm is None:
+            return 0.0
+        tool_y = self.kin.forward_tool(q_deg)[:3, 1]
+        to_cam = self._ext_cam_pos_mm - target_xyz_mm
+        norm = float(np.linalg.norm(to_cam))
+        return 0.0 if norm < 1e-6 else float(tool_y @ (to_cam / norm))
+
     def _plan_transit(self, q: np.ndarray, green: CubePoseEstimate, blue: BlueBottomPose,
                       *, skip_transit: bool = False) -> StateAction | None:
-        """先找可达放置、悬停俯角，再规划先升后平移的持物轨迹。"""
+        """先找可达放置、悬停俯角与背离相机 F5 分支，再规划抬升→高位横移→直落悬停的持物轨迹。"""
         stack = self.stack
-        xy, top, yaw = green.center_xyz_base_mm[:2], green.top_z_mm, green.yaw_deg
+        xy, top, raw_yaw = green.center_xyz_base_mm[:2], green.top_z_mm, green.yaw_deg
+        yaw_branches = [raw_yaw + delta for delta in (0., 90., -90., 180.)]
         placements = []
         for tilt in stack["place_tilt_candidates_deg"]:
-            self._poll()
-            try:
-                place = self._ik_bottom(np.r_[xy, top + stack["pre_release_clearance_mm"]],
-                                        tilt, yaw, q, blue, lowest_z=True)
-                contact = self._ik_bottom(np.r_[xy, top + stack["contact_clearance_mm"]],
-                                          tilt, yaw, place, blue, lowest_z=True)
-            except ValueError:
-                continue
-            R = self.kin.forward_tool(contact)[:3, :3] @ blue.rotation_tool_cube
-            cube_tilt = float(np.rad2deg(np.arccos(np.clip(R[2, 2], -1., 1.))))
-            placements.append((round(cube_tilt, 6), tilt))
+            for cand_yaw in yaw_branches:
+                self._poll()
+                try:
+                    place = self._ik_bottom(np.r_[xy, top + stack["pre_release_clearance_mm"]],
+                                            tilt, cand_yaw, q, blue, lowest_z=True, fixed_yaw=True)
+                    contact = self._ik_bottom(np.r_[xy, top + stack["contact_clearance_mm"]],
+                                              tilt, cand_yaw, place, blue, lowest_z=True, fixed_yaw=True)
+                except ValueError:
+                    continue
+                R = self.kin.forward_tool(contact)[:3, :3] @ blue.rotation_tool_cube
+                cube_tilt = float(np.rad2deg(np.arccos(np.clip(R[2, 2], -1., 1.))))
+                score = self._pcb_camera_score(place, np.r_[xy, top + stack["pre_release_clearance_mm"]])
+                placements.append((round(cube_tilt, 6), tilt, score, cand_yaw, place))
         if not placements:
             raise ValueError("No reachable placement tilt")
-        self.actual_place_cube_tilt_deg, self.place_tilt_deg = min(placements)
+        min_cube_tilt = min(item[0] for item in placements)
+        # 在同等最优倾角（0.5° 内）下优先选取让腕部 PCB 背离外置相机的 F5 90° 分支。
+        best_group = [item for item in placements if item[0] <= min_cube_tilt + 0.5]
+        best_group.sort(key=lambda item: (item[1], item[2], item[0]))
+        chosen_hover = None
+        chosen_branch = None
+        for cube_tilt, place_tilt, _score, cand_yaw, place_q in best_group:
+            for h_tilt in stack["hover_tilt_candidates_deg"]:
+                self._poll()
+                try:
+                    hover = self._ik_bottom(np.r_[xy, top + stack["hover_clearance_mm"]],
+                                            h_tilt, cand_yaw, place_q, blue, lowest_z=True, fixed_yaw=True)
+                    reached_tilt = np.rad2deg(self.controller.signed_tilt_and_jacobian(hover)[0])
+                    if abs(reached_tilt - h_tilt) > .75:
+                        continue
+                except ValueError:
+                    continue
+                chosen_branch = (cube_tilt, place_tilt, h_tilt, cand_yaw)
+                chosen_hover = hover
+                break
+            if chosen_branch is not None:
+                break
+        if chosen_branch is None or chosen_hover is None:
+            raise ValueError("No reachable hover tilt")
+        self.actual_place_cube_tilt_deg, self.place_tilt_deg, self.hover_tilt_deg, self._target_yaw_deg = chosen_branch
         self.place_tilt_warning = self.actual_place_cube_tilt_deg > stack["place_tilt_warn_deg"]
         if self.actual_place_cube_tilt_deg > PLACE_TILT_MAX_DEG:
             raise ValueError(f"Reachable placement exceeds {PLACE_TILT_MAX_DEG:g}° cube normal tilt")
-        floor = top + stack["transit_clearance_mm"]
-        start_low = self.controller.lowest_bottom_z(q, blue)
-        for tilt in stack["hover_tilt_candidates_deg"]:
-            self._poll()
-            try:
-                hover = self._ik_bottom(np.r_[xy, top + stack["hover_clearance_mm"]],
-                                        tilt, yaw, q, blue, lowest_z=True)
-                reached_tilt = np.rad2deg(self.controller.signed_tilt_and_jacobian(hover)[0])
-                if abs(reached_tilt-tilt) > .75:
-                    continue
-            except ValueError:
-                continue
-            self.hover_tilt_deg = tilt
-            break
-        else:
-            raise ValueError("No reachable hover tilt")
         if skip_transit:
             return None
+        hover = chosen_hover
+        yaw = self._target_yaw_deg
+        floor = top + stack["transit_clearance_mm"]
+        start_low = self.controller.lowest_bottom_z(q, blue)
         physical_floor = max(self.kin.clearance_z_mm, top + .5)
         lift_floor = (max(physical_floor, start_low - 3.) if start_low >= physical_floor
                       else max(self.kin.clearance_z_mm, start_low - 1.5))
         transit_floor = max(physical_floor, floor - 5.)
-        for tilt in stack["hover_tilt_candidates_deg"]:
+        hover_floor = max(physical_floor, top + stack["hover_clearance_mm"] - 2.0)
+        start_yaw = blue.yaw_deg
+        yaw_delta = (yaw - start_yaw + 180.0) % 360.0 - 180.0
+        for tilt in dict.fromkeys((self.hover_tilt_deg, *stack["hover_tilt_candidates_deg"])):
             self._poll()
             try:
                 transit_z = max(floor + 1.5, start_low + .5)
                 rx, ry = blue.xyz_mm[:2]
-                raised = self._ik_bottom(np.r_[rx, ry, transit_z], tilt, blue.yaw_deg, q,
-                                         blue, lowest_z=True)
+                raised = self._ik_bottom(np.r_[rx, ry, transit_z], tilt, start_yaw, q,
+                                         blue, lowest_z=True, fixed_yaw=True)
                 self._plan_step(q, raised, blue, lift_floor)
                 path = [raised]
                 floors = [lift_floor]
@@ -353,15 +397,17 @@ class M22StateMachine:
                 for fraction in np.linspace(0., 1., segments+1)[1:]:
                     self._poll()
                     target_xy = [rx, ry] + fraction * (xy - [rx, ry])
-                    target_yaw = blue.yaw_deg + fraction * wrap_angle_90(yaw - blue.yaw_deg)
+                    target_yaw = start_yaw + fraction * yaw_delta
                     prev_goal = self._ik_bottom(np.r_[target_xy, transit_z], tilt, target_yaw, prev,
-                                                blue, lowest_z=True)
+                                                blue, lowest_z=True, fixed_yaw=True)
                     self._plan_step(prev, prev_goal, blue, floor)
                     path.append(prev_goal)
                     floors.append(transit_floor)
                     prev = prev_goal
-                # 悬停 IK 同时作为缓慢 PBVS 降至悬停的可达性检查。
-                self._plan_step(prev, hover, blue, top + stack["hover_clearance_mm"] - 1.5)
+                # 高位横移到达绿块正上方后，开环直降至 PBVS 入口悬停高度 (+32 mm)。
+                self._plan_step(prev, hover, blue, hover_floor)
+                path.append(hover)
+                floors.append(hover_floor)
             except ValueError:
                 continue
             return StateAction(ActionType.SMOOTH_MOVE, path[-1], tuple(path[:-1]),
@@ -370,9 +416,14 @@ class M22StateMachine:
         raise ValueError("No safe transit and hover path")
 
     def _plan_release(self, q: np.ndarray, green: CubePoseEstimate, blue: BlueBottomPose) -> StateAction:
-        """沿锁定 XY 分段触地，再沿原通道上升并回 home。"""
+        """沿锁定 XY 分段竖直触地，释放后先沿固定指背离方向微让位再垂直抽离并回 home。"""
         top = green.top_z_mm
-        xy, yaw = green.center_xyz_base_mm[:2], green.yaw_deg
+        xy, raw_yaw = green.center_xyz_base_mm[:2], green.yaw_deg
+        if self._target_yaw_deg is not None:
+            yaw = self._target_yaw_deg
+        else:
+            cur_yaw = blue.yaw_deg
+            yaw = cur_yaw + wrap_angle_90(raw_yaw - cur_yaw)
         contact_z = top + self.stack["contact_clearance_mm"]
         floor = top + .5
         start_low = self.controller.lowest_bottom_z(q, blue)
@@ -382,7 +433,8 @@ class M22StateMachine:
         prev = q
         for z in np.linspace(start_low, contact_z, 5)[1:]:
             self._poll()
-            target = self._ik_bottom(np.r_[xy, z], self.place_tilt_deg, yaw, prev, blue, lowest_z=True)
+            target = self._ik_bottom(np.r_[xy, z], self.place_tilt_deg, yaw, prev, blue,
+                                     lowest_z=True, fixed_yaw=True)
             self._plan_step(prev, target, blue, floor)
             path.append(target)
             prev = target
@@ -397,37 +449,67 @@ class M22StateMachine:
         if final_error > self.cfg["settle_xy_mm"]:
             raise ValueError("Touchdown IK does not preserve XY alignment")
         opened = self.kin.forward_tcp(touchdown)[:3, 3]
+        tool_td = self.kin.forward_tool(touchdown)
+        # 固定指位于 +X_tool 侧，向 +X_tool 水平微移 3.5-4.5 mm 可使固定指脱离蓝块侧面避免拉挂。
+        x_xy = tool_td[:2, 0]
+        x_norm = float(np.linalg.norm(x_xy))
+        fixed_away_xy = x_xy / x_norm if x_norm > 1e-6 else np.zeros(2)
+        req_offset = float(self.soft_place.get("retreat_fixed_jaw_offset_mm", 4.0))
+        offset_lift = float(self.soft_place.get("retreat_offset_lift_mm", 6.0))
+        offset_candidates = tuple(dict.fromkeys((req_offset, 2.0, 0.0))) if req_offset > 0.0 else (0.0,)
+        tool_yaw_locked = self.kin.tool_yaw_deg(touchdown)
         extraction_floor = min(
             stack_top,
-            max(self.kin.clearance_z_mm, self.kin.gripper_height_over_stack(touchdown, xy, yaw) - 1.),
+            max(self.kin.clearance_z_mm, self.kin.gripper_height_over_stack(touchdown, xy, raw_yaw) - 1.),
         )
-        for retreat_tilt in dict.fromkeys((self.place_tilt_deg, *self.stack["hover_tilt_candidates_deg"],
-                                         30., 35., 40.)):
-            self._poll()
-            retreat = []
-            prev = touchdown
-            try:
-                for z in np.r_[opened[2] + 3., np.linspace(opened[2]+7., retreat_top, 12)]:
-                    self._poll()
-                    blend = np.clip((z-opened[2]-3.)/29., 0., 1.)
-                    tilt = self.place_tilt_deg + blend * (retreat_tilt-self.place_tilt_deg)
-                    next_q = self.kin.topdown_ik(
-                        np.r_[opened[:2], z], tilt, yaw-self.controller.yaw_offset_deg,
-                        bounds=self.bounds, seed=prev, exact_yaw=True)
+        for retreat_offset in offset_candidates:
+            for retreat_tilt in dict.fromkeys((self.place_tilt_deg, *self.stack["hover_tilt_candidates_deg"],
+                                             30., 35., 40.)):
+                self._poll()
+                retreat = []
+                prev = touchdown
+                try:
+                    # 初始撤离段保持 F5 与放置俯角不变，先沿 +X_tool 让位再垂直抽离。
+                    if retreat_offset > 0.0:
+                        init_stations = (
+                            (opened[:2] + 0.5 * retreat_offset * fixed_away_xy, opened[2] + 0.45 * offset_lift),
+                            (opened[:2] + retreat_offset * fixed_away_xy, opened[2] + offset_lift),
+                        )
+                    else:
+                        init_stations = ((opened[:2], opened[2] + 3.0),)
+                    for station_xy, station_z in init_stations:
+                        self._poll()
+                        next_q = self.kin.topdown_ik(
+                            np.r_[station_xy, station_z], self.place_tilt_deg, tool_yaw_locked,
+                            bounds=self.bounds, seed=prev, exact_yaw=True, fixed_yaw=True)
+                        self.kin.check_empty_retreat_step(
+                            prev, next_q, xy, raw_yaw, extraction_floor, bounds=self.bounds,
+                            max_step_deg=float(max(abs(next_q-prev))))
+                        retreat.append(next_q)
+                        prev = next_q
+                    retreat_xy = opened[:2] + retreat_offset * fixed_away_xy
+                    z_start = opened[2] + (offset_lift if retreat_offset > 0.0 else 3.0)
+                    for z in np.linspace(max(z_start + 1.0, opened[2] + 7.0), retreat_top, 11):
+                        self._poll()
+                        blend = np.clip((z - z_start) / 29., 0., 1.)
+                        tilt = self.place_tilt_deg + blend * (retreat_tilt - self.place_tilt_deg)
+                        next_q = self.kin.topdown_ik(
+                            np.r_[retreat_xy, z], tilt, tool_yaw_locked,
+                            bounds=self.bounds, seed=prev, exact_yaw=True, fixed_yaw=True)
+                        self.kin.check_empty_retreat_step(
+                            prev, next_q, xy, raw_yaw, extraction_floor, bounds=self.bounds,
+                            max_step_deg=float(max(abs(next_q-prev))))
+                        retreat.append(next_q)
+                        prev = next_q
                     self.kin.check_empty_retreat_step(
-                        prev, next_q, xy, yaw, extraction_floor, bounds=self.bounds,
-                        max_step_deg=float(max(abs(next_q-prev))))
-                    retreat.append(next_q)
-                    prev = next_q
-                self.kin.check_empty_retreat_step(
-                    prev, self.home_deg, xy, yaw, stack_top, bounds=self.bounds,
-                    max_step_deg=float(max(abs(self.home_deg-prev))))
-            except ValueError:
-                continue
-            return StateAction(ActionType.EXECUTE_RELEASE, touchdown, tuple(path[:-1]), tuple(retreat),
-                               self.home_deg, floor, blue, "Guarded touchdown and retreat",
-                               stack_xy_mm=xy.copy(), stack_yaw_deg=yaw,
-                               extraction_floor_z_mm=extraction_floor, stack_top_z_mm=stack_top)
+                        prev, self.home_deg, xy, raw_yaw, stack_top, bounds=self.bounds,
+                        max_step_deg=float(max(abs(self.home_deg-prev))))
+                except ValueError:
+                    continue
+                return StateAction(ActionType.EXECUTE_RELEASE, touchdown, tuple(path[:-1]), tuple(retreat),
+                                   self.home_deg, floor, blue, "Guarded touchdown and retreat",
+                                   stack_xy_mm=xy.copy(), stack_yaw_deg=raw_yaw,
+                                   extraction_floor_z_mm=extraction_floor, stack_top_z_mm=stack_top)
         raise ValueError("No safe vertical retreat and return-home path")
 
     def _stream(self, q: np.ndarray, green: CubePoseEstimate, dt: float, z: float, tilt: float,
@@ -471,7 +553,7 @@ class M22StateMachine:
                 self._retreat_xy = blue.xyz_mm[:2].copy()
         z_goal = reference.top_z_mm + self.stack["hover_clearance_mm"] + self._drop_at(q, blue)
         above = blue.xyz_mm[2] >= z_goal - self.cfg["settle_z_mm"]
-        if above and self._clear(now) and green is not None:
+        if above and self._clear(now) and (self.locked_green is not None or green is not None):
             self._transition(State.LOCK_GREEN_TARGET, "Retreated above target; checking held pose")
             return StateAction(ActionType.HOLD)
         if above:
@@ -541,14 +623,26 @@ class M22StateMachine:
         dt = self.nominal_dt if self._last is None else float(
             np.clip(now_s-self._last, self.nominal_dt*.5, self.nominal_dt*2.))
         self._last = now_s
-        green = self.fresh_green(now_s, green_obs)
+        # 绿块在 8 帧锁定后写死，不再依赖或消费实时绿块观测。
+        green = None if self.locked_green is not None else self.fresh_green(now_s, green_obs)
         hand_stamp = frame_timestamp_s
+        if hand_stamp is None and blue_obs is not None:
+            hand_stamp = blue_obs.timestamp_s
         if hand_stamp is None and green_obs is not None:
             hand_stamp = green_obs.timestamp_s
         self.update_hand(now_s, hand_intrusion, hand_stamp)
         if not self._fresh(now_s, blue_obs, self.cfg["min_blue_confidence"]):
             blue_obs = None
-        self.controller.observe_blue(q_deg if blue_q_deg is None else blue_q_deg, blue_obs, dt)
+        q_blue = q_deg if blue_q_deg is None else blue_q_deg
+        if (self.state == State.LOCK_GREEN_TARGET and self.locked_green is None
+                and blue_obs is not None and blue_obs.timestamp_s != self._last_blue_cal_stamp):
+            self._blue_cal_frames.append((q_blue.copy(), blue_obs))
+            self._last_blue_cal_stamp = blue_obs.timestamp_s
+        # 在 observe_blue 之前即按当前净空更新低位锁偏航标志，避免越过阈值首帧仍污染偏航偏置。
+        yaw_lock_clear = float(self.stack["pbvs"].get("yaw_lock_clearance_mm", 12.0))
+        if self.state == State.GUARDED_DESCENT and self._clearance <= yaw_lock_clear:
+            self.controller.set_yaw_locked(True)
+        self.controller.observe_blue(q_blue, blue_obs, dt)
         blue = self.controller.blue_pose(q_deg)
         try:
             self.kin.check_step_safety(q_deg, q_deg, bounds=self.bounds)
@@ -565,12 +659,12 @@ class M22StateMachine:
         if self.state == State.RETREAT_HOVER:
             return self._retreat(now, q, green, blue, dt)
         if self.state == State.LOCK_GREEN_TARGET:
-            # 绿块在本轮固定。只在首次搬运前融合不同曝光，保护回抬后也沿用原目标。
+            # 绿块在本轮固定：只在首次搬运前 8 帧融合锁定，并同步用静止 6-DoF 一次校准持物蓝块。
             recovering = self.locked_green is not None
-            if green is None:
-                self._green_frames.clear()
-                return StateAction(ActionType.HOLD, reason="Waiting for fresh green observation")
             if not recovering:
+                if green is None:
+                    self._green_frames.clear()
+                    return StateAction(ActionType.HOLD, reason="Waiting for fresh green observation")
                 if green.timestamp_s != self._last_green_stamp:
                     self._green_frames.append(green)
                     self._last_green_stamp = green.timestamp_s
@@ -580,12 +674,17 @@ class M22StateMachine:
                 return StateAction(ActionType.HOLD, reason="Waiting for held blue and clear workspace")
             if not recovering:
                 self.locked_green = fuse_static_cube_poses(list(self._green_frames))
+                if self._blue_cal_frames:
+                    cal = self.controller.calibrate_held_pose(list(self._blue_cal_frames))
+                    if cal is not None:
+                        self.blue_calibration = cal
+                        blue = self.controller.blue_pose(q)
             action = self._plan_transit(q, self.locked_green, blue, skip_transit=recovering)
             if action is not None:
                 return self._issue(action)
             self._transition(State.TRACK_HOVER, "Tracking fixed green target")
             return StateAction(ActionType.HOLD)
-        if self.state == State.TRACK_HOVER and (not clear or green is None or not visual_blue):
+        if self.state == State.TRACK_HOVER and (not clear or not visual_blue):
             self._stable_since = None
             self.controller.reset()
             return StateAction(ActionType.HOLD, reason="Waiting at hover for fresh vision and clear workspace")
@@ -599,9 +698,15 @@ class M22StateMachine:
         aligned = (xy_error <= cfg["settle_xy_mm"] and yaw_error <= cfg["settle_yaw_deg"]
                    and np.linalg.norm(velocity) < .12)
         if self.state == State.TRACK_HOVER:
+            self.controller.set_yaw_locked(False)
+            hover_xy_tol = float(cfg.get("hover_align_xy_mm", max(cfg["settle_xy_mm"], 2.5)))
+            hover_yaw_tol = float(cfg.get("hover_align_yaw_deg", max(cfg["settle_yaw_deg"], 2.5)))
+            hover_z_tol = max(cfg["settle_z_mm"], 3.0)
+            hover_aligned = (xy_error <= hover_xy_tol and yaw_error <= hover_yaw_tol
+                             and np.linalg.norm(velocity) < .12)
             z_goal = top + hover + dz_corner
-            if self._settled(not self.track_only and aligned
-                             and abs(z_goal-blue.xyz_mm[2]) <= cfg["settle_z_mm"],
+            if self._settled(not self.track_only and hover_aligned
+                             and abs(z_goal-blue.xyz_mm[2]) <= hover_z_tol,
                              now, cfg["settle_s"]):
                 self._anchor = target
                 self._clearance = hover
@@ -614,23 +719,36 @@ class M22StateMachine:
             self._stable_since = None
             self.controller.reset()
             return StateAction(ActionType.HOLD, reason="Depth visibility unknown during descent")
+        yaw_lock_clear = float(self.stack["pbvs"].get("yaw_lock_clearance_mm", 18.0))
+        if self._clearance <= yaw_lock_clear:
+            self.controller.set_yaw_locked(True)
         violation = None
         if self._hand_active:
             violation = "Hand intrusion during descent"
-        elif green is None:
-            violation = "Green target lost during descent"
         elif not visual_blue:
+            if self._blue_lost_since is None:
+                self._blue_lost_since = now
+            grace = float(cfg.get("descent_lost_grace_s", 0.25))
+            if now - self._blue_lost_since <= grace:
+                self._stable_since = None
+                self.controller.reset()
+                return StateAction(ActionType.HOLD, reason="Waiting for transient blue dropout during descent")
             violation = "Held blue target lost during descent"
-        elif xy_error > cfg["descent_max_xy_mm"] or yaw_error > cfg["descent_max_yaw_deg"]:
-            violation = "Relative alignment exceeded descent guard"
+        else:
+            self._blue_lost_since = None
+            if xy_error > cfg["descent_max_xy_mm"] or yaw_error > cfg["descent_max_yaw_deg"]:
+                violation = "Relative alignment exceeded descent guard"
         if violation is not None:
             self._transition(State.RETREAT_HOVER, violation)
             return self._retreat(now, q, green, blue, dt)
         pre = stack["pre_release_clearance_mm"]
         speed = cfg["descent_speed_mm_s"]
-        if clear:
+        pause_xy = float(cfg.get("funnel_pause_xy_mm", max(cfg["settle_xy_mm"], 3.0)))
+        pause_yaw = float(cfg.get("funnel_pause_yaw_deg", max(cfg["settle_yaw_deg"], 3.0)))
+        funnel_ok = xy_error <= pause_xy and yaw_error <= pause_yaw
+        if clear and funnel_ok:
             self._clearance = max(pre, self._clearance - speed * dt)
-        mix = (hover - self._clearance) / (hover - pre)
+        mix = float(np.clip((hover - self._clearance) / max(1.0, hover - pre), 0., 1.))
         smooth = mix**2 * (3. - 2. * mix)
         tilt = self.hover_tilt_deg + smooth * (self.place_tilt_deg - self.hover_tilt_deg)
         z_goal = top + self._clearance + dz_corner
@@ -642,7 +760,7 @@ class M22StateMachine:
         if not clear:
             self.controller.reset()
             return StateAction(ActionType.HOLD, reason="Depth guard awaiting clear dwell")
-        feedforward = 0. if self._clearance <= pre else -min(
+        feedforward = 0. if (self._clearance <= pre or not funnel_ok) else -min(
             speed, self.controller.cfg["k_z"] * max(0., blue.xyz_mm[2] - (top + pre + dz_corner)))
         return self._stream(q, target, dt, z_goal, tilt, floor, descent=True,
                             v_z_ff_m_s=.001*feedforward)

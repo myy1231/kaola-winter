@@ -186,7 +186,8 @@ class SO101Kinematics:
         validate_local_pan_correction(geometry)
         pan = geometry.get("local_pan_correction")
         self._pan_peak = float(pan["peak_deg"]) if pan else 0.
-        if self._pan_peak:
+        self._tool_x_peak_mm = float(pan.get("tool_x_xy_mm", 0.)) if pan else 0.
+        if self._pan_peak or self._tool_x_peak_mm:
             self._pan_center = np.asarray(pan["center_deg"], dtype=float)
             self._pan_inv_var = np.asarray(pan["sigma_deg"], dtype=float) ** -2
         self._has_gravity = bool(np.any(self.k_flex != 0.0))
@@ -221,7 +222,13 @@ class SO101Kinematics:
             raise ValueError("Invalid tabletop clearance envelope")
         self._envelope_tool_mm = np.concatenate(groups)
         fixed, _, bracket, housing = groups
-        self._fk_open_tool_groups = (fixed, moving_open, bracket, housing)
+        # 视觉遮罩为腕部 PCB 与镜头筒留出 +1.5 mm 外参余量（兼顾浅抓遮挡消除与深抓可见带），不改变桌面碰撞净空包络。
+        fk_housing = (
+            np.asarray(list(product((-20.5, 20.5), (-20.5, 20.5), (-33.5, -23.5)))
+                       + list(product((-7.8, 7.8), (-7.8, 7.8), (-24.5, 0.5))))
+            @ rotation.T + self.T_tool_cam[:3, 3]
+        )
+        self._fk_open_tool_groups = (fixed, moving_open, bracket, fk_housing)
         self.cube_edge_mm = cfg.get("m22_stack", {}).get("cube_edge_mm", 40.0)
         grasp_depth = cfg.get("state_machine", {}).get("grasp_depth_mm", 18.0)
         cube_half = self.cube_edge_mm / 2.0
@@ -233,8 +240,8 @@ class SO101Kinematics:
         # 用现有张爪 CAD 的指尖段，排除掌部和未张开时的活动指扫掠体。
         self._open_tips = tuple(points[points[:, 2] >= z_split] for points in (fixed, moving_open))
         rear = fixed[fixed[:, 2] < z_split]
-        tip = fixed[(fixed[:, 2] >= z_split)
-                    & ((fixed[:, 0] > cube_x_max + 1.0) | (fixed[:, 0] < cube_x_min))]
+        # 浅抓时固定指在 Z∈[-22.1, -9.6] 跨过 z_split，保留全 Z 范围且严格在蓝块 X 外侧的点，消除中段遮罩缺口。
+        tip = fixed[(fixed[:, 0] > cube_x_max + 1.0) | (fixed[:, 0] < cube_x_min)]
         closed_root = np.array(list(product(
             (min(-48.0, cube_x_min - 13.0), min(-12.0, float(self.tcp_offset_mm[0]) + 3.0)),
             (-16.0, 21.0),
@@ -245,7 +252,7 @@ class SO101Kinematics:
             (-16.0, 21.0),
             (cube_z_top, float(self.tcp_offset_mm[2]) + 2.0),
         )))
-        self._fk_tool_groups = (rear, tip, closed_root, closed_tip, bracket, housing)
+        self._fk_tool_groups = (rear, tip, closed_root, closed_tip, bracket, fk_housing)
         self.K = np.asarray(camera["K"], dtype=float)
         self.dist = np.asarray(camera["dist"], dtype=float)
         self.focal = self.K.diagonal()[:2]
@@ -307,12 +314,19 @@ class SO101Kinematics:
         arms = moments - joints * np.cumsum(self._masses[::-1])[::-1, None]
         return np.sum(axes * np.cross(arms, [0.0, 0.0, -9.81]), axis=-1)
 
-    def pan_correction_deg(self, q_motor_deg: np.ndarray) -> float | np.ndarray:
-        """仅由五轴编码器姿态预测等效 J1 模型角残差，远离实测区时平滑趋零。"""
-        if not self._pan_peak:
+    def local_pose_weight(self, q_motor_deg: np.ndarray) -> float | np.ndarray:
+        """肩回转和工具横移共用一份姿态权重，只依赖编码器角度。"""
+        if not (self._pan_peak or self._tool_x_peak_mm):
             return 0.
         delta = q_motor_deg * self.sign - self._pan_center
-        return self._pan_peak * np.exp(-.5 * (delta * delta @ self._pan_inv_var))
+        return np.exp(-.5 * (delta * delta @ self._pan_inv_var))
+
+    def pan_correction_deg(self, q_motor_deg: np.ndarray) -> float | np.ndarray:
+        return self._pan_peak * self.local_pose_weight(q_motor_deg)
+
+    def tool_x_shift_mm(self, q_motor_deg: np.ndarray) -> float:
+        """投影前沿工具 X 的等效横移量。仅标定了平面残差，不可据此修正 Z。"""
+        return float(self._tool_x_peak_mm * self.local_pose_weight(q_motor_deg))
 
     def effective_model_deg(self, q_motor_deg: np.ndarray) -> np.ndarray:
         """电机角 → 有效 URDF 模型角（deg）。重力和回转残差均以原始读数为输入。"""
@@ -350,7 +364,10 @@ class SO101Kinematics:
             raise ValueError("Expected five finite motor angles in degrees")
         frames_base = self._rigid_frames_base(self.effective_model_deg(q))
         tool_base = frames_base[4] @ self.chain[5][0]
-        return self.T_world_base @ frames_base, self.T_world_base @ tool_base
+        tool = self.T_world_base @ tool_base
+        if self._tool_x_peak_mm:
+            tool[:2, 3] += self.tool_x_shift_mm(q) * tool[:2, 0]
+        return self.T_world_base @ frames_base, tool
 
     def forward_tool(self, q_motor_deg: np.ndarray) -> np.ndarray:
         """由五轴电机角（deg）求 base←tool 齐次变换，平移为 mm。"""
@@ -386,12 +403,12 @@ class SO101Kinematics:
         camera = tool @ self.T_tool_cam
         tcp = tool[:3, 3] + tool[:3, :3] @ (self.open_tcp_mm if tcp_mm is None else tcp_mm)
         axes = self._axes_base(frames)
-        # Ls 接收 camera 系速度，故相机的线速度和角速度都从 base 旋回 camera。
-        Jc = np.vstack((
-            camera[:3, :3].T @ self._point_jacobian(frames, axes, camera[:3, 3]),
-            camera[:3, :3].T @ axes.T,
-        ))
-        Jtcp = self._point_jacobian(frames, axes, tcp)
+        # 刚体叉乘只含原始力臂。工具平移的投影和姿态权重在链式求导后单独处理。
+        shift = self.tool_x_shift_mm(q_motor_deg)
+        x = tool[:3, 0]
+        offset = np.array([shift * x[0], shift * x[1], 0.])
+        Jcamera = self._point_jacobian(frames, axes, camera[:3, 3] - offset)
+        Jtcp = self._point_jacobian(frames, axes, tcp - offset)
         z = tool[:3, 2]
         tilt = float(np.arccos(np.clip(-z[2], -1, 1)))
         sin_tilt = np.linalg.norm(z[:2])
@@ -399,9 +416,17 @@ class SO101Kinematics:
         Jtilt = np.cross(axes, z)[:, 2] / sin_tilt if sin_tilt > 1e-9 else np.zeros(5)
         if self._has_compliance:
             M = self._compliance_jacobian(q_motor_deg)
-            Jc = Jc @ M
+            Jcamera = Jcamera @ M
             Jtcp = Jtcp @ M
             Jtilt = Jtilt @ M
+            axes = M.T @ axes
+        if self._tool_x_peak_mm:
+            # d(s * X_xy)/dq = s * (dX_xy/dq + X_xy * dlog(s)/dq)，q 单位 rad。
+            dlog = np.rad2deg((self.sign * self._pan_center - q_motor_deg) * self._pan_inv_var)
+            Jxy = shift * .001 * (np.cross(axes, x)[:, :2].T + x[:2, None] * dlog)
+            Jcamera[:2] += Jxy
+            Jtcp[:2] += Jxy
+        Jc = np.vstack((camera[:3, :3].T @ Jcamera, camera[:3, :3].T @ axes.T))
         return camera, tcp, Jc, Jtcp, tilt, Jtilt[None, :]
 
     def camera_jacobian_cam_frame(self, q_motor_deg: np.ndarray) -> np.ndarray:
@@ -668,7 +693,7 @@ class SO101Kinematics:
     def topdown_ik(self, target_xyz_mm: np.ndarray, tilt_deg: float, target_yaw_deg: float | None,
                    *, tcp_mm: np.ndarray | None = None, bounds: Bounds | None = None,
                    seed: np.ndarray | None = None, exact_yaw: bool = False,
-                   single_roll_branch: bool = False) -> np.ndarray:
+                   single_roll_branch: bool = False, fixed_yaw: bool = False) -> np.ndarray:
         """为悬停、恢复和下探求受限俯视 IK，返回五轴标定电机角（deg）。
 
         目标是 base 系 TCP 位置（mm）、俯角和可选平面偏航（deg）。TCP 偏置
@@ -687,13 +712,19 @@ class SO101Kinematics:
         pan = -np.rad2deg(np.arctan2(radial[1], radial[0])) - 10
         initial = np.array([pan, -25.0, 32.0, 76.0, -90.0])
         start = np.clip(initial if seed is None else seed, low, high)
-        # 方块边与夹爪对齐有 90° 等价解，从安全解中选更靠近种子的姿态。
-        rolls = [None] if target_yaw_deg is None else [target_yaw_deg + delta for delta in (0, 90, -90, 180)]
-        if (exact_yaw or single_roll_branch) and target_yaw_deg is not None:
-            seed_yaw = self.tool_yaw_deg(start)
-            rolls.sort(key=lambda value: abs((value-seed_yaw+180.) % 360.-180.))
-            if single_roll_branch:
-                rolls = [rolls[0]]
+        # 方块边与夹爪对齐有 90° 等价解，从安全解中选更靠近种子的姿态；fixed_yaw 锁定指定单一 F5 分支。
+        if target_yaw_deg is None:
+            rolls = [None]
+        elif fixed_yaw:
+            rolls = [float(target_yaw_deg)]
+            exact_yaw = True
+        else:
+            rolls = [target_yaw_deg + delta for delta in (0, 90, -90, 180)]
+            if exact_yaw or single_roll_branch:
+                seed_yaw = self.tool_yaw_deg(start)
+                rolls.sort(key=lambda value: abs((value-seed_yaw+180.) % 360.-180.))
+                if single_roll_branch:
+                    rolls = [rolls[0]]
         solutions = []
         for yaw in rolls:
             closing = None

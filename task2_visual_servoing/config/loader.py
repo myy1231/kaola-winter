@@ -37,8 +37,10 @@ def validate_local_pan_correction(geometry: dict) -> None:
     if "local_pan_correction" not in geometry:
         return
     cfg = geometry["local_pan_correction"]
-    if not isinstance(cfg, dict) or set(cfg) != {"center_deg", "sigma_deg", "peak_deg"}:
+    required = {"center_deg", "sigma_deg", "peak_deg"}
+    if not isinstance(cfg, dict) or set(cfg) - {"tool_x_xy_mm"} != required:
         raise ValueError("Invalid geometry.local_pan_correction")
+    _number(cfg.get("tool_x_xy_mm", 0.), "local_pan_correction.tool_x_xy_mm", -2., 2.)
     _number(cfg["peak_deg"], "local_pan_correction.peak_deg", -0.65, 0.65)
     for key, lower, upper in (("center_deg", -180., 180.), ("sigma_deg", 10., 45.)):
         if not isinstance(cfg[key], list) or len(cfg[key]) != 5:
@@ -168,7 +170,7 @@ def _validate_post_lift_verify(state_machine: dict, default_sm: dict) -> None:
     _number(verify["min_confidence"], "state_machine.post_lift_verify.min_confidence", 0.05, 1.0)
 
 
-def _validate_stack(cfg: dict, table_z_mm: float) -> None:
+def _validate_stack(cfg: dict, table_z_mm: float, close_torque_limit: int = 220) -> None:
     """校验双闭环数值、候选角顺序和净空门限。"""
     fields = {
         "stack": ("cube_edge_mm pick_grasp_tilt_deg pick_grasp_tilt_fallbacks_deg green_expected_height_mm "
@@ -228,6 +230,46 @@ def _validate_stack(cfg: dict, table_z_mm: float) -> None:
             or cfg["pick_grasp_tilt_fallbacks_deg"][0] <= cfg["pick_grasp_tilt_deg"]
             or cfg["pbvs"]["workspace_guard_mm"] >= cfg["pbvs"]["workspace_margin_mm"]):
         raise ValueError("Invalid M2.2 retreat, grasp fallback or workspace guard")
+    pbvs = cfg["pbvs"]
+    _number(pbvs.setdefault("yaw_lock_clearance_mm", 18.0), "m22_stack.pbvs.yaw_lock_clearance_mm",
+            0.0, cfg["hover_clearance_mm"])
+    _number(pbvs.setdefault("max_surface_residual_mm", 2.2), "m22_stack.pbvs.max_surface_residual_mm",
+            0.5, 10.0)
+    _number(sm.setdefault("hover_align_xy_mm", max(sm["settle_xy_mm"], 2.5)),
+            "m22_stack.state_machine.hover_align_xy_mm", sm["settle_xy_mm"], sm["descent_max_xy_mm"])
+    _number(sm.setdefault("hover_align_yaw_deg", max(sm["settle_yaw_deg"], 2.5)),
+            "m22_stack.state_machine.hover_align_yaw_deg", sm["settle_yaw_deg"], sm["descent_max_yaw_deg"])
+    _number(sm.setdefault("funnel_pause_xy_mm", max(sm["settle_xy_mm"], 3.0)),
+            "m22_stack.state_machine.funnel_pause_xy_mm", sm["settle_xy_mm"], sm["descent_max_xy_mm"])
+    _number(sm.setdefault("funnel_pause_yaw_deg", max(sm["settle_yaw_deg"], 3.0)),
+            "m22_stack.state_machine.funnel_pause_yaw_deg", sm["settle_yaw_deg"], sm["descent_max_yaw_deg"])
+    _number(sm.setdefault("descent_lost_grace_s", 0.25),
+            "m22_stack.state_machine.descent_lost_grace_s", 0.0, 1.0)
+    soft = cfg.setdefault("soft_place", {})
+    if not isinstance(soft, dict):
+        raise ValueError("Invalid m22_stack.soft_place")
+    allowed_soft = {
+        "enabled", "preload_offset_ticks", "torque_limit", "guide_delta_ticks",
+        "guide_dwell_s", "retreat_fixed_jaw_offset_mm", "retreat_offset_lift_mm",
+    }
+    unknown_soft = set(soft) - allowed_soft
+    if unknown_soft:
+        raise ValueError(f"Unknown m22_stack.soft_place keys: {sorted(unknown_soft)}")
+    if type(soft.setdefault("enabled", True)) is not bool:
+        raise ValueError("Invalid m22_stack.soft_place.enabled")
+    for key, low, high, default in (
+        ("preload_offset_ticks", 0, 30, 8),
+        ("torque_limit", 20, close_torque_limit, min(95, close_torque_limit)),
+        ("guide_delta_ticks", 4, 40, 15),
+    ):
+        val = soft.setdefault(key, default)
+        if type(val) is not int or not low <= val <= high:
+            raise ValueError(f"Invalid m22_stack.soft_place.{key}: {val!r}")
+    _number(soft.setdefault("guide_dwell_s", 0.18), "m22_stack.soft_place.guide_dwell_s", 0.0, 1.0)
+    _number(soft.setdefault("retreat_fixed_jaw_offset_mm", 4.0),
+            "m22_stack.soft_place.retreat_fixed_jaw_offset_mm", 0.0, 8.0)
+    _number(soft.setdefault("retreat_offset_lift_mm", 6.0),
+            "m22_stack.soft_place.retreat_offset_lift_mm", 2.0, 20.0)
 
 
 def load_config(path: str | Path | None = None) -> dict[str, Any]:
@@ -369,7 +411,7 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
         for r_idx, row in enumerate(mount):
             for c_idx, value in enumerate(row):
                 _number(value, f"geometry.base_mount_transform[{r_idx}][{c_idx}]", -1e4, 1e4)
-    _validate_stack(cfg["m22_stack"], geometry["table_z_mm"])
+    _validate_stack(cfg["m22_stack"], geometry["table_z_mm"], int(cfg["gripper_ticks"]["close_torque_limit"]))
     if (gemini["cube_edge_mm"] != cfg["m22_stack"]["cube_edge_mm"]
             or not 0 < cfg["state_machine"]["grasp_depth_mm"] < gemini["cube_edge_mm"]):
         raise ValueError("Gemini and stacking cube geometry disagree")

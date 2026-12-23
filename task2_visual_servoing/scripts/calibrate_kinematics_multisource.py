@@ -395,6 +395,7 @@ def _fk_tool_exact(
     T_world_base: np.ndarray,
     tilts_deg: np.ndarray,
     pan_correction_deg: float = 0.,
+    tool_x_shift_mm: float = 0.,
 ) -> np.ndarray:
     """与 SO101Kinematics.forward_tool 逐位等价的纯函数正运动学（供非线性优化调用）。"""
     chain = _apply_joint_axis_tilts(base_chain, tilts_deg)
@@ -426,7 +427,9 @@ def _fk_tool_exact(
         q_eff = q_nom
     q_eff[0] += pan_correction_deg
     frames = _rigid(q_eff)
-    return T_world_base @ (frames[4] @ chain[5][0])
+    tool = T_world_base @ (frames[4] @ chain[5][0])
+    tool[:2, 3] += tool_x_shift_mm * tool[:2, 0]
+    return tool
 
 
 def make_candidate_config(cfg: dict[str, Any], params: dict[str, Any]) -> dict[str, Any]:
@@ -489,7 +492,7 @@ def solve_multisource_kinematics(
                 for pose in sess["poses"]:
                     T_wc = _fk_tool_exact(
                         base_chain, kin0._local_axes, kin0._masses, kin0._coms_m, kin0.sign,
-                        pose["q"], off, kf, Twb, tilts, kin0.pan_correction_deg(pose["q"]),
+                        pose["q"], off, kf, Twb, tilts, kin0.pan_correction_deg(pose["q"]), kin0.tool_x_shift_mm(pose["q"]),
                     ) @ T_tool_cam
                     pts_w = (pose["pts3"] @ T_wb[:3, :3].T) + T_wb[:3, 3]
                     pts_c = (pts_w - T_wc[:3, 3]) @ T_wc[:3, :3]
@@ -498,7 +501,7 @@ def solve_multisource_kinematics(
             for pose in p1_session["poses"]:
                 T_wt = _fk_tool_exact(
                     base_chain, kin0._local_axes, kin0._masses, kin0._coms_m, kin0.sign,
-                    pose["q"], off, kf, Twb, tilts, kin0.pan_correction_deg(pose["q"]),
+                    pose["q"], off, kf, Twb, tilts, kin0.pan_correction_deg(pose["q"]), kin0.tool_x_shift_mm(pose["q"]),
                 )
                 T_em = T_ext_base @ T_wt @ T_tm
                 pts_e = (local_p1 @ T_em[:3, :3].T) + T_em[:3, 3]
@@ -507,7 +510,7 @@ def solve_multisource_kinematics(
             for obs in cube_obs:
                 T_wc = _fk_tool_exact(
                     base_chain, kin0._local_axes, kin0._masses, kin0._coms_m, kin0.sign,
-                    obs["q"], off, kf, Twb, tilts, kin0.pan_correction_deg(obs["q"]),
+                    obs["q"], off, kf, Twb, tilts, kin0.pan_correction_deg(obs["q"]), kin0.tool_x_shift_mm(obs["q"]),
                 ) @ T_tool_cam
                 pw = _ray_intersect_z(T_wc, obs["ray_c"], obs["top_z"])
                 parts.append(cube_weight * (pw[:2] - obs["gem_xy"]))

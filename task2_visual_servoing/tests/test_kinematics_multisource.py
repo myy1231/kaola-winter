@@ -189,7 +189,7 @@ class MultisourceCalibrationGuardsTest(unittest.TestCase):
         q = np.array([-28.0, 18.0, -42.0, 81.0, -76.0])
         T_exact = _fk_tool_exact(
             base_chain, kin_t._local_axes, kin_t._masses, kin_t._coms_m, kin_t.sign,
-            q, kin_t.offset, kin_t.k_flex, kin_t.T_world_base, tilts, kin_t.pan_correction_deg(q),
+            q, kin_t.offset, kin_t.k_flex, kin_t.T_world_base, tilts, kin_t.pan_correction_deg(q), kin_t.tool_x_shift_mm(q),
         )
         np.testing.assert_allclose(T_exact, kin_t.forward_tool(q), atol=1e-12)
 

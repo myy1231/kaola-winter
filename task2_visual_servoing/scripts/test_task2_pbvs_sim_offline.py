@@ -386,8 +386,13 @@ def run_scenario(name: str) -> ScenarioResult:
         desired = q
         applied = active
         if active is not None:
-            if phase == "touchdown" and not _touchdown_guard(machine, frame, now, holding_ok=True):
+            soft_place = bool(machine.soft_place.get("enabled", False))
+            if phase == "touchdown" and not soft_place and not _touchdown_guard(machine, frame, now, holding_ok=True):
                 machine.complete_action(now, active, False, "Touchdown guard interrupted", interrupted=True)
+                active = applied = None
+            elif phase == "touchdown" and soft_place and machine.hand_guard and (
+                    machine.update_hand(now, frame.hand, now) or not machine._clear(now)):
+                machine.complete_action(now, active, False, "Hand guard interrupted soft touchdown", interrupted=False)
                 active = applied = None
             else:
                 sample = next(segment, None)
@@ -400,7 +405,7 @@ def run_scenario(name: str) -> ScenarioResult:
                     machine.complete_action(now, active, True)
                     active = None
                 elif phase == "touchdown":
-                    if not _touchdown_guard(machine, frame, now, holding_ok=True, final=True):
+                    if not soft_place and not _touchdown_guard(machine, frame, now, holding_ok=True, final=True):
                         machine.complete_action(now, active, False, "Live relative pose blocks release",
                                                 interrupted=True)
                         active = applied = None
@@ -502,6 +507,7 @@ def run_production_scenario(name: str) -> ScenarioResult:
     inject_faults = name == "production_executor_quantized"
     if inject_faults:
         cfg["m22_stack"]["state_machine"]["hand_intrusion_enabled"] = True
+        cfg["m22_stack"]["soft_place"]["enabled"] = False
     fault_phases = {"transit", "descent", "touchdown", "opening", "retreat_hover", "extraction", "home"}
     stream_fault_frames = {"descent": 0, "retreat_hover": 0}
     slip = np.array([4. if name.endswith("tool_x_slip") else 0., 0., 0.])
@@ -623,12 +629,15 @@ def run_production_scenario(name: str) -> ScenarioResult:
         K, dist, roi, T_base_ext, fps = rendered.K, rendered.dist, rendered.roi, rendered.T_base_ext, 30
 
         def get_latest_frame(self, max_age_s=None):
+            nonlocal last_observation_stamp
             # 校验帧按物理开爪时的真实姿态生成。控制帧复用标称 30 Hz 的曝光。
             if rendered.frame is None or clock.now-rendered.frame[2] >= 1./30.-1e-8:
                 q = arm.motor_snapshot()[0][:5]
                 blue = released or held_cube(kin, q, machine.controller, slip, 0., 40., clock.now)
                 rendered.render(green, blue, kin=kin if released is None else None,
                                 q=q, stamp=clock.now)
+            if not inject_faults and rendered.frame is not None:
+                last_observation_stamp = rendered.frame[2]
             return rendered.frame
 
     class Vision(_StackVision):

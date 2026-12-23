@@ -4,6 +4,8 @@
 > **编写原则**：与即将开展的真机调试、参数微调、异常排障强相关的内容**结合当前代码逐层讲透**；纯数学推导和外围理论**只讲工程直觉并附优质外部链接**。  
 > **适用代码基线**：独立目录 [task2_visual_servoing/](../task2_visual_servoing/)（不改动 Task 1 的 `src/` 与 `config/local.json`）及 2026-12-11 重固机位封板标定 [gemini305_calibration.json](../task2_visual_servoing/config/gemini305_calibration.json)。
 >
+> **12 月 23 日 [M2.2 +8 mm 漏斗 PBVS 与两步柔顺 SOFT_PLACE](#m22-pbvs-soft-place)**　绿块 8 帧锁定后彻底写死（后续控制循环不再跑绿块检测），同步 6-DoF 一次校准持物倾角/吃深/偏航；PBVS 终修停稳 `+8 mm` 后执行两步柔顺放置（先降力矩 `95` 卸预紧下探至 `+1.5 mm`，到位增 `+15 tick` 导向驻留 `0.18 s` 再满力矩全开至 `2150`，空爪沿 `+X_tool` 让位 `4 mm` 撤离回 Home）。离线单测、8 组仿真、实录回放与 Codex QA 全过，待受监护实机验证。
+>
 > **12 月 23 日 [运行日志改存 E 盘](#task2-run-log-path)**　`task2-so101-save` 启动时打印本轮 E 盘路径。历史日志继续按仓库内原路径回放。
 >
 > **12 月 23 日 [固定绿块](#m22-fixed-green)**　绿块首次融合后保持固定。01:48 的反复重锁已在离线回放消除，实际叠放仍需复测。运行期间禁止移动绿块。
@@ -58,6 +60,7 @@
 ## 目录
 
 - [第 0 章：全局地图与四步渐进式真机开跑](#第-0-章全局地图与四步渐进式真机开跑)
+  - [M2.2 +8 mm 漏斗 PBVS 与两步柔顺 SOFT_PLACE 复测](#m22-pbvs-soft-place)
   - [M2.2 固定绿块与等待原因](#m22-fixed-green)
   - [M2.2 转运停稳与全流程复测](#m22-transit-0134)
   - [持物保护与抬升视觉复核排查](#post-lift-check)
@@ -87,6 +90,20 @@
 ---
 
 ## 第 0 章：全局地图与四步渐进式真机开跑
+
+<a id="m22-pbvs-soft-place"></a>
+
+### M2.2 +8 mm 漏斗 PBVS 与两步柔顺 SOFT_PLACE 复测
+
+- **适用前提**：橙框内绿块全程静止不动；蓝块由 M2.1 浅抓（`grasp_depth_mm=8.0`）稳固夹起后进入 M2.2。
+- **现场监护命令**：
+  - 已持物单测 M2.2：`scripts/task2-so101-save stack --show --save-frames`
+  - 完整 M2.1→M2.2 联动：`scripts/task2-so101-save full --save-frames`
+- **关键观测点（对照 `motion.jsonl` 与终端输出）**：
+  1. `LOCK_GREEN_TARGET` 满 8 帧后打印 `M2.2 持物 6-DoF 校准 / Held 6-DoF cal`（核对 `depth`、`tilt`、`yaw_off` 是否合理，如 `depth≈10–15 mm`、`tilt≤12°`），此后控制循环 `stack_sample.green_mm` 恒为 `null`（零绿块重拟合，周期降至 ~30 ms）。
+  2. 开环转运直达 `+32 mm` 悬停入口进入 `TRACK_HOVER` → `GUARDED_DESCENT` 漏斗精修至 `+8 mm`（`≤12 mm` 自动锁偏航抑制 F5 振荡）。
+  3. 进入 `RELEASE_AND_RETREAT` 后依次记录 `stack_soft_place_unload`（`torque_limit=95`、`goal_tick=present-8`）、`M2.2 soft_plunge`（垂直柔顺下探至 `+1.5 mm`）、`stack_soft_place_guide`（`+15 tick` 导向窄槽驻留 `0.18 s`），随后恢复 `close_torque_limit=220` 全开至 `2150`，空爪沿 `+X_tool` 让位 `4 mm` / 上升 `6 mm` 后垂直抽离并回 `home_deg` 执行 10 帧叠放验收。
+  4. 若柔顺下探途中因流断开/急停中断，程序会原地冻结中止并自动恢复夹爪力矩至 `220`，不带松弛夹持上抬；现场先用手托住蓝块再处理。
 
 <a id="m22-fixed-green"></a>
 

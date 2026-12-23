@@ -167,7 +167,8 @@
     "local_pan_correction": {
       "center_deg": [-40, -10, 25, 60, -80],
       "sigma_deg": [12, 30, 40, 30, 25],
-      "peak_deg": -0.6
+      "peak_deg": -0.6,
+      "tool_x_xy_mm": 1.85
     },
     "joint_axis_tilt_deg": [
       [
@@ -473,7 +474,7 @@
     "blue_height_tol_mm": 6.0,
     "tilt_deg": 25.0,
     "hover_offset_mm": 65.0,
-    "grasp_depth_mm": 18.0,
+    "grasp_depth_mm": 8.0,
     "lift_mm": 65.0,
     "descent_speed_mm_s": 24.0,
     "settle_s": 0.6,
@@ -542,7 +543,7 @@
     "green_expected_height_mm": 40.0,
     "green_height_tol_mm": 8.0,
     "green_lock_frames": 8,
-    "hover_clearance_mm": 42.0,
+    "hover_clearance_mm": 32.0,
     "transit_clearance_mm": 55.0,
     "pre_release_clearance_mm": 8.0,
     "contact_clearance_mm": 1.5,
@@ -586,17 +587,24 @@
       "roll_brake_deg": 10.0,
       "max_visual_offset_mm": 18.0,
       "max_visual_yaw_offset_deg": 15.0,
-      "grasp_offset_tau_s": 0.15
+      "grasp_offset_tau_s": 0.15,
+      "yaw_lock_clearance_mm": 12.0,
+      "max_surface_residual_mm": 2.2
     },
     "state_machine": {
       "settle_xy_mm": 1.5,
       "settle_yaw_deg": 1.5,
-      "settle_z_mm": 2.0,
-      "settle_s": 0.7,
-      "final_settle_s": 0.2,
+      "settle_z_mm": 1.5,
+      "settle_s": 0.25,
+      "final_settle_s": 0.25,
+      "hover_align_xy_mm": 2.5,
+      "hover_align_yaw_deg": 2.5,
+      "funnel_pause_xy_mm": 3.0,
+      "funnel_pause_yaw_deg": 3.0,
       "descent_speed_mm_s": 18.0,
-      "descent_max_xy_mm": 4.0,
-      "descent_max_yaw_deg": 4.0,
+      "descent_max_xy_mm": 6.0,
+      "descent_max_yaw_deg": 6.0,
+      "descent_lost_grace_s": 0.25,
       "hand_intrusion_enabled": false,
       "hand_min_height_above_green_mm": 22.0,
       "hand_max_height_base_mm": 300.0,
@@ -606,12 +614,21 @@
       "external_max_age_s": 0.3,
       "min_green_confidence": 0.4,
       "min_blue_confidence": 0.35,
-      "release_settle_s": 0.25,
+      "release_settle_s": 0.2,
       "timeout_s": 90.0,
       "verify_frames": 10,
       "verify_max_xy_mm": 3.0,
       "verify_max_yaw_deg": 2.0,
       "verify_height_tol_mm": 8.0
+    },
+    "soft_place": {
+      "enabled": true,
+      "preload_offset_ticks": 8,
+      "torque_limit": 95,
+      "guide_delta_ticks": 15,
+      "guide_dwell_s": 0.18,
+      "retreat_fixed_jaw_offset_mm": 4.0,
+      "retreat_offset_lift_mm": 6.0
     }
   }
 }
