@@ -15,3 +15,6 @@ __pycache__/
 /outputs/p1-tcp-calib/
 /outputs/task2-yolo-seg-eval/
 /outputs/wrist-latency-calib/
+/outputs/gripper-calib/
+/outputs/kinematics-multisource-20261222/
+/outputs/wrist-handeye-calib/
