@@ -2,6 +2,8 @@
 
 ## 共享进度 · 实机与 P0（2026-12-24）
 
+- **12 月 24 日 02:55 [Gemini 10 Gbps 标称口出流实测](#gemini-usb-stream)**　相机已挂载，Windows 根集线器与 WSL 均确认当前连接为 5 Gbps。两档同步 RGB-D 都通过裸桌自检。各取约 15 s，`848×530` 发布 30.0 Hz，`1280×800` 发布 12.5 Hz 且出现长间隔。高分辨率可用于静态采图，闭环继续使用默认档。仅开外置相机，待查高档同步帧波动。
+
 - **12 月 24 日 [M2.2 缓降暂停与续降](#m22-descent-pause)**　暂停收回超前参考并保留承重前馈，底心稳定且连续对中后按实测净空续降。Task 2 单测 454/454，含 02:13 关节反馈和带载回归。PBVS 6/9，与改动前一致。未连实机，待带原帧复测两项 P0，偏航跳变仍待确认。
 
 - **12 月 24 日 [M2.2 回抬反馈同步](#m22-retreat-feedback)**　首次成功写入后重计停滞，确认反馈稳定并复查分段起点。02:13 第 51 拍离线两组关节先后到位的最大横偏估计从 2.62 降至 0.66 mm。保留 1 mm 通道与总超时，实机待测。
@@ -105,6 +107,7 @@
 
 | 章节 / 锚点 | 内容概要 |
 | --- | --- |
+| [Gemini 10 Gbps 标称口出流实测](#gemini-usb-stream) | Windows 与 WSL 速率复核、两档 RGB-D 发布频率、复测口径 |
 | [缓降暂停与续降](#m22-descent-pause) | 高度保持、参考制动、恢复门限及两项 P0 回归 |
 | [回抬反馈同步](#m22-retreat-feedback) | 计时、稳定窗口、腕部先行检查及写前复核 |
 | [02:13 缓降偏航超限与回抬起点漂移](#m22-retreat-021359) | 第 46–52 拍、首步量化拒绝、F4 单变量离线对照和修复建议 |
@@ -1341,6 +1344,21 @@ replay=(.venv-arm/bin/python -B -m task2_visual_servoing.scripts.replay_static_p
 **2026-12-22 23:33**　`run-20261222-233328-JK9Wfs` 腕部预热完成后等待串口超时。Windows `usbipd state` 中从臂 `5B90100526`（当时 `3-1`）和 Gemini（当时 `2-2`）均显示挂载到本机，Ubuntu `6.18.58.1-microsoft-standard-WSL2` 中 `/sys/bus/usb` 和 `vhci_hcd` 均不存在。加载 `vhci_hcd`、`cdc_acm` 后，虚拟控制器的端口表仍为空。解除两台设备的残留挂载并逐台挂载后，从臂 by-id 恢复到 `ttyACM0`。腕部相机按 `dshow:USB HD Camera` 走 Windows，复测前已交还 Windows。`run-20261222-233616-zfTJFG` 的 `observe 8` 完成 8 周期。`run-20261222-233645-RUpIeA` 的 `observe 8 --save-frames` 再完成 8 周期，保存腕部 8 张、外置 5 张唯一帧，两轮配对核验均无异常。保存原图这轮的裸桌自检法向差 `0.77°`、高度差 `+0.38 mm`、内点 `69.9%`。验证期间保持现有力矩和位姿，未执行抓取。系统层操作仅在当前 WSL 实例生效，启动时的异常状态成因未确认。[复测与恢复步骤](Task2实机调试与协作学习手册.md#wsl-serial)。
 
 **2026-12-23 21:15**　Ubuntu `6.18.58.1-microsoft-standard-WSL2` 中无 `/sys/bus/usb/devices`，Windows `usbipd list` 中从臂 `5B90100526`（当时 `2-1`）与 Gemini 305 `CV284600007R`（当时 `3-2`）均为 `Shared`。载入 `vhci_hcd` 和 `cdc_acm` 后，按本次 BUSID 逐台执行 `usbipd attach --wsl --busid <BUSID>`，两台均转为 `Attached`。从臂 by-id 指向 `/dev/ttyACM0`，六轴 EEPROM 与本机校准一致，`Present_Position` 连续 5 次均回读六轴。Gemini 以 5 Gbit/s 枚举，运行 `.venv-arm/bin/python -B -m task2_visual_servoing.scripts.check_green_cube_rgbd --plane-only`，获得 15 帧通过 75% 有效深度门限的 `848×530` RGB-D，裸桌法向差 `0.624°`、高度差 `+0.300 mm`、内点 `71.5%`。诊断结束后释放串口和相机取流连接，两台设备保持挂载。复查时以本次 `usbipd list` 和设备序列号为准。抓取与叠放验收沿用受监护实测流程。
+
+<a id="gemini-usb-stream"></a>
+
+### 2026-12-24 Gemini 10 Gbps 标称口出流实测
+
+02:55–02:59，按 `usbipd list` 确认 `2bc5:0840` 在 `1-24`，用 `usbipd attach --wsl --busid 1-24` 挂载。Windows 对该设备所在的根集线器 24 号口执行 [USB 连接速率查询](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/usbioctl/ns-usbioctl-_usb_node_connection_information_ex_v2_flags)，返回 `0x3`，SuperSpeed 运行位为真，SuperSpeedPlus 运行位为假。WSL 相机设备节点 `speed=5000`，收发各 1 lane。12 月 23 日的旧口记录也是 5 Gbps。本次只测新口，无同条件端口吞吐对照。
+
+基于 `task2@ca1d40c`，在 `.venv-arm` 中调用 `Gemini305Stream.start()`，逐档在内存设置 `gemini305.profile` 为 `[848,530,30]`、`[1280,800,30]`。沿用 MJPG + Y16、软件 D2C、`Default` + `SW_TD1`、AE/AWB 和各档视差校正。15 帧启动自检后，各轮以约 1 ms 间隔轮询 `get_latest_frame()` 约 15 s，按递增时间戳计数，发布频率取首末帧间隔。只开 Gemini，结束后停流并保留挂载。
+
+| 请求档位 | 裸桌法向差 / 高度差 / 内点率 | 发布帧数 / 频率 | 帧间隔 P95 / 最大值 |
+| --- | --- | --- | --- |
+| `848×530 @ 30` | `0.452° / +0.344 mm / 66.8%`，通过 | `452 / 30.02 Hz` | `36.0 / 49.2 ms` |
+| `1280×800 @ 30` | `0.173° / +0.247 mm / 63.1%`，通过 | `183 / 12.47 Hz` | `189.0 / 1725.2 ms` |
+
+高档复测在停止后台检测线程后，各用约 10 s 顺序采样。直接从 SDK 取同时含彩色和深度的帧组为 `13.39 Hz`，另一个窗口走 Task 2 的对齐、有效深度筛选和解码为 `17.47 Hz`。SDK 在本轮记录一次彩色时间戳异常，帧率波动在 SDK 同步帧层已可观测，成因待查。高档能采原尺寸彩色与配对深度，静态采图可用。闭环默认保持 `848×530 @ 30`，高档需复核同步帧间隔后再评估闭环，未验证运动时的定位收益。
 
 <a id="wslg-show"></a>
 
