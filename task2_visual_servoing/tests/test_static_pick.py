@@ -89,8 +89,8 @@ class StaticPickTest(unittest.TestCase):
         for angle in (yaw+90., yaw-90., yaw+180.):
             np.testing.assert_allclose(self.kin.jaw_target(q, top, angle).fixed_normal_xy, jaw.fixed_normal_xy)
         gaps = self.kin.open_jaw_gaps(q, jaw)
-        self.assertAlmostEqual(gaps.fixed_side, 2.13, delta=.03)
-        self.assertAlmostEqual(offset, 1.87, delta=.03)
+        self.assertAlmostEqual(gaps.fixed_side, 2.50, delta=.03)
+        self.assertAlmostEqual(offset, 1.50, delta=.03)
         self.assertAlmostEqual(m.last_grasp_tilt_deg, 15.)
         self.assertGreater(self.kin.open_jaw_gaps(path[1], jaw).fixed_above, 0.)
         for pose in path[1:]:
@@ -136,16 +136,15 @@ class StaticPickTest(unittest.TestCase):
         self.assertEqual(self.machine.state, State.FINAL_GRASP)
 
     def test_dual_camera_xy_guard_aborts_mismatch_and_allows_consistent_grasp(self):
-        # 复现 12-21 19:12 s338 实录：腕部与外置 XY 相差 ~4.88 mm（> 2.5 mm）必须硬 ABORT，
-        # 修正至 <= 2.5 mm（如重标 T_tool_cam 后 ~1.2 mm）正常放行并记录诊断字段。
+        # 双机门卫升级为 5.0 mm 粗异常护栏：> 5.0 mm（如 5.8 mm 严重失配）必须硬 ABORT，
+        # <= 5.0 mm（如 1.2 mm 或 3.2 mm 跨腕角残差）正常放行并记录诊断字段。
         q = np.array([-35.82418, 24.04396, -17.49451, 69.23077, -49.53846])
         z_top = float(self.kin.forward_tcp(q)[2, 3] - self.cfg["state_machine"]["pregrasp_clearance_mm"])
         wrist_top = np.array([322.354, 148.325, z_top])
-        gem_top = np.array([317.634, 147.093, z_top])
         yaw = 70.505
         for name, gem_xy, expect_abort in (
-            ("s338_uncalibrated_4.88mm", gem_top[:2], True),
-            ("s338_calibrated_1.20mm", wrist_top[:2] - np.array([0.61, 1.02]), False),
+            ("gross_mismatch_5.80mm", wrist_top[:2] - np.array([5.50, 1.84]), True),
+            ("within_5mm_guard_1.20mm", wrist_top[:2] - np.array([0.61, 1.02]), False),
         ):
             with self.subTest(case=name):
                 m = runner._pick_machine(self.cfg, self.kin, self.kin.bounds, False,
@@ -165,13 +164,13 @@ class StaticPickTest(unittest.TestCase):
                     self.assertEqual(action.kind, ActionType.ABORT)
                     self.assertEqual(m.state, State.ABORTED)
                     self.assertIn("Dual-camera XY mismatch", action.reason)
-                    self.assertGreater(m.last_dual_camera_xy_diff_mm, 4.5)
+                    self.assertGreater(m.last_dual_camera_xy_diff_mm, 5.0)
                     self.assertIsNotNone(m.last_dual_camera_delta_xy_mm)
                     self.assertIsNotNone(m.last_dual_camera_tool_delta_xy_mm)
                 else:
                     self.assertEqual(action.kind, ActionType.EXECUTE_GRASP)
                     self.assertEqual(m.state, State.FINAL_GRASP)
-                    self.assertLessEqual(m.last_dual_camera_xy_diff_mm, 2.5)
+                    self.assertLessEqual(m.last_dual_camera_xy_diff_mm, 5.0)
                     self.assertAlmostEqual(m.last_dual_camera_xy_diff_mm, np.hypot(0.61, 1.02), places=2)
 
     def test_dual_camera_xy_metrics_logged_in_pick_decision_and_pick_plunge(self):
@@ -235,7 +234,11 @@ class StaticPickTest(unittest.TestCase):
                     if action.jaw_target is not None:
                         expected_xy = expected_xy + action.jaw_offset_mm * action.jaw_target.fixed_normal_xy
                     np.testing.assert_allclose(action.target_xy_mm, expected_xy)
-                    self.assertAlmostEqual(self.kin.forward_tcp(action.q_deg)[2, 3], 22., delta=.1)
+                    self.assertAlmostEqual(
+                        self.kin.forward_tcp(action.q_deg)[2, 3],
+                        40. - self.cfg["state_machine"]["grasp_depth_mm"],
+                        delta=.1,
+                    )
                 else:
                     self.assertEqual(action.kind, ActionType.STREAM_JOINTS)
                     self.assertEqual(machine.settle_blocker, "pregrasp_z")
@@ -250,7 +253,7 @@ class StaticPickTest(unittest.TestCase):
             z_top = float(self.kin.forward_tcp(q)[2, 3] - self.cfg["state_machine"]["pregrasp_clearance_mm"])
             cube = np.r_[xy, z_top]
             tilt = np.rad2deg(self.kin.tilt_and_jacobian(q)[0])
-            self.assertTrue(20. <= tilt < 22.0)
+            self.assertTrue(20. <= tilt < 22.5)
             with self.subTest(tilt=tilt):
                 m = runner._pick_machine(self.cfg, self.kin, self.kin.bounds, False,
                                          table_z_mm=cube[2]-40., pick_only=True)
@@ -265,7 +268,11 @@ class StaticPickTest(unittest.TestCase):
                         self.assertEqual(action.kind, ActionType.STREAM_JOINTS)
                 self.assertEqual(action.kind, ActionType.EXECUTE_GRASP)
                 self.assertIn(m.last_grasp_tilt_deg, (10., 15.))
-                self.assertAlmostEqual(self.kin.forward_tcp(action.q_deg)[2, 3], cube[2]-18., delta=.1)
+                self.assertAlmostEqual(
+                    self.kin.forward_tcp(action.q_deg)[2, 3],
+                    cube[2] - self.cfg["state_machine"]["grasp_depth_mm"],
+                    delta=.1,
+                )
                 self.assertIsNotNone(action.lift_deg)
 
     def test_static_tilt_minimum_is_validated_separately_from_kinematic_tolerance(self):
@@ -341,3 +348,171 @@ class StaticPickTest(unittest.TestCase):
         self.assertFalse(runner._pick_machine(self.cfg, self.kin, self.kin.bounds, False).static_descent)
         self.cfg["state_machine"].pop("static_after_hover")
         self.assertFalse(runner._pick_machine(self.cfg, self.kin, self.kin.bounds, False, table_z_mm=0.).static_descent)
+
+    def test_run_pick_zero_fk_fixed_jaw_startup_hover_and_pre_grasp_guards(self):
+        from ..perception.wrist_tracker import FixedJawCheckResult
+
+        dummy_bgr = np.zeros((*self.cfg["image_size"][::-1], 3), dtype=np.uint8)
+        ok_res = FixedJawCheckResult(True, "ok", shift_px=1.2, dx_px=0.5, dy_px=-1.1, top_v_px=480.0, scanlines=10)
+        shift_res = FixedJawCheckResult(False, "shift_exceeded", shift_px=6.4, dx_px=6.0, dy_px=2.2,
+                                        top_v_px=483.0, scanlines=10)
+        merged_res = FixedJawCheckResult(False, "merged_or_clipped", max_shift_px=4.0)
+
+        def run_case(jaw_seq, states_actions):
+            m = runner._pick_machine(self.cfg, self.kin, self.kin.bounds, False, table_z_mm=0., pick_only=True)
+            arm, gemini, wrist, rows = Mock(), Mock(), Mock(), []
+            arm.motor_snapshot.return_value = (np.r_[self.pre, 45.], {})
+            arm.open_gripper_percent.return_value = 45.
+            gemini.get_latest_cube.return_value = replace(self.ext, timestamp_s=1.0)
+            gemini.get_capture_timestamp_s.return_value = 1.0
+            wrist.read_latest.return_value = SimpleNamespace(timestamp_s=1.0, seq=1, bgr=dummy_bgr)
+            live = SimpleNamespace(arm=arm, bounds=self.kin.bounds, poll=lambda: False, pick_table_z_mm=0.,
+                                   args=runner._arguments(["--pick-only"]), motion_log=rows.append)
+            it = iter(states_actions)
+
+            def fake_step(*_args):
+                st, act = next(it)
+                m.state = st
+                return act
+
+            jaw_it = iter(jaw_seq)
+            with (patch.object(runner, "time", SimpleNamespace(monotonic=lambda: 1., sleep=lambda _: None)),
+                  patch.object(runner, "_pick_machine", return_value=m),
+                  patch.object(m, "step", side_effect=fake_step),
+                  patch.object(m, "complete_action"),
+                  patch.object(WristBlueTracker, "check_fixed_jaw_mount", side_effect=lambda _bgr: next(jaw_it)),
+                  patch.object(arm, "move_smooth_to", side_effect=runner.MotionCanceled("plunge_reached")) as move,
+                  redirect_stdout(io.StringIO())):
+                try:
+                    runner._run_pick(self.cfg, self.kin, live, gemini, wrist, yolo_gate=False, check_fixed_jaw=True)
+                except RuntimeError as err:
+                    return err, move, rows
+            return None, move, rows
+
+        grasp_action = StateAction(
+            ActionType.EXECUTE_GRASP, self.pre, self.hover, fine=True,
+            target_xy_mm=self.point[:2].copy(),
+        )
+        done_action = StateAction(ActionType.DONE)
+
+        # 1) 启动即超限：未动机械臂直接硬中止。
+        err, move, rows = run_case([shift_res], [(State.IBVS_DESCENT, grasp_action)])
+        self.assertIsNotNone(err)
+        self.assertIn("startup", str(err))
+        move.assert_not_called()
+        self.assertEqual([r["stage"] for r in rows if r["event"] == "pick_fixed_jaw_check"], ["startup"])
+        json.dumps(rows, allow_nan=False)
+
+        # 2) 启动通过 + 预抓前通过：正常进入下探并记录两次事件。
+        err, move, rows = run_case([ok_res, ok_res], [(State.FINAL_GRASP, grasp_action), (State.DONE, done_action)])
+        self.assertIsNone(err)
+        self.assertEqual(move.call_count, 1)
+        jaw_rows = [r for r in rows if r["event"] == "pick_fixed_jaw_check"]
+        self.assertEqual([(r["stage"], r["passed"]) for r in jaw_rows], [("startup", True), ("pre_grasp", True)])
+
+        # 3) 启动通过 + 近距预抓蓝块粘连固定指：沿用本轮已验证的启动自检不误中止，并记录放行标记。
+        err, move, rows = run_case(
+            [ok_res, merged_res, merged_res],
+            [(State.FINAL_GRASP, grasp_action), (State.DONE, done_action)],
+        )
+        self.assertIsNone(err)
+        self.assertEqual(move.call_count, 1)
+        pre_row = [r for r in rows if r["event"] == "pick_fixed_jaw_check" and r["stage"] == "pre_grasp"][-1]
+        self.assertTrue(pre_row.get("deferred_to_verified_startup"))
+
+        # 4) 启动通过但中途支架撞偏（预抓前 shift_exceeded）：必须在 move_smooth_to 之前硬中止。
+        err, move, rows = run_case([ok_res, shift_res], [(State.FINAL_GRASP, grasp_action)])
+        self.assertIsNotNone(err)
+        self.assertIn("before plunge", str(err))
+        move.assert_not_called()
+
+        # 5) 启动粘连延后 + 从未通过悬停复核 + 预抓前仍粘连：必须硬中止（禁止未经任何 2D 验证即下探）。
+        startup_tries = int(self.cfg["wrist_tracker"]["fixed_jaw_check"]["startup_frames"])
+        err, move, rows = run_case(
+            [merged_res] * (startup_tries + 2),
+            [(State.FINAL_GRASP, grasp_action)],
+        )
+        self.assertIsNotNone(err)
+        self.assertIn("merged_or_clipped", str(err))
+        move.assert_not_called()
+
+        # 6) 启动粘连延后 -> 悬停期 IBVS_TRACK 复核通过 -> 预抓前即使近距粘连也允许安全下探。
+        err, move, rows = run_case(
+            [merged_res] * startup_tries + [ok_res, merged_res, merged_res],
+            [(State.IBVS_TRACK, StateAction(ActionType.HOLD)),
+             (State.FINAL_GRASP, grasp_action),
+             (State.DONE, done_action)],
+        )
+        self.assertIsNone(err)
+        self.assertEqual(move.call_count, 1)
+        stages = [r["stage"] for r in rows if r["event"] == "pick_fixed_jaw_check"]
+        self.assertIn("hover", stages)
+        self.assertIn("pre_grasp", stages)
+
+        # 7) 启动出现 invalid_frame 或 jaw_not_found 必须立即中止，严禁被后续 ok 帧覆盖。
+        for bad_status in ("invalid_frame", "jaw_not_found"):
+            with self.subTest(bad_status=bad_status):
+                bad_res = FixedJawCheckResult(False, bad_status, max_shift_px=4.0)
+                err, move, rows = run_case(
+                    [bad_res, ok_res, ok_res],
+                    [(State.FINAL_GRASP, grasp_action), (State.DONE, done_action)],
+                )
+                self.assertIsNotNone(err)
+                self.assertIn(bad_status, str(err))
+                move.assert_not_called()
+                self.assertEqual(len([r for r in rows if r["event"] == "pick_fixed_jaw_check"]), 1)
+
+        # 8) 过期帧（timestamp_s 超龄）及重试等待后超龄帧均不得用于启动或预抓前固定指自检。
+        for stale_stage in ("startup", "pre_grasp", "pre_grasp_after_retry"):
+            with self.subTest(stale_stage=stale_stage):
+                m = runner._pick_machine(self.cfg, self.kin, self.kin.bounds, False, table_z_mm=0., pick_only=True)
+                arm, gemini, wrist, rows = Mock(), Mock(), Mock(), []
+                arm.motor_snapshot.return_value = (np.r_[self.pre, 45.], {})
+                arm.open_gripper_percent.return_value = 45.
+                gemini.get_latest_cube.return_value = replace(self.ext, timestamp_s=10.0)
+                gemini.get_capture_timestamp_s.return_value = 10.0
+                live = SimpleNamespace(arm=arm, bounds=self.kin.bounds, poll=lambda: False, pick_table_z_mm=0.,
+                                       args=runner._arguments(["--pick-only"]), motion_log=rows.append)
+                if stale_stage == "startup":
+                    wrist.read_latest.return_value = SimpleNamespace(timestamp_s=1.0, seq=1, bgr=dummy_bgr)
+                    clock_now = SimpleNamespace(monotonic=lambda: 10.0, sleep=lambda _: None)
+                    jaw_mock = ok_res
+                elif stale_stage == "pre_grasp":
+                    # 启动帧新鲜通过，随后时间推进 2 s 且读帧超时，缓存帧已过时 -> 预抓前必须报 stale_frame。
+                    times = iter([10.0, 10.0, 10.0, 12.0, 12.0, 12.0, 12.0, 12.0, 12.0, 12.0])
+                    clock_now = SimpleNamespace(monotonic=lambda: next(times, 12.0), sleep=lambda _: None)
+                    frames = iter([SimpleNamespace(timestamp_s=10.0, seq=1, bgr=dummy_bgr)])
+                    def read_frame(_timeout=0.0):
+                        try:
+                            return next(frames)
+                        except StopIteration:
+                            raise TimeoutError()
+                    wrist.read_latest.side_effect = read_frame
+                    jaw_mock = ok_res
+                else:
+                    # 启动通过，预抓粘连触发重试期间时钟越过 wrist_max_age_s 且无新帧 -> 不得凭旧粘连帧放行下探。
+                    state_t = {"now": 10.0, "reads": 0}
+                    clock_now = SimpleNamespace(monotonic=lambda: state_t["now"], sleep=lambda _: None)
+                    def read_retry(_timeout=0.0):
+                        state_t["reads"] += 1
+                        if state_t["reads"] == 1:
+                            return SimpleNamespace(timestamp_s=10.0, seq=1, bgr=dummy_bgr)
+                        if state_t["reads"] == 2:
+                            return SimpleNamespace(timestamp_s=10.0, seq=2, bgr=dummy_bgr)
+                        state_t["now"] = 11.0  # 重试等待超时并令原粘连帧过期
+                        raise TimeoutError()
+                    wrist.read_latest.side_effect = read_retry
+                    seq_res = iter([ok_res, merged_res])
+                    jaw_mock = lambda _bgr: next(seq_res)
+
+                jaw_kw = {"side_effect": jaw_mock} if callable(jaw_mock) else {"return_value": jaw_mock}
+                with (patch.object(runner, "time", clock_now),
+                      patch.object(runner, "_pick_machine", return_value=m),
+                      patch.object(m, "step", return_value=grasp_action),
+                      patch.object(m, "complete_action"),
+                      patch.object(WristBlueTracker, "check_fixed_jaw_mount", **jaw_kw),
+                      patch.object(arm, "move_smooth_to") as move_stale,
+                      redirect_stdout(io.StringIO()),
+                      self.assertRaisesRegex(RuntimeError, "stale_frame")):
+                    runner._run_pick(self.cfg, self.kin, live, gemini, wrist, yolo_gate=False, check_fixed_jaw=True)
+                move_stale.assert_not_called()

@@ -1048,6 +1048,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_sources(p_sol)
     p_sol.add_argument("--tilt-mode", choices=tuple(TILT_MODES), default="elbow_wrist", help="关节轴倾角模式（默认 elbow_wrist 4DoF）")
     p_sol.add_argument("--tilt-prior-sigma-deg", type=float, default=5.0, help="关节轴倾角高斯先验标准差（deg）")
+    p_sol.add_argument("--p1-weight", type=float, default=3.0, help="P1-1 ArUco 重投影残差权重（默认 3.0）")
     p_sol.add_argument("--cube-weight", type=float, default=DEFAULT_CUBE_WEIGHT, help="静止蓝块 XY 残差权重（默认 14.0）")
     p_sol.add_argument("--relinearize-iters", type=int, default=1, help="外迭代重提蓝块射线次数（默认 1）")
     p_sol.add_argument("--out", type=Path, required=True, help="solution.json 输出路径")
@@ -1075,6 +1076,7 @@ def main(argv: list[str] | None = None) -> int:
             cfg, boards, p1, cubes,
             tilt_mode=args.tilt_mode,
             tilt_prior_sigma_deg=args.tilt_prior_sigma_deg,
+            p1_weight=args.p1_weight,
             cube_weight=args.cube_weight,
             relinearize_iters=args.relinearize_iters,
         )

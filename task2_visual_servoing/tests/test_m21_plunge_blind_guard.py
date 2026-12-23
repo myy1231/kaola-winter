@@ -280,7 +280,10 @@ class PlungeBlindGuardTest(unittest.TestCase):
                 def move(goal, opening, bounds, *, label, **kwargs):
                     moves.append(label)
                     if label == "M2.1 plunge":
-                        bus.position.update(EncoderBus(action.q_deg).position)
+                        # 模拟真实量化器：不写入超出 bounds 的越界 tick（如 90.0° 上取整为 90.022°）。
+                        landed = np.clip(action.q_deg, live.bounds[0] + bus.degrees_per_tick,
+                                         live.bounds[1] - bus.degrees_per_tick)
+                        bus.position.update(EncoderBus(landed).position)
                     else:
                         self.assertTrue(kwargs["preserve_gripper_goal"])
                         q = arm.motor_snapshot()[0][:5]

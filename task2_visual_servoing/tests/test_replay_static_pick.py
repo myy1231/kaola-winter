@@ -145,17 +145,17 @@ class ReplayPickTest(unittest.TestCase):
         self.assertEqual(read.call_count, len(rows))
         self.assertEqual(data["actions"]["EXECUTE_GRASP"], 1)
         self.assertLess(data["first"]["sample_id"], rows[-1]["sample_id"])
-        # 同一腕图，锚点有效而末段 Gemini 偏移 4 mm，必须由生产门卫中止。
+        # 同一腕图，锚点有效而末段 Gemini 偏移 6 mm（超 5.0 mm 门限），必须由生产门卫中止。
         anchor.update(tracking_top_z_mm=40., read_end_s=.002, gemini_s=0., gemini_mm=top.tolist(),
                       gemini_yaw_deg=0., gemini_shift_margin_mm=1., confidence=.95)
         for row in rows:
-            row.update(gemini_mm=(top + [4., 0., 0.]).tolist(), gemini_s=row["receive_s"],
+            row.update(gemini_mm=(top + [6., 0., 0.]).tolist(), gemini_s=row["receive_s"],
                        gemini_yaw_deg=0., gemini_shift_margin_mm=1., confidence=.95)
         with patch.object(wrist.cv2, "imread", return_value=image):
             dual = wrist.replay_segment(cfg, kin, False, self.path.parent, [anchor], rows, True,
                                         dual_camera=True)
         self.assertEqual(dual["first"]["action"], "ABORT")
-        self.assertGreater(dual["first"]["dual_camera_xy_diff_mm"], 2.5)
+        self.assertGreater(dual["first"]["dual_camera_xy_diff_mm"], 5.0)
         self.assertIn("Dual-camera XY mismatch", dual["first"]["reason"])
         rows[0]["joint_s"] = anchor["joint_s"]
         with patch.object(wrist.cv2, "imread", return_value=image), self.assertRaisesRegex(ValueError, "clock"):

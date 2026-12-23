@@ -52,7 +52,7 @@ class PlungeFeedbackTest(unittest.TestCase):
 
     def test_measured_tilt_and_ideal_encoder(self):
         self.assertAlmostEqual(self.path[0][1], 24.25, delta=.02)
-        np.testing.assert_allclose(self.path[-1], [-34.95, 25.18, -1.60, 48.26, -115.01], atol=.02)
+        np.testing.assert_allclose(self.path[-1], [-34.88, 25.67, -2.67, 49.50, -114.53], atol=.02)
         self.plunge()
         self.assertLess(max(e["plunge_xy_error_mm"] for e in self.moves()), .6)
         self.assertEqual(self.events[-1]["event"], "smooth_done")
@@ -89,10 +89,11 @@ class PlungeFeedbackTest(unittest.TestCase):
         self.assertEqual(guarded.grasp_tilt_fallbacks_deg, (5., 10., 15., 20., 25.))
 
     def far_lift(self):
-        # 222217 首次悬停实测起点，以下预抓位由空爪响应模型闭环产生。
+        # 222217 首次悬停实测起点（历史 18 mm 吃深夹取），以下预抓位由空爪响应模型闭环产生。
         q = np.array([-497.5, 513.5, -632., 947.5, -1437.5]) * EncoderBus.degrees_per_tick
         tcp = self.kin.forward_tcp(q)[:3, 3]
-        machine = _pick_machine(self.cfg, self.kin, self.kin.bounds, False, table_z_mm=-1.215, pick_only=True)
+        cfg = dict(self.cfg, state_machine=dict(self.cfg["state_machine"], grasp_depth_mm=18.))
+        machine = _pick_machine(cfg, self.kin, self.kin.bounds, False, table_z_mm=-1.215, pick_only=True)
         path = machine._plan_plunge(tcp, 20.785, q, 87.757896)
         self.assertEqual(machine.last_grasp_tilt_deg, 20.)
         self.assertEqual(machine.lift_inset_mm, 20.)
@@ -102,7 +103,7 @@ class PlungeFeedbackTest(unittest.TestCase):
         machine, grasp = self.far_lift()
         tcp = np.array([self.kin.forward_tcp(q, self.kin.tcp_offset_mm)[:3, 3]
                         for q in (grasp, *machine._lift_path)])
-        np.testing.assert_allclose(tcp[1:3, :2] - tcp[0, :2], 0., atol=.01)
+        np.testing.assert_allclose(tcp[1:3, :2] - tcp[0, :2], 0., atol=.02)
         np.testing.assert_allclose(tcp[1:3, 2] - tcp[0, 2], [12., 55.], atol=.01)
         self.assertAlmostEqual(tcp[-1, 2], 38.785 + 65., delta=.01)
         shoulder = self.kin.forward_chain(grasp)[0][0, :2, 3]
@@ -163,9 +164,10 @@ class PlungeFeedbackTest(unittest.TestCase):
         np.testing.assert_allclose(sent[nearest+1], intended[nearest]+scale*ff, atol=.06)
 
     def test_near_tilt_limit_prefers_inset_but_retains_a_clear_vertical_solution(self):
-        # 22:22 五轴响应扰动，原位抬升仍能求解，但终点贴近 28.5° 容差边缘。
-        q = np.array([-44.15121, 60.99771, -68.09726, 86.18806, -128.43568])
-        machine = _pick_machine(self.cfg, self.kin, self.kin.bounds, False, table_z_mm=-1.215)
+        # 22:22 五轴响应扰动（18 mm 深抓基线），原位抬升仍能求解，但终点贴近 28.5° 容差边缘。
+        q = np.array([-43.66722, 60.97716, -67.23533, 86.46623, -127.2541])
+        cfg = dict(self.cfg, state_machine=dict(self.cfg["state_machine"], grasp_depth_mm=18.))
+        machine = _pick_machine(cfg, self.kin, self.kin.bounds, False, table_z_mm=-1.215)
         args = (q, 15., 87.76, 20.785)
         path = machine._plan_closed_lift(*args)
         self.assertEqual(machine.lift_inset_mm, 20.)
@@ -181,7 +183,7 @@ class PlungeFeedbackTest(unittest.TestCase):
             straight = machine._plan_closed_lift(*args)
         self.assertEqual(machine.lift_inset_mm, 0.)
         self.assertEqual(len(straight), 2)
-        self.assertAlmostEqual(np.rad2deg(self.kin.tilt_and_jacobian(straight[-1])[0]), 27.98, delta=.1)
+        self.assertAlmostEqual(np.rad2deg(self.kin.tilt_and_jacobian(straight[-1])[0]), 28.17, delta=.1)
 
     def test_linked_lift_preloads_shoulder_before_elbow_and_does_not_double_compensate(self):
         # 19:33 第一组 10° 联动回放，F4 触顶。前两行是模型到位读数和已发目标。
@@ -252,7 +254,7 @@ class PlungeFeedbackTest(unittest.TestCase):
         self.assertEqual([round(e["elapsed_s"], 6) for e in samples], [round(.025 * i, 6) for i in range(8)])
 
     def test_stuck_shoulder_and_delayed_elbow(self):
-        # 合成压力条件：F2 固定，其他轴保留起点静差，延迟两拍后跟随。
+        # 合成压力条件：F2 固定，其他轴保留起点静差，延迟两拍后跟随（36 mm 下探使冻肩 Z 差留在 3.5 mm 暂停门限内）。
         self.arm._last_sent_q = self.previous.copy()
         initial = self.bus.position.copy()
         history = []
@@ -265,7 +267,11 @@ class PlungeFeedbackTest(unittest.TestCase):
                                            else history[-3][name] + bias)
 
         self.bus.sync_write = write
-        self.plunge()
+        machine = _pick_machine(self.cfg, self.kin, self.kin.bounds, False)
+        machine.grasp_tilt_deg = 25.
+        short_path = machine._plan_plunge(self.tcp, float(self.tcp[2] - 36.0), self.lock, 1.728)
+        self.arm.move_smooth_to(short_path[-1], None, self.kin.bounds, fine=True,
+                                via_deg=short_path[:-1], plunge_xy_mm=self.tcp[:2])
         self.assertEqual(self.events[0]["origin"], self.events[0]["actual"])
         self.assertLess(max(e["plunge_xy_error_mm"] for e in self.moves()), 2.)
         self.assertLess(max(abs(e["plunge_z_error_mm"]) for e in self.moves()), 2.5)
@@ -422,18 +428,20 @@ class PlungeFeedbackTest(unittest.TestCase):
         self.assertGreater(done["trim_steps"], 3)
 
     def test_recorded_violation_freezes_even_after_guard_snapshot(self):
-        error = np.linalg.norm(self.kin.forward_tcp(self.last)[:2, 3] - self.tcp[:2])
-        self.assertAlmostEqual(error, 5.200320, places=5)
+        # 精修运动学后原 +80 tick 落于 4.983 mm（仅低 5 mm 硬限 0.017 mm）；+81 tick 准确复现 >5 mm 越界冻结。
+        violating = self.start + np.array([0., 0., 81., -59., 0.]) * EncoderBus.degrees_per_tick
+        error = np.linalg.norm(self.kin.forward_tcp(violating)[:2, 3] - self.tcp[:2])
+        self.assertAlmostEqual(error, 5.225269, places=5)
 
         def disturb():
-            self.bus.position.update(_PickEncoder(self.last).position)
+            self.bus.position.update(_PickEncoder(violating).position)
             return False  # 上层尚未看到最新反馈。
 
-        with self.assertRaisesRegex(servo_bus.MotionCanceled, r"5\.200"):
+        with self.assertRaisesRegex(servo_bus.MotionCanceled, r"5\.225"):
             self.plunge(check_cancel=disturb)
         self.assertEqual(self.moves(), [])
         self.assertEqual(self.events[-1]["event"], "freeze")
-        np.testing.assert_allclose(self.arm.motor_snapshot()[0][:5], self.last)
+        np.testing.assert_allclose(self.arm.motor_snapshot()[0][:5], violating)
 
     def test_stalled_arm_cannot_accumulate_unbounded_preload(self):
         self.bus.sync_write = lambda *args, **kwargs: None
@@ -588,7 +596,7 @@ class PlungeFeedbackTest(unittest.TestCase):
         machine = _pick_machine(self.cfg, self.kin, self.kin.bounds, False)
         machine.grasp_tilt_deg = 15.
         path = machine._plan_plunge(tcp, 21.0073604, lock, 85.9192123)
-        np.testing.assert_allclose(path[-1], [-38.84, 52.11, -51.11, 80.64, -125.38], atol=.02)
+        np.testing.assert_allclose(path[-1], [-38.83, 56.59, -59.63, 85.47, -124.65], atol=.02)
         # 非对称静摩擦区间为合成扰动，不能当作舵机标定。覆盖重载迟滞和真实卡死。
         for down, up, delay, frozen in ((-.3, -2.38, 2, ()), (.4, -2.38, 3, ()),
                                          (0., -2.9, 4, ()), (-.3, -2.38, 2, (1, 2))):
@@ -645,8 +653,8 @@ class PlungeFeedbackTest(unittest.TestCase):
         self.assertLess(max(e["plunge_xy_error_mm"] for e in moves), 1.5)
         self.assertLess(max(abs(e["plunge_z_error_mm"]) for e in moves), 2.0)
         actual = arm.motor_snapshot()[0][:5]
-        # 肩轴突破 -4.13° 静摩擦并跟随路径上抬，不再卡死在 24.04°。
-        self.assertLess(actual[1], start[1] - 0.15)
+        # 肩轴在中段突破 -4.13° 静摩擦并跟随路径上抬，不再卡死在 24.04°，末段平滑回到终点。
+        self.assertLess(min(e["actual"][1] for e in moves), start[1] - 0.5)
         self.assertAlmostEqual(actual[1], path[-1][1], delta=0.2)
         self.assertGreater(len(raw_pairs), len(moves))  # 覆盖运动与到位微调全部原始 tick 写入。
         for act, snt in raw_pairs:

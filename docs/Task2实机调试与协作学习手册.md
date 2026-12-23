@@ -4,6 +4,8 @@
 > **编写原则**：与即将开展的真机调试、参数微调、异常排障强相关的内容**结合当前代码逐层讲透**；纯数学推导和外围理论**只讲工程直觉并附优质外部链接**。  
 > **适用代码基线**：独立目录 [task2_visual_servoing/](../task2_visual_servoing/)（不改动 Task 1 的 `src/` 与 `config/local.json`）及 2026-12-11 重固机位封板标定 [gemini305_calibration.json](../task2_visual_servoing/config/gemini305_calibration.json)。
 >
+> **12 月 23 日晚 [零 FK 固定指自检、去高斯重标与 M2.2 转运预紧保压](#zero-fk-fixed-jaw-check)**　M2.1 启动及预抓前新增零 FK 固定指像素自检（`≤ 4.0 px`，直接监控腕部相机支架是否松动，与运动学/Gemini 解耦），双视角门限放宽至 `5.0 mm` 粗异常护栏；移除窄 `F5=-80°` 高斯补丁并完成全腕角多源运动学重标（晚间 11 组盲测中位 `1.69 mm` / 最大 `2.82 mm`）；修复 `221348` M2.2 初始 `HOLD` 卸预紧导致的转运起升净空死锁（保预紧 + 冷启动前置向上前馈 + 受硬物理底线约束的向上恢复）。离线 446/446 单测与两轮 Codex QA 闭环全过，待受监护复测。
+>
 > **12 月 23 日 [M2.1 默认按夹取成功抬升](#m21-assume-grasp)**　闭爪目标发出后驻留并回读，`mode=assumed` 表示按成功继续。现场观察是否抓到，转入 M2.2 仍核验持物。
 >
 > **12 月 23 日 [转运前静止校准](#m22-fixed-green)**　五轴原位保持，夹爪维持夹持。8 帧窗口内至少 5 帧蓝块拟合一致才转运，10 s 内未通过会报告校准超时。
@@ -66,6 +68,7 @@
 ## 目录
 
 - [第 0 章：全局地图与四步渐进式真机开跑](#第-0-章全局地图与四步渐进式真机开跑)
+  - [零 FK 固定指自检、5 mm 粗异常门卫与 M2.2 转运预紧复测](#zero-fk-fixed-jaw-check)
   - [全开确认、水平让位与直接抬升](#soft-direct-lift)
   - [M2.2 +8 mm 漏斗 PBVS 与两步柔顺 SOFT_PLACE 复测](#m22-pbvs-soft-place)
   - [M2.2 静止校准、固定绿块与等待原因](#m22-fixed-green)
@@ -98,6 +101,21 @@
 ---
 
 ## 第 0 章：全局地图与四步渐进式真机开跑
+
+<a id="zero-fk-fixed-jaw-check"></a>
+
+### 零 FK 固定指自检、5 mm 粗异常门卫与 M2.2 转运预紧复测
+
+- **改了什么**（完整根因与标定对比见[规划文档](Task2视觉伺服与深度感知规划.md#dual-cam-zero-fk-221348)）：
+  1. **零 FK 固定指像素自检（`≤ 4.0 px`）**：M2.1 启动与进入 `FINAL_GRASP` 下探前，直接在腕部原图测量固定指顶边与左缘像素位移（不依赖编码器 FK 或外置相机），真正捕捉腕部相机支架松动；双相机 XY 门卫同步放宽至 `5.0 mm` 粗异常护栏（仅拦截严重误分割或外置大移位），不再因 `F5≈-120°` 跨姿残差频繁误停。
+  2. **去局部高斯补丁 + 全腕角重标运动学**：移除 `F5=-80°` 窄高斯 `local_pan_correction` 并联合 25 组蓝块/棋盘/P1-1 重标（`p1=6.5, cube=24.0`），晚间 11 组全盲实录双机差中位 `1.69 mm`（最大 `2.82 mm`）。
+  3. **M2.2 转运起升保预紧与防死锁**：`M2.1 lift → M2.2 LOCK_GREEN_TARGET` 初始 `HOLD` 先校验 5 轴 `Torque_Enable==1`，通过后原样保留抗重力预紧目标而不覆写下垂位；`M2.2 Carried cube transit` 首段起升平滑续接预紧并在冷启动时快速线性建立向上前馈，微压软底线时允许严格高于硬物理底线的单调向上恢复。
+- **受监护复测步骤与判读**：
+  1. 清场、确认急停就绪，先执行 `scripts/task2-so101-save check` 确认裸桌自检与双块识别正常；
+  2. 跑 `scripts/task2-so101-save pick --save-frames`（特别在蓝块 `0°/90°` 即 `F5≈-120°` 摆位复测）：
+     - 启动期应打印 `M2.1 零 FK 固定指自检通过 (shift=x.xx px <= 4 px)`（若报 `shift_exceeded`，优先手检腕部相机支架螺丝，而非调运动学参数）；
+     - 预抓 `Z+25 mm` 处若蓝块与固定指外沿紧贴，允许沿用本轮已通过的启动/悬停自检（日志 `deferred_to_verified_startup=true`），但出现真实 `shift_exceeded / jaw_not_found / stale_frame` 仍会硬中止；
+  3. 跑 `scripts/task2-so101-save full --save-frames`：检查 `motion.jsonl` 中 `stack_initial_hold.preload_preserved=true`，确认 `LOCK_GREEN_TARGET` 不再因初始卸预紧下垂触发 `Arm moved across the initial calibration window`，且 `M2.2 Carried cube transit` 起升顺畅无净空死锁。注意当前正式配置默认关闭 M2.2 深度人手守卫，现场操作员须全程清场监护并在保力矩中止时先托住机械臂/物块再断电。
 
 <a id="soft-direct-lift"></a>
 

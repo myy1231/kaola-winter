@@ -272,6 +272,20 @@ class WristObservation:
 
 
 @dataclass(frozen=True)
+class FixedJawCheckResult:
+    """零 FK 固定指像素自检结果（完全不依赖关节编码器或外置相机）。"""
+
+    passed: bool
+    status: str
+    shift_px: float | None = None
+    dx_px: float | None = None
+    dy_px: float | None = None
+    top_v_px: float | None = None
+    scanlines: int = 0
+    max_shift_px: float = 4.0
+
+
+@dataclass(frozen=True)
 class _WristShape:
     """腕部轮廓的定位结果，尚未写入测速历史。"""
     center: np.ndarray
@@ -314,10 +328,12 @@ class WristBlueTracker:
         self.kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (self.cfg["morph_size_px"],) * 2)
         self.allowed = np.full((self.height, self.width), 255, np.uint8)
         ref_size = self.cfg.get("exclude_image_size", cfg["image_size"])
-        for polygon in self.cfg["exclude_polygons"]:
-            points = np.rint(np.asarray(polygon) * (np.array([self.width, self.height]) / ref_size))
-            cv2.fillPoly(self.allowed, [points.astype(np.int32)], 0)
+        for polygon in self.cfg.get("exclude_polygons") or []:
+            if isinstance(polygon, (list, tuple, np.ndarray)) and len(polygon) >= 3:
+                points = np.rint(np.asarray(polygon, dtype=float) * (np.array([self.width, self.height]) / ref_size))
+                cv2.fillPoly(self.allowed, [points.astype(np.int32)], 0)
         self.exclusion_edge = cv2.dilate(255 - self.allowed, np.ones((3, 3), np.uint8))
+        self._init_fixed_jaw_check(ref_size)
 
         gate_cfg = self.cfg.get("yolo_gate") or {}
         dilate_px = int(gate_cfg.get("dilate_px", 5))
@@ -426,6 +442,120 @@ class WristBlueTracker:
         self.velocity += alpha * (instant - self.velocity)
         self.velocity_status = "valid"
         return float(np.linalg.norm(center[:2] - previous.center_base_mm[:2]) / elapsed_s)
+
+    def _init_fixed_jaw_check(self, exclude_ref_size) -> None:
+        """预计算零 FK 固定指自检搜索掩膜、外沿粘连环及解耦边缘参考。"""
+        jcfg = self.cfg.get("fixed_jaw_check")
+        self._fixed_jaw_enabled = bool(isinstance(jcfg, dict) and jcfg.get("enabled", False))
+        self._fixed_jaw_misconfigured = False
+        self._fixed_jaw_max_shift_px = float(jcfg.get("max_shift_px", 4.0)) if isinstance(jcfg, dict) else 4.0
+        self._fixed_jaw_startup_frames = int(jcfg.get("startup_frames", 5)) if isinstance(jcfg, dict) else 5
+        if not self._fixed_jaw_enabled:
+            return
+        polys = self.cfg.get("exclude_polygons")
+        if not isinstance(polys, list) or not polys or len(polys[0]) < 3:
+            self._fixed_jaw_misconfigured = True
+            return
+        scale_excl = np.array([self.width, self.height], dtype=float) / np.asarray(exclude_ref_size, dtype=float)
+        poly0 = np.rint(np.asarray(self.cfg["exclude_polygons"][0], dtype=float) * scale_excl).astype(np.int32)
+        base_mask = np.zeros((self.height, self.width), dtype=np.uint8)
+        cv2.fillPoly(base_mask, [poly0], 255)
+        ref_size = np.asarray(jcfg["ref_image_size"], dtype=float)
+        sx, sy = self.width / ref_size[0], self.height / ref_size[1]
+        base_area = int(cv2.countNonZero(base_mask))
+        if base_area < max(100, int(round(400.0 * sx * sy))):
+            self._fixed_jaw_misconfigured = True
+            return
+        s_min = min(sx, sy)
+        dilate_px = max(4, int(round(int(jcfg["search_dilate_px"]) * s_min)))
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * dilate_px + 1, 2 * dilate_px + 1))
+        search_mask = cv2.dilate(base_mask, kernel)
+        eroded = cv2.erode(search_mask, np.ones((5, 5), dtype=np.uint8))
+        outer_ring = (search_mask > 0) & (eroded == 0)
+        bottom_margin = max(4, int(round(8.0 * sy)))
+        outer_ring[self.height - bottom_margin:, :] = False
+        self._fixed_jaw_base_mask = base_mask
+        self._fixed_jaw_base_area = int(cv2.countNonZero(base_mask))
+        self._fixed_jaw_search_mask = search_mask
+        self._fixed_jaw_outer_ring = outer_ring
+        self._fixed_jaw_ring_hit_limit = max(6, int(round(15.0 * s_min)))
+        self._fixed_jaw_seed_uv = (
+            int(np.clip(round(float(jcfg["seed_uv"][0]) * sx), 0, self.width - 1)),
+            int(np.clip(round(float(jcfg["seed_uv"][1]) * sy), 0, self.height - 1)),
+        )
+        self._fixed_jaw_ref_top_v = float(jcfg["reference_top_v_px"]) * sy
+        rows = np.rint(np.asarray(jcfg["reference_left_rows"], dtype=float) * sy).astype(int)
+        rows = np.clip(rows, 0, self.height - 1)
+        left_u = np.asarray(jcfg["reference_left_u"], dtype=float) * sx
+        self._fixed_jaw_rows = rows
+        self._fixed_jaw_ref_left_u = left_u
+        # 左缘斜率 du/dv，用于从固定扫描行左缘位移中解耦垂直位移 dy 带来的伪横移。
+        self._fixed_jaw_left_slope = float(np.polyfit(rows.astype(float), left_u, 1)[0])
+        self._fixed_jaw_min_row_width = max(4, int(round(int(jcfg["min_row_width_px"]) * sx)))
+        self._fixed_jaw_min_scanlines = int(jcfg["min_scanlines"])
+        self._fixed_jaw_hsv = jcfg["hsv"]
+        self._fixed_jaw_bottom_touch_y = self.height - max(5, int(round(10.0 * sy)))
+
+    def check_fixed_jaw_mount(self, bgr: np.ndarray | None) -> FixedJawCheckResult:
+        """在腕部原图中做零 FK 固定指位置自检，独立判断 T_tool_cam 是否相对夹爪松动。"""
+        max_shift = self._fixed_jaw_max_shift_px
+        if not self._fixed_jaw_enabled:
+            return FixedJawCheckResult(True, "disabled", max_shift_px=max_shift)
+        if self._fixed_jaw_misconfigured:
+            return FixedJawCheckResult(False, "misconfigured", max_shift_px=max_shift)
+        if bgr is None or not isinstance(bgr, np.ndarray) or bgr.shape != (self.height, self.width, 3):
+            return FixedJawCheckResult(False, "invalid_frame", max_shift_px=max_shift)
+        blue = blue_mask(bgr, self._fixed_jaw_hsv)
+        masked = cv2.bitwise_and(blue, self._fixed_jaw_search_mask)
+        num, labels, stats, _ = cv2.connectedComponentsWithStats(masked)
+        seed_u, seed_v = self._fixed_jaw_seed_uv
+        lbl = int(labels[seed_v, seed_u])
+        if lbl == 0:
+            min_area = max(400, int(round(0.30 * self._fixed_jaw_base_area)))
+            best_area = 0
+            for cid in range(1, num):
+                area = int(stats[cid, cv2.CC_STAT_AREA])
+                bottom = int(stats[cid, cv2.CC_STAT_TOP] + stats[cid, cv2.CC_STAT_HEIGHT])
+                if area >= min_area and bottom >= self._fixed_jaw_bottom_touch_y and area > best_area:
+                    if np.any((labels == cid) & (self._fixed_jaw_base_mask > 0)):
+                        best_area = area
+                        lbl = cid
+        if lbl == 0:
+            return FixedJawCheckResult(False, "jaw_not_found", max_shift_px=max_shift)
+        jaw_mask = labels == lbl
+        if int(np.count_nonzero(jaw_mask & self._fixed_jaw_outer_ring)) >= self._fixed_jaw_ring_hit_limit:
+            return FixedJawCheckResult(False, "merged_or_clipped", max_shift_px=max_shift)
+        row_counts = jaw_mask.sum(axis=1)
+        wide_rows = np.flatnonzero(row_counts >= self._fixed_jaw_min_row_width)
+        if len(wide_rows) == 0:
+            return FixedJawCheckResult(False, "jaw_not_found", max_shift_px=max_shift)
+        top_v = float(wide_rows[0])
+        dy_px = top_v - self._fixed_jaw_ref_top_v
+        min_edge_px = max(6, self._fixed_jaw_min_row_width // 2)
+        dx_samples: list[float] = []
+        for row_y, ref_u in zip(self._fixed_jaw_rows, self._fixed_jaw_ref_left_u, strict=True):
+            xs = np.flatnonzero(jaw_mask[int(row_y)])
+            if len(xs) >= min_edge_px:
+                dx_samples.append(float(xs[0]) - float(ref_u))
+        if len(dx_samples) < self._fixed_jaw_min_scanlines:
+            return FixedJawCheckResult(
+                False, "jaw_not_found", top_v_px=round(top_v, 2),
+                scanlines=len(dx_samples), max_shift_px=max_shift,
+            )
+        dx_obs = float(np.median(dx_samples))
+        dx_px = float(dx_obs + self._fixed_jaw_left_slope * dy_px)
+        shift_px = float(np.hypot(dx_px, dy_px))
+        passed = shift_px <= max_shift
+        return FixedJawCheckResult(
+            passed=passed,
+            status="ok" if passed else "shift_exceeded",
+            shift_px=float(round(shift_px, 2)),
+            dx_px=float(round(dx_px, 2)),
+            dy_px=float(round(dy_px, 2)),
+            top_v_px=float(round(top_v, 2)),
+            scanlines=len(dx_samples),
+            max_shift_px=float(max_shift),
+        )
 
     def close(self) -> None:
         """释放由本跟踪器持有的 YOLO 门控资源。"""

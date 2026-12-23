@@ -43,7 +43,7 @@ from ..perception.cube_model_rgbd import (
 from ..perception.gemini305_rgbd import (
     DetectionFrame, Gemini305Stream, PlaneCheck, build_workspace_roi_mask, color_mask, guarded_shift_mm, measured_table_z_mm,
 )
-from ..perception.wrist_tracker import WristBlueTracker, YoloBlueGate
+from ..perception.wrist_tracker import FixedJawCheckResult, WristBlueTracker, YoloBlueGate
 from .run_m21_ibvs_pick import _annotated_overlay, _preflight_highgui, _save_overlay
 
 
@@ -477,7 +477,8 @@ def _sample_q(history: deque, stamp: float) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305Stream,
-              wrist: WristCameraStream, yolo_gate: YoloBlueGate | None = None) -> M21StateMachine:
+              wrist: WristCameraStream, yolo_gate: YoloBlueGate | None = None, *,
+              check_fixed_jaw: bool | None = None) -> M21StateMachine:
     last_plan_sample = -np.inf
 
     def poll_planning() -> None:
@@ -526,6 +527,14 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
 
     sample_id = 0
     timing = {}
+    last_wrist_frame: tuple[np.ndarray, float, int | None] | None = None
+    fresh_wrist_frame_this_cycle: tuple[np.ndarray, float, int | None] | None = None
+    jaw_cfg = cfg["wrist_tracker"].get("fixed_jaw_check") or {}
+    fixed_jaw_active = (
+        bool(jaw_cfg.get("enabled", False))
+        and (isinstance(WristCameraStream, type) and isinstance(wrist, WristCameraStream)
+             if check_fixed_jaw is None else bool(check_fixed_jaw))
+    )
     frames = getattr(live, "wrist_frames", None)
     external_frames = getattr(live, "gemini_frames", None)
     # 即使不存原图也取同帧的遮挡诊断。兼容仅提供 get_latest_cube 的离线输入。
@@ -543,8 +552,45 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             log({"event": "pick_hover_tolerance", "hover_settle_xy_mm": machine.hover_settle_xy_mm,
                  "settle_xy_mm": settings["settle_xy_mm"]})
 
+    def _fresh_wrist_frame(frame, now: float) -> tuple[np.ndarray, float, int | None] | None:
+        if frame is None:
+            return None
+        bgr = getattr(frame, "bgr", None)
+        ts = getattr(frame, "timestamp_s", None)
+        if (not isinstance(bgr, np.ndarray)
+                or not isinstance(ts, (int, float, np.floating))
+                or not np.isfinite(ts)):
+            return None
+        if not 0. <= now - float(ts) <= settings["wrist_max_age_s"]:
+            return None
+        seq = getattr(frame, "seq", None)
+        return (bgr, float(ts), int(seq) if type(seq) is int else None)
+
+    def _check_fixed_jaw(stage: str, bgr: np.ndarray | None, *,
+                         result=None, deferred_to_verified: bool = False):
+        if result is None:
+            result = tracker.check_fixed_jaw_mount(bgr)
+        if log is not None:
+            log({
+                "event": "pick_fixed_jaw_check",
+                "phase": "M2.1",
+                "stage": stage,
+                "sample_id": sample_id,
+                "passed": bool(result.passed),
+                "status": result.status,
+                "shift_px": result.shift_px,
+                "dx_px": result.dx_px,
+                "dy_px": result.dy_px,
+                "top_v_px": result.top_v_px,
+                "scanlines": int(result.scanlines),
+                "max_shift_px": float(result.max_shift_px),
+                **({"deferred_to_verified_startup": True} if deferred_to_verified else {}),
+            })
+        return result
+
     def observe(timeout: float = .01, *, show: bool = True) -> tuple:
-        nonlocal obs, recovery_source, sample_id, timing
+        nonlocal obs, recovery_source, sample_id, timing, last_wrist_frame, fresh_wrist_frame_this_cycle
+        fresh_wrist_frame_this_cycle = None
         wait_start = perf_counter()
         try:
             frame = wrist.read_latest(timeout)
@@ -554,6 +600,10 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
         before = time.monotonic()
         pose, _ = live.arm.motor_snapshot()
         now = time.monotonic()
+        fresh_entry = _fresh_wrist_frame(frame, now)
+        if fresh_entry is not None:
+            last_wrist_frame = fresh_entry
+            fresh_wrist_frame_this_cycle = fresh_entry
         history.append(((before+now)*.5, pose[:5].copy()))
         sample_id += 1
         stamp = q_image = dq_image = None
@@ -647,6 +697,57 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             }
         return now, pose, qdot, obs, ext
 
+    fixed_jaw_verified = False
+    if fixed_jaw_active and observe_samples is None:
+        startup_tries = int(jaw_cfg.get("startup_frames", 5))
+        startup_res = None
+        for _ in range(startup_tries):
+            live.poll()
+            try:
+                startup_frame = wrist.read_latest(0.25)
+            except TimeoutError:
+                startup_frame = None
+            if startup_frame is None:
+                continue
+            fresh_startup = _fresh_wrist_frame(startup_frame, time.monotonic())
+            if fresh_startup is None:
+                startup_res = _check_fixed_jaw(
+                    "startup", None,
+                    result=FixedJawCheckResult(False, "stale_frame", max_shift_px=float(jaw_cfg.get("max_shift_px", 4.0))),
+                )
+                raise RuntimeError("Zero-FK fixed-jaw mount check failed at startup (stale_frame); check wrist camera stream")
+            last_wrist_frame = fresh_startup
+            startup_res = _check_fixed_jaw("startup", fresh_startup[0])
+            if startup_res.passed:
+                fixed_jaw_verified = True
+                shift_s = "n/a" if startup_res.shift_px is None else f"{startup_res.shift_px:.2f}"
+                dx_s = "n/a" if startup_res.dx_px is None else f"{startup_res.dx_px:+.2f}"
+                dy_s = "n/a" if startup_res.dy_px is None else f"{startup_res.dy_px:+.2f}"
+                print(
+                    f"M2.1 零 FK 固定指自检通过 / Fixed-jaw check OK "
+                    f"(shift={shift_s} px <= {startup_res.max_shift_px:g} px, dx={dx_s}, dy={dy_s})",
+                    flush=True,
+                )
+                break
+            if startup_res.status == "merged_or_clipped":
+                continue
+            # 除近距蓝块/指爪粘连可重试外，其余任何异常（shift_exceeded / jaw_not_found / invalid_frame / misconfigured）立即中止。
+            raise RuntimeError(
+                f"Zero-FK fixed-jaw mount check failed at startup ({startup_res.status}: "
+                f"shift={startup_res.shift_px} px, limit={startup_res.max_shift_px:g} px, "
+                f"dx={startup_res.dx_px}, dy={startup_res.dy_px}); check wrist camera view or bracket"
+            )
+        if startup_res is None or not startup_res.passed:
+            status = "timeout" if startup_res is None else startup_res.status
+            if status == "merged_or_clipped":
+                print("M2.1 零 FK 固定指启动帧粘连/遮挡，延至悬停/预抓前复核 / Fixed-jaw startup merged, deferring",
+                      flush=True)
+            else:
+                raise RuntimeError(
+                    f"Zero-FK fixed-jaw mount check failed at startup ({status}); "
+                    f"check wrist camera view or bracket"
+                )
+
     while True:
         cycle = time.monotonic()
         poll_start = perf_counter()
@@ -654,6 +755,23 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
         poll_ms = (perf_counter()-poll_start)*1000
         previous_stamp = None if obs is None else obs.timestamp_s
         now, pose, qdot, wrist_obs, ext = observe(period * .65)
+        if (fixed_jaw_active and not fixed_jaw_verified and observe_samples is None
+                and machine.state == PickState.IBVS_TRACK and fresh_wrist_frame_this_cycle is not None
+                and 0. <= time.monotonic() - fresh_wrist_frame_this_cycle[1] <= settings["wrist_max_age_s"]):
+            hover_jaw = _check_fixed_jaw("hover", fresh_wrist_frame_this_cycle[0])
+            if hover_jaw.passed:
+                fixed_jaw_verified = True
+                shift_s = "n/a" if hover_jaw.shift_px is None else f"{hover_jaw.shift_px:.2f}"
+                print(
+                    f"M2.1 悬停期零 FK 固定指自检通过 (shift={shift_s} px <= {hover_jaw.max_shift_px:g} px)",
+                    flush=True,
+                )
+            elif hover_jaw.status != "merged_or_clipped":
+                raise RuntimeError(
+                    f"Zero-FK fixed-jaw mount check failed during hover ({hover_jaw.status}: "
+                    f"shift={hover_jaw.shift_px} px, limit={hover_jaw.max_shift_px:g} px, "
+                    f"dx={hover_jaw.dx_px}, dy={hover_jaw.dy_px}); check wrist camera bracket"
+                )
         if log is not None:
             event = "descent" if machine.state == PickState.IBVS_DESCENT else "pick_sample"
             # 记录决策所用的原始观测，包含被时效或置信度门限拒绝的帧。
@@ -868,6 +986,79 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
             history.clear()
             obs = None
         elif action.kind == PickAction.EXECUTE_GRASP:
+            if fixed_jaw_active:
+                now_jaw = time.monotonic()
+                jaw_entry = (
+                    last_wrist_frame
+                    if (last_wrist_frame is not None
+                        and 0. <= now_jaw - last_wrist_frame[1] <= settings["wrist_max_age_s"])
+                    else None
+                )
+                if jaw_entry is None:
+                    try:
+                        jaw_frame = wrist.read_latest(0.12)
+                    except TimeoutError:
+                        jaw_frame = None
+                    jaw_entry = _fresh_wrist_frame(jaw_frame, time.monotonic())
+                    if jaw_entry is not None:
+                        last_wrist_frame = jaw_entry
+                if jaw_entry is None:
+                    pre_jaw = FixedJawCheckResult(
+                        False, "stale_frame", max_shift_px=float(jaw_cfg.get("max_shift_px", 4.0))
+                    )
+                    _check_fixed_jaw("pre_grasp", None, result=pre_jaw)
+                    raise RuntimeError(
+                        "Zero-FK fixed-jaw mount check failed before plunge (stale_frame); "
+                        "check wrist camera stream"
+                    )
+                pre_jaw = tracker.check_fixed_jaw_mount(jaw_entry[0])
+                if pre_jaw.status == "merged_or_clipped":
+                    try:
+                        retry_frame = wrist.read_latest(0.08)
+                    except TimeoutError:
+                        retry_frame = None
+                    retry_entry = _fresh_wrist_frame(retry_frame, time.monotonic())
+                    distinct_retry = False
+                    if retry_entry is not None:
+                        if retry_entry[2] is not None and jaw_entry[2] is not None:
+                            distinct_retry = retry_entry[2] > jaw_entry[2]
+                        else:
+                            distinct_retry = retry_entry[1] > jaw_entry[1]
+                    if distinct_retry:
+                        last_wrist_frame = jaw_entry = retry_entry
+                        pre_jaw = tracker.check_fixed_jaw_mount(jaw_entry[0])
+                # 消费前（含重试等待后）二次核验帧龄，杜绝过期粘连帧借启动通过标记放行下探。
+                if not 0. <= time.monotonic() - jaw_entry[1] <= settings["wrist_max_age_s"]:
+                    stale_jaw = FixedJawCheckResult(
+                        False, "stale_frame", max_shift_px=float(jaw_cfg.get("max_shift_px", 4.0))
+                    )
+                    _check_fixed_jaw("pre_grasp", None, result=stale_jaw)
+                    raise RuntimeError(
+                        "Zero-FK fixed-jaw mount check failed before plunge (stale_frame after retry); "
+                        "check wrist camera stream"
+                    )
+                # 近距 Z+25 mm 预抓位蓝块偶发与固定指外沿粘连：若本轮启动/悬停已通过 2D 自检，放行并记录，
+                # 但只要检测到真实 shift_exceeded / jaw_not_found / invalid_frame / misconfigured 或本轮从未通过，仍硬中止。
+                defer_merged = pre_jaw.status == "merged_or_clipped" and fixed_jaw_verified
+                _check_fixed_jaw("pre_grasp", jaw_entry[0], result=pre_jaw, deferred_to_verified=defer_merged)
+                if pre_jaw.passed:
+                    fixed_jaw_verified = True
+                    shift_s = "n/a" if pre_jaw.shift_px is None else f"{pre_jaw.shift_px:.2f}"
+                    print(
+                        f"M2.1 预抓前零 FK 固定指自检通过 (shift={shift_s} px <= {pre_jaw.max_shift_px:g} px)",
+                        flush=True,
+                    )
+                elif defer_merged:
+                    print(
+                        "M2.1 预抓前固定指与近距蓝块外沿粘连，沿用本轮已通过的启动/悬停零 FK 自检结果",
+                        flush=True,
+                    )
+                else:
+                    raise RuntimeError(
+                        f"Zero-FK fixed-jaw mount check failed before plunge ({pre_jaw.status}: "
+                        f"shift={pre_jaw.shift_px} px, limit={pre_jaw.max_shift_px:g} px, "
+                        f"dx={pre_jaw.dx_px}, dy={pre_jaw.dy_px}); check wrist camera bracket"
+                    )
             # 预抓到位后锁定静止块。两段式先在高空预调角与让位，再恒定俯角垂直直插。
             if action.lift_inset_mm:
                 print(f"M2.1 远伸抬升：先垂直抬离，再向底座收回 {action.lift_inset_mm:g} mm", flush=True)
@@ -1358,6 +1549,7 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                                                     verify_holding and not live.holding_ok()),
                                                 z_dir="up", via_deg=lift_via, step_guard=lift_guard,
                                                 lift_preload=static_descent and bool(lift_via),
+                                                upward_preload_headroom=True,
                                                 preserve_gripper_goal=True)
                     except MotionCanceled as error:
                         machine.last_grasp_q_deg = None
@@ -1558,32 +1750,44 @@ class _StackVision:
 
 
 def _carried_guard(kin: SO101Kinematics, bounds: Bounds, action: StateAction,
-                   floor: float | None = None, *, soft_recovery_margin_mm: float = 0.0):
+                   floor: float | None = None, *, soft_recovery_margin_mm: float = 0.0,
+                   hard_floor_z_mm: float | None = None):
     carried = action.carried
     if floor is None:
         floor = action.floor_z_mm
+    required_floor = float(floor) if hard_floor_z_mm is None else max(float(floor), float(hard_floor_z_mm))
 
     def check(a: np.ndarray, b: np.ndarray) -> None:
         if action.retreat_xy_mm is not None:
             offset = kin.tcp_offset_mm + carried.offset_tool_mm
             kin.check_retreat_channel(a, b, offset, action.retreat_xy_mm)
-        if soft_recovery_margin_mm > 0.0:
+        if soft_recovery_margin_mm > 0.0 or hard_floor_z_mm is not None:
             corners = kin.carried_bottom_corners_mm(carried.offset_tool_mm, carried.rotation_tool_cube)
             tcp_a = kin.forward_tcp(a, kin.tcp_offset_mm)
             min_a = float(np.min(corners @ tcp_a[2, :3] + tcp_a[2, 3]))
-            if floor - soft_recovery_margin_mm <= min_a < floor - 1e-7:
-                # 柔顺下探若实测已微压底线（≤1.5 mm），允许原地保持或向上回抬，禁止进一步下压。
-                kin.check_step_safety(a, b, bounds=bounds, max_step_deg=float(max(abs(b - a))))
-                span = float(np.max(abs(np.asarray(b) - a)))
-                for q in np.linspace(a, b, int(np.ceil(span / 0.5)) + 1):
-                    tcp_q = kin.forward_tcp(q, kin.tcp_offset_mm)
-                    if float(np.min(corners @ tcp_q[2, :3] + tcp_q[2, 3])) < min_a - 0.05:
-                        raise ValueError("Carried cube bottom corner violates clearance")
-                tcp_b = kin.forward_tcp(b, kin.tcp_offset_mm)
-                if float(np.min(corners @ tcp_b[2, :3] + tcp_b[2, 3])) < min_a - 1e-6:
+            if soft_recovery_margin_mm > 0.0:
+                effective_hard = (float(floor) - soft_recovery_margin_mm if hard_floor_z_mm is None
+                                  else max(float(hard_floor_z_mm), float(floor) - soft_recovery_margin_mm))
+                if min_a < effective_hard - 1e-7:
                     raise ValueError("Carried cube bottom corner violates clearance")
-                return
-        kin.check_carried_cube_clearance(a, b, carried.offset_tool_mm, floor, bounds=bounds,
+                if min_a < required_floor - 1e-7:
+                    # 若实测仅微压软底线（且仍严格高于硬物理底线），允许原地保持或向上回抬，禁止继续下压。
+                    kin.check_step_safety(a, b, bounds=bounds, max_step_deg=float(max(abs(b - a))))
+                    span = float(np.max(abs(np.asarray(b) - a)))
+                    if span <= 1e-12:
+                        steps = 0
+                    else:
+                        steps = max(2, int(np.ceil(span / 0.25)))
+                        steps += steps % 2
+                    for q in np.linspace(a, b, steps + 1):
+                        tcp_q = kin.forward_tcp(q, kin.tcp_offset_mm)
+                        if float(np.min(corners @ tcp_q[2, :3] + tcp_q[2, 3])) < max(effective_hard, min_a - 0.05) - 1e-7:
+                            raise ValueError("Carried cube bottom corner violates clearance")
+                    tcp_b = kin.forward_tcp(b, kin.tcp_offset_mm)
+                    if float(np.min(corners @ tcp_b[2, :3] + tcp_b[2, 3])) < max(effective_hard, min_a - 1e-6) - 1e-7:
+                        raise ValueError("Carried cube bottom corner violates clearance")
+                    return
+        kin.check_carried_cube_clearance(a, b, carried.offset_tool_mm, required_floor, bounds=bounds,
                                          max_step_deg=float(max(abs(b-a))),
                                          cube_rotation_tool=carried.rotation_tool_cube)
     return check
@@ -1673,7 +1877,7 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
         if not machine.hand_guard:
             return stream_liveness_guard()
         frame, now, _ = sample(check_holding=False)
-        return frame is None or not machine._clear(now)
+        return frame is None or not machine._clear(now) or normalize_hand_status(frame.hand) != "clear"
 
     def soft_before_write() -> bool:
         return observation_expired()
@@ -1684,7 +1888,8 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
         frame, now, _ = sample(check_holding=not soft_active)
         if not release_started and touchdown:
             if soft_enabled:
-                return frame is None or not machine._clear(now)
+                return frame is None or not machine._clear(now) or (
+                    machine.hand_guard and normalize_hand_status(frame.hand) != "clear")
             return not _touchdown_guard(machine, frame, now, holding_ok=not holding_lost)
         if action.retreat_xy_mm is not None:
             return (holding_lost or frame is None
@@ -1692,8 +1897,10 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
                                                 or machine._hand_active)))
         if frame is None or not machine._clear(now):
             return True
+        if machine.hand_guard and normalize_hand_status(frame.hand) != "clear":
+            return True
         if release_started:
-            return machine.hand_guard and normalize_hand_status(frame.hand) != "clear"
+            return False
         green_missing = machine.locked_green is None and machine.fresh_green(now, frame.green) is None
         return holding_lost or green_missing
 
@@ -1745,18 +1952,33 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
             if len(points) != len(floors):
                 raise ValueError("Each carried waypoint requires a clearance floor")
             # 起升后先确认到位。横移中仅在净空约束改变时再停车，回抬仍按原通道逐段执行。
+            green_top = None if machine.locked_green is None else float(machine.locked_green.top_z_mm)
+            physical_floor = (float(kin.clearance_z_mm) if green_top is None
+                              else max(float(kin.clearance_z_mm), green_top + 0.5))
             start = 0
             for i, (q, floor) in enumerate(zip(points, floors, strict=True)):
                 if transit and 0 < i < len(points) - 1 and floors[i + 1] == floor:
                     continue
                 live.poll()
+                # 首段纯起升续接上一段抗重力预紧并前置建立上行前馈，同时允许微压软底线时单调向上恢复。
+                seg_via = points[start:i]
+                initial_lift = transit and start == 0 and not seg_via
+                seg_hard_floor = (physical_floor if float(floor) >= physical_floor - 1e-6
+                                  else float(kin.clearance_z_mm))
+                seg_guard = _carried_guard(
+                    kin, bounds, action, floor,
+                    soft_recovery_margin_mm=3.0 if transit else 0.0,
+                    hard_floor_z_mm=seg_hard_floor if transit else None,
+                )
                 # 回抬只允许上行。auto 会先核验过补后能否退回目标，避免越过目标后反向微调被拒。
                 arm.move_smooth_to(q, None, bounds, fine=True,
                                    check_cancel=transit_guard if open_loop_transit else guard,
                                    label=f"M2.2 {action.reason}", z_dir="auto",
-                                   via_deg=points[start:i], carried_transit=transit,
+                                   via_deg=seg_via, carried_transit=transit,
+                                   blend_preload=initial_lift,
+                                   upward_preload_headroom=initial_lift,
                                    before_write_cancel=observation_expired,
-                                   step_guard=_carried_guard(kin, bounds, action, floor),
+                                   step_guard=seg_guard,
                                    preserve_gripper_goal=True)
                 start = i + 1
         else:
@@ -1893,16 +2115,33 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
         can_retreat = (not holding_lost) and (not soft_active or release_started)
         machine.complete_action(time.monotonic(), action, False, str(error),
                                 interrupted=can_retreat, released=release_started)
+    except BaseException as error:
+        if torque_reduced:
+            machine._abort(f"Soft-place failed with reduced gripper torque: {error}")
+        raise
     else:
         machine.complete_action(time.monotonic(), action, True)
     finally:
+        restore_error: Exception | None = None
         if torque_reduced and hasattr(arm, "restore_gripper_torque_limit"):
             try:
                 arm.restore_gripper_torque_limit()
-            except Exception:
-                pass
+                torque_reduced = False
+            except Exception as err:
+                restore_error = err
+                machine._abort(f"Failed to restore gripper Torque_Limit after soft-place: {err}")
+                log = getattr(live, "motion_log", None)
+                if log is not None:
+                    try:
+                        log({"event": "stack_torque_restore_error", "phase": "M2.2", "error": repr(err)})
+                    except Exception:
+                        pass
         if open_loop_transit:
             vision.finish_transit()
+        if restore_error is not None:
+            raise RuntimeError(
+                f"Failed to restore gripper Torque_Limit after soft-place abort: {restore_error}"
+            ) from restore_error
 
 
 def _validate_live_hand_guard(cfg: dict, args: argparse.Namespace) -> None:
@@ -2070,7 +2309,13 @@ def _run_stack(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini30
             prev_pose = None
         elif action.kind == ActionType.HOLD:
             if not hold:
-                live.arm.hold_current_pose(live.bounds, preserve_gripper_goal=True)
+                hold_preload = getattr(live.arm, "hold_settled_or_current_pose", None)
+                if initial_lock and callable(hold_preload):
+                    preserved = bool(hold_preload(live.bounds, preserve_gripper_goal=True))
+                    if log is not None:
+                        log({"event": "stack_initial_hold", "phase": "M2.2", "preload_preserved": preserved})
+                else:
+                    live.arm.hold_current_pose(live.bounds, preserve_gripper_goal=True)
                 hold = True
                 if initial_lock:
                     initial_hold_s = time.monotonic()

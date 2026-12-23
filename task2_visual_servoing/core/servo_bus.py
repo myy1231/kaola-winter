@@ -1153,7 +1153,8 @@ class SO101ServoBus:
         低位单肩起身只在 shoulder_lift_start 首写核验通过后接管目标，此前拒绝时不改写原预紧。
         """
         if carried_transit and (not fine or not preserve_gripper_goal or step_guard is None
-                                or gripper_opening is not None or z_dir != "auto" or blend_preload
+                                or gripper_opening is not None or z_dir != "auto"
+                                or (blend_preload and bool(via_deg))
                                 or plunge_xy_mm is not None):
             raise ValueError("Carried transit requires fine, guarded auto motion with closed gripper")
         if lift_preload and (not preserve_gripper_goal or z_dir != "up" or step_guard is None
@@ -1522,6 +1523,17 @@ class SO101ServoBus:
                         u_rel = min(1.0, u / 0.35) if z_dir == "down" else u
                         ff_rel = u_rel ** 3 * (10.0 + u_rel * (-15.0 + 6.0 * u_rel))
                         compensation = (1.0 - ff_rel) * blend_init_ff + ff_rel * ramp_ff
+                        if carried_transit:
+                            # 持物起升若起步缺少上行预紧（如独立 M2.2 启动或取消后恢复），
+                            # 前置线性建立 F2/F3 抗重力前馈，避免 S 曲线前段无力下坠触发净空锁死。
+                            compensation = compensation.copy()
+                            for axis in (1, 2):
+                                up_gap = float(blend_init_ff[axis] - ramp_ff[axis])
+                                if up_gap > _FF_DIRECTION_DEADBAND_DEG:
+                                    lead_steps = max(1, min(total_steps, int(np.ceil(up_gap / max(0.20, 0.65 * margin)))))
+                                    u_up = min(1.0, step_idx / lead_steps)
+                                    fast_ff = float((1.0 - u_up) * blend_init_ff[axis] + u_up * ramp_ff[axis])
+                                    compensation[axis] = min(float(compensation[axis]), fast_ff)
                     else:
                         compensation = ff_scale * ramp_ff
                     if sync_elbow_enabled:
@@ -1888,6 +1900,52 @@ class SO101ServoBus:
         self._restore_acceleration()
         return True
 
+    def hold_settled_or_current_pose(self, bounds: Bounds, *, preserve_gripper_goal: bool = False) -> bool:
+        """静止保持时优先延续上一条已核验的五轴抗重力预紧目标，失败则回退到常规实测保持。
+
+        必须确认前五轴均已开启力矩；任一臂轴失力矩时立即抛出 RuntimeError 禁止带载继续运行。
+        返回 True 表示成功保留原五轴预紧且未覆写为下垂实测位；返回 False 表示已回退执行 hold_current_pose。
+        """
+        try:
+            for motor in JOINTS:
+                if int(self.bus.read("Torque_Enable", motor, normalize=False)) != 1:
+                    raise RuntimeError(
+                        f"Hold detected disabled torque on {motor}; refusing to preserve preload or continue"
+                    )
+        except OSError as comm_error:
+            raise RuntimeError(f"Hold failed to verify arm Torque_Enable: {comm_error}") from comm_error
+        settled = self._last_settled_goal
+        tol_deg = self._last_settled_tol_deg
+        preload_bounds = self._last_settled_preload_bounds
+        if settled is not None:
+            try:
+                pose, ticks = self.motor_snapshot()
+                measured = pose[:5]
+                if (np.isfinite(pose).all()
+                        and self._preload_origin(settled, measured, bounds, goal_tol_deg=tol_deg,
+                                                 preload_bounds=preload_bounds) is not None):
+                    last_sent, _ = settled
+                    self.kin.check_step_safety(measured, last_sent, bounds=bounds, max_step_deg=tol_deg + 1.0)
+                    goal = self.bus.sync_read("Goal_Position", normalize=False)
+                    goal_deg = np.array([self._decode({m: int(goal[m])})[0] for m in JOINTS])
+                    gripper_ok = True
+                    if preserve_gripper_goal:
+                        gripper_ok = (
+                            self._gripper_preload_valid(ticks, raise_on_comm_error=True)
+                            and "gripper" in goal
+                            and (self.cfg["gripper_ticks"]["close_goal_tick"] - 12
+                                 <= int(goal["gripper"]) <= ticks["gripper"])
+                        )
+                    if gripper_ok and np.max(abs(goal_deg - last_sent)) <= 0.2:
+                        self._restore_acceleration()
+                        self._last_sent_q = None
+                        self._last_sent_gripper = None
+                        return True
+            except (ValueError, KeyError, TypeError, OSError):
+                pass
+        self.hold_current_pose(bounds, preserve_gripper_goal=preserve_gripper_goal)
+        return False
+
     def _restore_acceleration(self) -> None:
         """软急停后的下一次正常运动前，把五轴加速度恢复为配置值。"""
         if not self._brake_applied:
@@ -1931,9 +1989,17 @@ class SO101ServoBus:
                              confirmed=self._freeze_confirmed)
 
     def restore_gripper_torque_limit(self) -> None:
-        """恢复夹爪力矩上限为配置 close_torque_limit。"""
+        """恢复夹爪力矩上限为配置 close_torque_limit，支持回读时核验恢复结果。"""
         limit = int(self.cfg["gripper_ticks"]["close_torque_limit"])
         self.bus.write("Torque_Limit", "gripper", limit)
+        try:
+            readback = self.bus.read("Torque_Limit", "gripper", normalize=False)
+        except KeyError:
+            return
+        if int(readback) != limit:
+            raise RuntimeError(
+                f"Gripper Torque_Limit readback mismatch after restore (expected {limit}, got {readback})"
+            )
 
     def prepare_soft_place_gripper(
         self,
@@ -1975,12 +2041,18 @@ class SO101ServoBus:
                              torque_limit=int(torque_limit))
             return {"present_tick": present, "goal_tick": soft_goal, "torque_limit": int(torque_limit)}
         except BaseException as error:
+            restore_err: Exception | None = None
             if torque_written:
                 try:
                     self.restore_gripper_torque_limit()
-                except Exception:
-                    pass
+                except Exception as err:
+                    restore_err = err
             self._freeze_after_error(bounds, error, preserve_gripper_goal=False)
+            if restore_err is not None:
+                raise RuntimeError(
+                    f"Soft-place preload unload aborted ({error}) and failed to restore gripper Torque_Limit: "
+                    f"{restore_err}"
+                ) from error
             raise
 
     def soft_guide_release_gripper(
@@ -2044,11 +2116,17 @@ class SO101ServoBus:
                              end_tick=end_tick, dwell_s=round(float(guide_dwell_s), 3))
             return {"start_tick": start_tick, "target_tick": guide_tick, "end_tick": end_tick}
         except BaseException as error:
+            restore_err: Exception | None = None
             try:
                 self.restore_gripper_torque_limit()
-            except Exception:
-                pass
+            except Exception as err:
+                restore_err = err
             self._freeze_after_error(bounds, error, preserve_gripper_goal=False)
+            if restore_err is not None:
+                raise RuntimeError(
+                    f"Soft-place guide release aborted ({error}) and failed to restore gripper Torque_Limit: "
+                    f"{restore_err}"
+                ) from error
             raise
 
     def close_gripper_and_verify(self, q_hold_deg: np.ndarray, bounds: Bounds, *,

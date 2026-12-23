@@ -126,6 +126,115 @@ def _validate_wrist_yolo_gate(tracker: dict, default_tracker: dict) -> None:
                           else (CONFIG_DIR / weights_path).resolve())
 
 
+def _validate_fixed_jaw_check(tracker: dict, default_tracker: dict) -> None:
+    check = tracker.get("fixed_jaw_check")
+    default_check = default_tracker.get("fixed_jaw_check")
+    if check is None:
+        if default_check is None:
+            return
+        check = json.loads(json.dumps(default_check))
+        tracker["fixed_jaw_check"] = check
+    if not isinstance(check, dict):
+        raise ValueError("Invalid wrist_tracker.fixed_jaw_check")
+    allowed = {
+        "enabled", "ref_image_size", "reference_top_v_px", "reference_left_rows",
+        "reference_left_u", "seed_uv", "min_row_width_px", "search_dilate_px",
+        "max_shift_px", "hsv", "min_scanlines", "startup_frames",
+    }
+    unknown = set(check) - allowed
+    if unknown:
+        raise ValueError(f"Unknown wrist_tracker.fixed_jaw_check keys: {sorted(unknown)}")
+    if isinstance(default_check, dict):
+        for key, value in default_check.items():
+            check.setdefault(key, json.loads(json.dumps(value)))
+    if type(check.get("enabled")) is not bool:
+        raise ValueError("Invalid wrist_tracker.fixed_jaw_check.enabled")
+    ref_size = check.get("ref_image_size")
+    if (not isinstance(ref_size, list) or len(ref_size) != 2
+            or any(type(v) is not int or v <= 0 for v in ref_size)):
+        raise ValueError("Invalid wrist_tracker.fixed_jaw_check.ref_image_size")
+    ref_w, ref_h = float(ref_size[0]), float(ref_size[1])
+    _number(check.get("reference_top_v_px"), "wrist_tracker.fixed_jaw_check.reference_top_v_px", 1.0, ref_h - 1.0)
+    rows = check.get("reference_left_rows")
+    left_u = check.get("reference_left_u")
+    if (not isinstance(rows, list) or not isinstance(left_u, list)
+            or len(rows) < 2 or len(rows) != len(left_u)):
+        raise ValueError("Invalid wrist_tracker.fixed_jaw_check.reference_left_rows/reference_left_u")
+    for idx, (row_v, u_val) in enumerate(zip(rows, left_u, strict=True)):
+        _number(row_v, f"wrist_tracker.fixed_jaw_check.reference_left_rows[{idx}]", 1.0, ref_h - 1.0)
+        _number(u_val, f"wrist_tracker.fixed_jaw_check.reference_left_u[{idx}]", 1.0, ref_w - 1.0)
+    if any(b <= a for a, b in zip(rows, rows[1:])):
+        raise ValueError("wrist_tracker.fixed_jaw_check.reference_left_rows must be strictly increasing")
+    seed_uv = check.get("seed_uv")
+    if not isinstance(seed_uv, list) or len(seed_uv) != 2:
+        raise ValueError("Invalid wrist_tracker.fixed_jaw_check.seed_uv")
+    _number(seed_uv[0], "wrist_tracker.fixed_jaw_check.seed_uv[0]", 0.0, ref_w - 1.0)
+    _number(seed_uv[1], "wrist_tracker.fixed_jaw_check.seed_uv[1]", 0.0, ref_h - 1.0)
+    for name, lo, hi in (
+        ("min_row_width_px", 4, 120),
+        ("search_dilate_px", 8, 80),
+        ("min_scanlines", 2, len(rows)),
+        ("startup_frames", 1, 15),
+    ):
+        val = check.get(name)
+        if type(val) is not int or not lo <= val <= hi:
+            raise ValueError(f"Invalid wrist_tracker.fixed_jaw_check.{name}: {val!r}")
+    _number(check.get("max_shift_px"), "wrist_tracker.fixed_jaw_check.max_shift_px", 1e-6, 30.0)
+    _validate_hsv(check.get("hsv"), "wrist_tracker.fixed_jaw_check.hsv")
+    polys = tracker.get("exclude_polygons")
+    if polys is not None:
+        if not isinstance(polys, list):
+            raise ValueError("Invalid wrist_tracker.exclude_polygons")
+        for poly_idx, poly in enumerate(polys):
+            if not isinstance(poly, list) or len(poly) < 3:
+                raise ValueError(f"Invalid wrist_tracker.exclude_polygons[{poly_idx}]")
+            for pt_idx, pt in enumerate(poly):
+                if not isinstance(pt, list) or len(pt) != 2:
+                    raise ValueError(f"Invalid wrist_tracker.exclude_polygons[{poly_idx}][{pt_idx}]")
+                _number(pt[0], f"wrist_tracker.exclude_polygons[{poly_idx}][{pt_idx}][0]", -1e5, 1e5)
+                _number(pt[1], f"wrist_tracker.exclude_polygons[{poly_idx}][{pt_idx}][1]", -1e5, 1e5)
+    if check["enabled"]:
+        if not isinstance(polys, list) or not polys:
+            raise ValueError(
+                "wrist_tracker.fixed_jaw_check.enabled requires non-empty wrist_tracker.exclude_polygons[0]"
+            )
+        excl_size = tracker.get("exclude_image_size", check["ref_image_size"])
+        if (not isinstance(excl_size, list) or len(excl_size) != 2
+                or any(type(v) is not int or v <= 0 for v in excl_size)):
+            raise ValueError("Invalid wrist_tracker.exclude_image_size")
+        ew, eh = float(excl_size[0]), float(excl_size[1])
+        # Sutherland-Hodgman 裁剪至图像边界 [0, ew]×[0, eh] 并按鞋带公式检查非退化面积，拒绝共线或图外多边形。
+        clipped: list[tuple[float, float]] = [(float(p[0]), float(p[1])) for p in polys[0]]
+        for inside, intersect in (
+            (lambda p: p[0] >= 0.0, lambda a, b: (0.0, a[1] + (b[1] - a[1]) * (0.0 - a[0]) / (b[0] - a[0]))),
+            (lambda p: p[0] <= ew, lambda a, b: (ew, a[1] + (b[1] - a[1]) * (ew - a[0]) / (b[0] - a[0]))),
+            (lambda p: p[1] >= 0.0, lambda a, b: (a[0] + (b[0] - a[0]) * (0.0 - a[1]) / (b[1] - a[1]), 0.0)),
+            (lambda p: p[1] <= eh, lambda a, b: (a[0] + (b[0] - a[0]) * (eh - a[1]) / (b[1] - a[1]), eh)),
+        ):
+            out: list[tuple[float, float]] = []
+            if clipped:
+                prev = clipped[-1]
+                for curr in clipped:
+                    if inside(curr):
+                        if not inside(prev):
+                            out.append(intersect(prev, curr))
+                        out.append(curr)
+                    elif inside(prev):
+                        out.append(intersect(prev, curr))
+                    prev = curr
+            clipped = out
+        area = 0.5 * abs(sum(
+            clipped[i][0] * clipped[(i + 1) % len(clipped)][1]
+            - clipped[(i + 1) % len(clipped)][0] * clipped[i][1]
+            for i in range(len(clipped))
+        )) if len(clipped) >= 3 else 0.0
+        if area < 400.0:
+            raise ValueError(
+                f"wrist_tracker.exclude_polygons[0] has unusable in-image area ({area:.1f} px^2 < 400) "
+                "for fixed_jaw_check"
+            )
+
+
 def _validate_descent_speed_review(state_machine: dict, default_sm: dict) -> None:
     review = state_machine.get("descent_speed_review")
     if review is None:
@@ -288,13 +397,14 @@ def load_config(path: str | Path | None = None) -> dict[str, Any]:
     _validate_motion(cfg["motion"])
     _validate_gripper(cfg.get("gripper_ticks"))
     _validate_wrist_yolo_gate(cfg["wrist_tracker"], defaults["wrist_tracker"])
+    _validate_fixed_jaw_check(cfg["wrist_tracker"], defaults["wrist_tracker"])
     for key in ("velocity_tau_s", "max_dt_s"):
         _number(cfg["wrist_tracker"][key], f"wrist_tracker.{key}", 1e-9)
     if type(cfg["wrist_tracker"].setdefault("fit_3d_cube", True)) is not bool:
         raise ValueError("wrist_tracker.fit_3d_cube must be a boolean")
     _number(cfg["state_machine"]["lost_s"], "state_machine.lost_s", 1e-9)
     dual_diff = cfg["state_machine"].setdefault(
-        "max_dual_camera_xy_diff_mm", defaults["state_machine"].get("max_dual_camera_xy_diff_mm", 2.5))
+        "max_dual_camera_xy_diff_mm", defaults["state_machine"].get("max_dual_camera_xy_diff_mm", 5.0))
     _number(dual_diff, "state_machine.max_dual_camera_xy_diff_mm", 1e-9, 50.0)
     if type(cfg["state_machine"].setdefault("blue_on_table", False)) is not bool:
         raise ValueError("state_machine.blue_on_table must be a boolean")

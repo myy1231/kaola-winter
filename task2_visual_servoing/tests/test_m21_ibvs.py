@@ -1004,7 +1004,21 @@ class M21Test(unittest.TestCase):
             p.write_text(json.dumps(legacy), encoding="utf-8")
             loaded = load_config(p)
             self.assertTrue(loaded["wrist_tracker"]["fit_3d_cube"])
-            self.assertAlmostEqual(loaded["state_machine"]["max_dual_camera_xy_diff_mm"], 2.5)
+            self.assertAlmostEqual(loaded["state_machine"]["max_dual_camera_xy_diff_mm"], 5.0)
+            self.assertTrue(loaded["wrist_tracker"]["fixed_jaw_check"]["enabled"])
+            # 非法 fixed_jaw_check 配置必须被 loader 拦截。
+            for mut in (
+                lambda d: d["wrist_tracker"]["fixed_jaw_check"].update({"unknown_key": 1}),
+                lambda d: d["wrist_tracker"]["fixed_jaw_check"].update({"max_shift_px": 0.0}),
+                lambda d: d["wrist_tracker"]["fixed_jaw_check"].update({"max_shift_px": 35.0}),
+                lambda d: d["wrist_tracker"]["fixed_jaw_check"].update({"enabled": "yes"}),
+                lambda d: d["wrist_tracker"]["fixed_jaw_check"].update({"reference_left_rows": [550, 510]}),
+            ):
+                broken_j = json.loads(json.dumps(raw))
+                mut(broken_j)
+                p.write_text(json.dumps(broken_j), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    load_config(p)
             for bad in ("yes", 1, None):
                 broken = json.loads(json.dumps(raw))
                 broken["wrist_tracker"]["fit_3d_cube"] = bad
@@ -1461,9 +1475,9 @@ class M21Test(unittest.TestCase):
         from task2_visual_servoing.scripts.run_task2_pick_stack import _pick_machine
         from task2_visual_servoing.scripts.test_task2_pbvs_sim_offline import EncoderBus
 
-        # 222217-7gx5Qm 初次悬停的实测起姿。固定两路观测，后续静摩擦和响应均为合成。
+        # 222217-7gx5Qm 初次悬停的实测起姿（随 base_mount_transform 精修同步平移至等效极远伸 F4=90° 边界）。
         q = np.array([-44.967033, 37.934066, -57.670330, 89.802198, -90.681319])
-        cube = np.array([307.692, 188.985, 38.785])
+        cube = np.array([305.5, 188.5, 38.785])
         external = np.array([305.455, 194.711, 38.785])
         obs = replace(self.observe(q, cube), center_base_mm=cube, base_yaw_deg=87.8,
                       orientation_valid=True, velocity_valid=True, target_speed_mm_s=0., s_dot_ext=np.zeros(2))
@@ -1736,7 +1750,11 @@ class M21Test(unittest.TestCase):
         self.assertGreater(len(action.via_deg), 0)
         for waypoint in (*action.via_deg, action.q_deg):
             np.testing.assert_allclose(self.kin.forward_tcp(waypoint)[:2, 3], point[:2], atol=1e-5)
-        self.assertAlmostEqual(self.kin.forward_tcp(action.q_deg)[2, 3], 42.0, places=5)
+        self.assertAlmostEqual(
+            self.kin.forward_tcp(action.q_deg)[2, 3],
+            60.0 - self.cfg["state_machine"]["grasp_depth_mm"],
+            places=5,
+        )
         self.assertTrue(machine.final_grasp_observation_ok(0.0, action.q_deg, None, ext))
         self.assertFalse(machine.final_grasp_observation_ok(0.0, action.q_deg, None, None))
         self.assertFalse(machine.final_grasp_observation_ok(1.0, action.q_deg, None, ext))
@@ -2702,6 +2720,100 @@ class M21Test(unittest.TestCase):
         obs_touch = tracker_touch.observe(img_touching, 0.0, q, np.zeros(5), float(cube[2]))
         self.assertIsNotNone(obs_touch)
         self.assertLess(float(np.linalg.norm(obs_touch.center_base_mm[:2] - obs_hsv.center_base_mm[:2])), 0.5)
+
+    def test_zero_fk_fixed_jaw_mount_check_detects_shift_merge_and_real_frames(self):
+        import copy
+        from pathlib import Path
+
+        tracker = WristBlueTracker(self.cfg, self.kin, yolo_gate=False)
+        w, h = self.cfg["image_size"]
+        jcfg = self.cfg["wrist_tracker"]["fixed_jaw_check"]
+        rows = np.asarray(jcfg["reference_left_rows"], dtype=int)
+        left_u = np.asarray(jcfg["reference_left_u"], dtype=float)
+        top_v = int(round(jcfg["reference_top_v_px"]))
+        slope = float(np.polyfit(rows.astype(float), left_u, 1)[0])
+        jaw_bgr = (230, 120, 15)  # H≈105, S≈238, V≈230，落入 fixed_jaw_check HSV 区间
+
+        def synth_jaw(dx: int = 0, dy: int = 0, *, merge_cube: bool = False) -> np.ndarray:
+            img = np.full((h, w, 3), 210, dtype=np.uint8)
+            for y in range(top_v + dy, h):
+                u0 = int(round(left_u[0] + slope * ((y - dy) - rows[0]))) + dx
+                u1 = min(w - 1, max(u0 + 24, 575 + dx if (y - dy) < 590 else 540 + dx))
+                img[y, max(0, u0):u1] = jaw_bgr
+            if merge_cube:
+                # 模拟蓝块紧贴固定指左侧并延伸至搜索区外沿触发 outer_ring 粘连检测。
+                cv2.rectangle(img, (260, 460), (490, 560), jaw_bgr, -1)
+            return img
+
+        clean = tracker.check_fixed_jaw_mount(synth_jaw(0, 0))
+        self.assertTrue(clean.passed, clean)
+        self.assertEqual(clean.status, "ok")
+        self.assertLessEqual(clean.shift_px, 0.5)
+        self.assertIsInstance(clean.dx_px, float)
+        self.assertIsInstance(clean.dy_px, float)
+        json.dumps(clean.__dict__, allow_nan=False)
+
+        for dx, dy in ((6, 0), (-6, 0), (0, 6), (0, -6), (4, 4)):
+            with self.subTest(dx=dx, dy=dy):
+                res = tracker.check_fixed_jaw_mount(synth_jaw(dx, dy))
+                self.assertFalse(res.passed, res)
+                self.assertEqual(res.status, "shift_exceeded")
+                self.assertAlmostEqual(res.dx_px, float(dx), delta=1.0)
+                self.assertAlmostEqual(res.dy_px, float(dy), delta=1.0)
+                self.assertGreater(res.shift_px, 4.0)
+
+        merged = tracker.check_fixed_jaw_mount(synth_jaw(0, 0, merge_cube=True))
+        self.assertFalse(merged.passed)
+        self.assertEqual(merged.status, "merged_or_clipped")
+
+        blank = tracker.check_fixed_jaw_mount(np.full((h, w, 3), 210, dtype=np.uint8))
+        self.assertFalse(blank.passed)
+        self.assertEqual(blank.status, "jaw_not_found")
+
+        invalid = tracker.check_fixed_jaw_mount(np.zeros((100, 100, 3), dtype=np.uint8))
+        self.assertFalse(invalid.passed)
+        self.assertEqual(invalid.status, "invalid_frame")
+        self.assertEqual(tracker.check_fixed_jaw_mount(None).status, "invalid_frame")
+
+        cfg_off = copy.deepcopy(self.cfg)
+        cfg_off["wrist_tracker"]["fixed_jaw_check"]["enabled"] = False
+        res_off = WristBlueTracker(cfg_off, self.kin, yolo_gate=False).check_fixed_jaw_mount(None)
+        self.assertTrue(res_off.passed)
+        self.assertEqual(res_off.status, "disabled")
+
+        # 启用 fixed_jaw_check 但清空/退化/图外 exclude_polygons：loader 必须拒载，直接实例化也必须显式报错（禁止静默 disabled）。
+        for bad_polys, label in (
+            ([], "empty"),
+            ([[[100, 100], [200, 100], [300, 100]]], "collinear"),
+            ([[[2000, 2000], [2100, 2000], [2100, 2100]]], "off_image"),
+            ([self.cfg["wrist_tracker"]["exclude_polygons"][0], [[10, 10], [20, 20]]], "malformed_second"),
+        ):
+            with self.subTest(bad_polys=label):
+                cfg_bad = copy.deepcopy(self.cfg)
+                cfg_bad["wrist_tracker"]["exclude_polygons"] = bad_polys
+                with TemporaryDirectory() as tmp:
+                    bad_path = Path(tmp) / "task2.json"
+                    bad_path.write_text(json.dumps(cfg_bad), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        load_config(bad_path)
+        for direct_override in ({}, {"exclude_polygons": []}, {"exclude_polygons": [[[2000, 2000], [2100, 2000], [2100, 2100]]]}):
+            cfg_direct = copy.deepcopy(self.cfg)
+            cfg_direct["wrist_tracker"].pop("exclude_polygons", None)
+            cfg_direct["wrist_tracker"].update(direct_override)
+            mis = WristBlueTracker(cfg_direct, self.kin, yolo_gate=False).check_fixed_jaw_mount(synth_jaw(0, 0))
+            self.assertFalse(mis.passed)
+            self.assertEqual(mis.status, "misconfigured")
+
+        # 若本地存在 12-22 实机腕部原图，核验真实启动帧稳定通过且位移 <= 4 px。
+        real_dir = Path(__file__).resolve().parents[2] / "outputs/task2-so101-runs/run-20261222-210120-CBS9Hw/wrist"
+        if real_dir.is_dir():
+            bmps = sorted(real_dir.glob("*.bmp"))
+            if bmps:
+                real_bgr = cv2.imread(str(bmps[0]))
+                if real_bgr is not None:
+                    real_res = tracker.check_fixed_jaw_mount(real_bgr)
+                    self.assertTrue(real_res.passed, real_res)
+                    self.assertLessEqual(real_res.shift_px, 4.0)
 
 
 if __name__ == "__main__":

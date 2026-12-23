@@ -1123,7 +1123,7 @@ class TestM22(unittest.TestCase):
         cfg = load_config()
         q = np.array([-39.78, -2.154, .703, 83.824, -57.802])
         grasp = np.array([-40.3956044, 19.5604396, -.967033, 78.1098901, -57.8021978])
-        for x, y, yaw, expected in ((257., -21., 60., 7.37), (280., 35., 75., 7.13)):
+        for x, y, yaw, expected in ((257., -21., 60., 6.87), (280., 35., 75., 7.34)):
             with self.subTest(x=x):
                 ctrl = StackedPBVSController(cfg, self.kin, grasp_q_deg=grasp, grasp_yaw_deg=65.642)
                 machine = M22StateMachine(cfg, self.kin, ctrl)
@@ -2856,7 +2856,7 @@ class TestM22(unittest.TestCase):
         seen = []
 
         def observe(*_args):
-            arm.hold_current_pose.assert_called_once_with(self.kin.bounds, preserve_gripper_goal=True)
+            arm.hold_settled_or_current_pose.assert_called_once_with(self.kin.bounds, preserve_gripper_goal=True)
             stamp = .99 if not seen else clock.now
             seen.append(stamp)
             blue = held_cube(self.kin, q, ctrl, np.zeros(3), 0., 40., stamp)
@@ -3437,6 +3437,243 @@ class TestM22(unittest.TestCase):
         cached = vision6.observe(clock.now, q_pre)
         self.assertIsNotNone(cached)
         self.assertIsNone(cached.green)
+
+    def test_221348_m22_initial_hold_preserves_preload_and_transit_recovery_respects_hard_floor(self):
+        """复现 2026-12-23 22:13:48 M2.2 转运起升死锁：验证初始 HOLD 保预紧、起升快速建前馈与硬底线恢复。"""
+        cfg = load_config()
+        kin = self.kin
+        bounds = kin.bounds
+        clock = self._clock(start=10.0)
+
+        # 1) hold_settled_or_current_pose 在 M2.1 抬升（upward_preload_headroom=True）带 -3.87° F2 预紧时
+        #    必须原样保留 Goal_Position 与 _last_settled_goal，不写入下垂实测位；回读不符时回退 hold_current_pose。
+        actual_lift_end = np.array([-43.12, 17.01, -25.10, 89.20, -87.87])
+        sent_lift_end = np.array([-43.12, 13.14, -26.50, 89.20, -87.87])  # F2 向上预紧 -3.87° (>3.5°, <=5.0°)
+        bus = EncoderBus(actual_lift_end, gripper_tick=1818)
+        bus.goal.update({
+            name: int(round(val / bus.degrees_per_tick + 2050))
+            for name, val in zip(JOINTS, sent_lift_end, strict=True)
+        })
+        bus.goal["gripper"] = cfg["gripper_ticks"]["close_goal_tick"]
+        arm = bus.arm(cfg, kin)
+        neg_tol = np.full(5, cfg["motion"]["gravity_feedforward_limit_deg"], dtype=float)
+        neg_tol[1:3] = servo_module.PLUNGE_PRELOAD_TOL_DEG
+        pos_tol = np.full(5, cfg["motion"]["gravity_feedforward_limit_deg"], dtype=float)
+        arm._last_settled_goal = (sent_lift_end.copy(), actual_lift_end.copy())
+        arm._last_settled_tol_deg = servo_module.PLUNGE_PRELOAD_TOL_DEG
+        arm._last_settled_preload_bounds = (neg_tol, pos_tol)
+
+        with patch.object(servo_module, "time", clock):
+            preserved = arm.hold_settled_or_current_pose(bounds, preserve_gripper_goal=True)
+        self.assertTrue(preserved)
+        self.assertEqual(bus.writes, [])  # 零 Goal_Position 覆写
+        self.assertIsNotNone(arm._last_settled_goal)
+
+        # 回读 Goal_Position 失配时必须安全回退 hold_current_pose 并写实测五轴、不动夹爪。
+        bus.goal["shoulder_lift"] += 20
+        with patch.object(servo_module, "time", clock):
+            preserved_bad = arm.hold_settled_or_current_pose(bounds, preserve_gripper_goal=True)
+        self.assertFalse(preserved_bad)
+        self.assertTrue(any(reg == "Goal_Position" for reg, _ in bus.writes))
+        self.assertFalse(any("gripper" in vals for reg, vals in bus.writes if reg == "Goal_Position"))
+        self.assertIsNone(arm._last_settled_goal)
+
+        # 任一臂轴失力矩（Torque_Enable=0）时即使 Goal_Position 仍匹配，也必须立刻抛出 RuntimeError，禁止继续转运。
+        bus_off = EncoderBus(actual_lift_end, gripper_tick=1818)
+        bus_off.goal.update({
+            name: int(round(val / bus_off.degrees_per_tick + 2050))
+            for name, val in zip(JOINTS, sent_lift_end, strict=True)
+        })
+        bus_off.goal["gripper"] = cfg["gripper_ticks"]["close_goal_tick"]
+        orig_read_off = bus_off.read
+        bus_off.read = lambda reg, motor, *, normalize: (
+            0 if reg == "Torque_Enable" and motor == "shoulder_lift"
+            else orig_read_off(reg, motor, normalize=normalize)
+        )
+        arm_off = bus_off.arm(cfg, kin)
+        arm_off._last_settled_goal = (sent_lift_end.copy(), actual_lift_end.copy())
+        arm_off._last_settled_tol_deg = servo_module.PLUNGE_PRELOAD_TOL_DEG
+        arm_off._last_settled_preload_bounds = (neg_tol.copy(), pos_tol.copy())
+        with (patch.object(servo_module, "time", clock),
+              self.assertRaisesRegex(RuntimeError, "disabled torque on shoulder_lift")):
+            arm_off.hold_settled_or_current_pose(bounds, preserve_gripper_goal=True)
+
+        # 2) M2.2 首段纯起升（carried_transit=True, blend_preload=True, upward_preload_headroom=True）：
+        #    (a) 续接 -3.87° F2 预紧时首步保持预紧不掉力矩；
+        #    (b) 无初始预紧（独立 M2.2 或取消后恢复）时前几步即线性前置建立向上前馈，不拖慢 S 曲线。
+        q_start = np.array([-43.12, 17.01, -25.10, 88.50, -87.87])
+        tcp_start = kin.forward_tcp(q_start)[:3, 3]
+        q_lift = kin.topdown_ik(tcp_start + np.array([0., 0., 28.]), 20., None, bounds=bounds, seed=q_start)
+        ctrl = StackedPBVSController(cfg, kin)
+        carried = ctrl.blue_pose(q_start)
+        start_low = ctrl.lowest_bottom_z(q_start, carried)
+        lift_floor = start_low - 3.0
+        physical_floor = max(float(kin.clearance_z_mm), 39.65 + 0.5)
+        action_lift = StateAction(
+            ActionType.SMOOTH_MOVE, q_lift, carried=carried, floor_z_mm=lift_floor,
+            path_floors_mm=(lift_floor,), reason="Carried cube transit",
+        )
+        guard_lift = runner._carried_guard(
+            kin, bounds, action_lift, lift_floor,
+            soft_recovery_margin_mm=3.0, hard_floor_z_mm=physical_floor,
+        )
+
+        # (a) 继承预紧起升：首步指令保持 F2 上行预紧
+        bus_a = EncoderBus(q_start, gripper_tick=1818)
+        sent_a = np.array([-43.12, 13.14, -26.50, 88.50, -87.87])
+        bus_a.goal.update({
+            name: int(round(val / bus_a.degrees_per_tick + 2050))
+            for name, val in zip(JOINTS, sent_a, strict=True)
+        })
+        bus_a.goal["gripper"] = cfg["gripper_ticks"]["close_goal_tick"]
+        arm_a = bus_a.arm(cfg, kin)
+        arm_a._last_settled_goal = (sent_a.copy(), q_start.copy())
+        arm_a._last_settled_tol_deg = servo_module.PLUNGE_PRELOAD_TOL_DEG
+        arm_a._last_settled_preload_bounds = (neg_tol.copy(), pos_tol.copy())
+        events_a = []
+        arm_a._motion_logger = events_a.append
+        with patch.object(servo_module, "time", clock):
+            arm_a.move_smooth_to(
+                q_lift, None, bounds, fine=True, label="M2.2 Carried cube transit", z_dir="auto",
+                carried_transit=True, blend_preload=True, upward_preload_headroom=True,
+                step_guard=guard_lift, preserve_gripper_goal=True,
+            )
+        moves_a = [e for e in events_a if e["event"] == "smooth_moving"]
+        self.assertGreater(len(moves_a), 5)
+        self.assertLessEqual(moves_a[0]["sent"][1], q_start[1] - 3.3)
+        self.assertEqual(events_a[-1]["event"], "smooth_done")
+
+        # (b) 无预紧冷启动起升：前 5 步快速线性建立向上前馈（F2 领先目标至少 1.0°）
+        bus_b = EncoderBus(q_start, gripper_tick=1818)
+        bus_b.goal["gripper"] = cfg["gripper_ticks"]["close_goal_tick"]
+        arm_b = bus_b.arm(cfg, kin)
+        events_b = []
+        arm_b._motion_logger = events_b.append
+        with patch.object(servo_module, "time", clock):
+            arm_b.move_smooth_to(
+                q_lift, None, bounds, fine=True, label="M2.2 Carried cube transit", z_dir="auto",
+                carried_transit=True, blend_preload=True, upward_preload_headroom=True,
+                step_guard=guard_lift, preserve_gripper_goal=True,
+            )
+        moves_b = [e for e in events_b if e["event"] == "smooth_moving"]
+        self.assertGreater(len(moves_b), 6)
+        self.assertLess(moves_b[4]["sent"][1] - moves_b[4]["intended"][1], -1.0)
+        self.assertEqual(events_b[-1]["event"], "smooth_done")
+
+        # 3) _carried_guard 复现 221348 现场下沉微越界：高于硬物理底线时放行上行恢复、拒绝继续下压；
+        #    一旦低于硬物理底线（physical_floor），即使向上移动也必须严格拒绝。
+        q_sagged = np.array([-43.12, 18.07, -25.32, 89.63, -87.87])
+        sagged_low = ctrl.lowest_bottom_z(q_sagged, carried)
+        soft_floor = sagged_low + 0.09  # 精确复现 221348 压软底线 -0.09 mm
+        guard_221348 = runner._carried_guard(
+            kin, bounds, action_lift, soft_floor,
+            soft_recovery_margin_mm=3.0, hard_floor_z_mm=physical_floor,
+        )
+        q_up = q_sagged.copy()
+        q_up[1] -= 0.4  # 向上回抬
+        q_down = q_sagged.copy()
+        q_down[1] += 0.4  # 继续下压
+        guard_221348(q_sagged, q_up)  # 允许向上恢复
+        with self.assertRaisesRegex(ValueError, "bottom corner"):
+            guard_221348(q_sagged, q_down)  # 严禁继续下压
+
+        # 若实测已触破硬物理底线（设为高于 sagged_low），即使向上回抬也严禁放行。
+        guard_hard_breach = runner._carried_guard(
+            kin, bounds, action_lift, soft_floor,
+            soft_recovery_margin_mm=3.0, hard_floor_z_mm=sagged_low + 0.05,
+        )
+        with self.assertRaisesRegex(ValueError, "bottom corner"):
+            guard_hard_breach(q_sagged, q_up)
+
+        # 对抗反例：即使 soft_floor < hard_floor 且 min_a >= soft_floor（处于软底线上方但硬底线下方），
+        # 无论下降、静止还是上升均不得绕过 hard_floor_z_mm。
+        guard_soft_below_hard = runner._carried_guard(
+            kin, bounds, action_lift, sagged_low - 1.5,
+            soft_recovery_margin_mm=3.0, hard_floor_z_mm=sagged_low + 1.6,
+        )
+        for cand_q in (q_down, q_sagged, q_up):
+            with self.assertRaisesRegex(ValueError, "bottom corner"):
+                guard_soft_below_hard(q_sagged, cand_q)
+
+        # 对抗反例：5-tick 极短非零段（span≈0.44° < 0.5°）两端均高于硬底线，但中点弓形微破硬底线，
+        # check_carried_cube_clearance 与 _carried_guard 必须覆盖精确中点并拒绝。
+        q_mid_a = (np.array([1547, 2240, 1873, 3067, 1038], dtype=float) - 2050.0) * EncoderBus.degrees_per_tick
+        q_mid_b = (np.array([1547, 2240, 1873, 3072, 1038], dtype=float) - 2050.0) * EncoderBus.degrees_per_tick
+        carried_mid = ctrl.blue_pose(q_mid_a)
+        corners_mid = kin.carried_bottom_corners_mm(carried_mid.offset_tool_mm, carried_mid.rotation_tool_cube)
+        z_a = float(np.min(corners_mid @ kin.forward_tcp(q_mid_a, kin.tcp_offset_mm)[2, :3] + kin.forward_tcp(q_mid_a, kin.tcp_offset_mm)[2, 3]))
+        z_b = float(np.min(corners_mid @ kin.forward_tcp(q_mid_b, kin.tcp_offset_mm)[2, :3] + kin.forward_tcp(q_mid_b, kin.tcp_offset_mm)[2, 3]))
+        q_mid_c = 0.5 * (q_mid_a + q_mid_b)
+        z_mid = float(np.min(corners_mid @ kin.forward_tcp(q_mid_c, kin.tcp_offset_mm)[2, :3] + kin.forward_tcp(q_mid_c, kin.tcp_offset_mm)[2, 3]))
+        if z_mid < min(z_a, z_b) - 1e-6:
+            hard_mid = 0.5 * (z_mid + min(z_a, z_b))
+            act_mid = StateAction(ActionType.SMOOTH_MOVE, q_mid_b, carried=carried_mid,
+                                  floor_z_mm=hard_mid, path_floors_mm=(hard_mid,), reason="Midpoint probe")
+            for sf in (hard_mid - 1.0, hard_mid, hard_mid + 0.1):
+                g_mid = runner._carried_guard(kin, bounds, act_mid, sf,
+                                              soft_recovery_margin_mm=3.0, hard_floor_z_mm=hard_mid)
+                with self.assertRaisesRegex(ValueError, "bottom corner"):
+                    g_mid(q_mid_a, q_mid_b)
+            with self.assertRaisesRegex(ValueError, "bottom corner"):
+                kin.check_carried_cube_clearance(
+                    q_mid_a, q_mid_b, carried_mid.offset_tool_mm, hard_mid,
+                    bounds=bounds, max_step_deg=float(np.max(abs(q_mid_b - q_mid_a))),
+                    cube_rotation_tool=carried_mid.rotation_tool_cube,
+                )
+
+        # 柔顺放置异常退出时若 restore_gripper_torque_limit 写失败（含首次失败后重试成功或日志报错），
+        # 均不得静默吞错或遗留待决动作：必须置 ABORTED 并抛出 RuntimeError。
+        for fail_count, broken_log in ((99, False), (99, True), (1, False)):
+            with self.subTest(fail_count=fail_count, broken_log=broken_log):
+                cfg_soft = load_config()
+                cfg_soft["m22_stack"]["soft_place"]["enabled"] = True
+                cfg_soft["m22_stack"]["state_machine"]["hand_intrusion_enabled"] = False
+                ctrl_soft = StackedPBVSController(cfg_soft, kin)
+                machine_soft = M22StateMachine(cfg_soft, kin, ctrl_soft)
+                machine_soft.locked_green = machine_soft._anchor = self.green
+                machine_soft.hover_tilt_deg, machine_soft.place_tilt_deg = 15.0, 0.0
+                q_pre_soft = machine_soft._ik_bottom(
+                    np.r_[self.green.center_xyz_base_mm[:2], self.green.top_z_mm + 8.0],
+                    0.0, self.green.yaw_deg, self.q, ctrl_soft.blue_pose(self.q), lowest_z=True,
+                )
+                rel_action = machine_soft._plan_release(q_pre_soft, self.green, ctrl_soft.blue_pose(q_pre_soft))
+                q_pre_soft = np.clip(q_pre_soft, bounds[0] + 0.09, bounds[1] - 0.09)
+                machine_soft.state = State.RELEASE_AND_RETREAT
+                machine_soft._issue(rel_action)
+                bus_soft = EncoderBus(q_pre_soft, gripper_tick=1816)
+                arm_soft = bus_soft.arm(cfg_soft, kin)
+                orig_w = bus_soft.write
+                close_lim = int(cfg_soft["gripper_ticks"]["close_torque_limit"])
+                restore_attempts = {"n": 0}
+
+                def fail_restore(reg, motor, val):
+                    if reg == "Torque_Limit" and motor == "gripper" and val == close_lim:
+                        restore_attempts["n"] += 1
+                        if restore_attempts["n"] <= fail_count:
+                            raise OSError("simulated restore bus failure")
+                    return orig_w(reg, motor, val)
+
+                bus_soft.write = fail_restore
+                live_soft = runner._LiveArm(arm_soft, bounds, argparse.Namespace(show=False))
+                if broken_log:
+                    live_soft.motion_log = Mock(side_effect=OSError("disk full"))
+                calls_soft = {"n": 0}
+                def drop_stream(**_kw):
+                    calls_soft["n"] += 1
+                    return None if calls_soft["n"] > (1 if fail_count == 1 else 4) else (None, None, clock.now)
+                vision_soft = SimpleNamespace(released=False, gem=SimpleNamespace(get_latest_frame=drop_stream))
+                if fail_count == 1:
+                    # 模拟 prepare_soft_place_gripper 内部卸载后写入失败 + 首次恢复失败，finally 重试成功：仍须置 ABORTED 并抛出。
+                    orig_read_s = bus_soft.read
+                    bus_soft.read = lambda reg, motor, *, normalize: (
+                        (_ for _ in ()).throw(OSError("readback failed"))
+                        if reg == "Goal_Position" and motor == "gripper"
+                        else orig_read_s(reg, motor, normalize=normalize)
+                    )
+                with (patch.object(runner, "time", clock), patch.object(servo_module, "time", clock),
+                      self.assertRaisesRegex(RuntimeError, "restore gripper Torque_Limit")):
+                    runner._execute_stack_move(live_soft, machine_soft, vision_soft, rel_action)
+                self.assertEqual(machine_soft.state, State.ABORTED)
 
 
 if __name__ == "__main__":

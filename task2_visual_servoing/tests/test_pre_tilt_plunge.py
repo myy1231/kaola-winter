@@ -117,7 +117,7 @@ class PreTiltPlungeTest(unittest.TestCase):
         obs = SimpleNamespace(center_base_mm=top, base_yaw_deg=yaw)
         tcp = self.kin.forward_tcp(q)[:3, 3]
         pre_path, plunge_path, jaw, offset, xy, z_pre = m._plan_pre_tilt_plunge(tcp, top[2] - 18., q, obs)
-        self.assertAlmostEqual(m.last_grasp_tilt_deg, 10.0)
+        self.assertAlmostEqual(m.last_grasp_tilt_deg, 15.0)
         self.assertGreaterEqual(len(plunge_path), 5)
         self.assertGreaterEqual(z_pre, top[2] + 25.0)
         # 阶段 A 全程双指尖高于蓝块顶面 ≥ 5 mm，且末端精确停在高空目标位。

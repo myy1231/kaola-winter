@@ -85,20 +85,27 @@ class JointAxisTiltKinematicsTest(unittest.TestCase):
                     load_config(p)
 
     def test_local_pan_is_bounded_and_independent_of_live_measurements(self):
+        # 主配置已移除窄高斯补丁，仍保留可选 local_pan_correction 兼容能力与雅可比一致性。
+        self.assertNotIn("local_pan_correction", self.base_cfg["geometry"])
+        pan = {
+            "center_deg": [-40.0, -10.0, 25.0, 60.0, -80.0],
+            "sigma_deg": [12.0, 30.0, 40.0, 30.0, 25.0],
+            "peak_deg": -0.6,
+            "tool_x_xy_mm": 1.85,
+        }
         cfg = copy.deepcopy(self.base_cfg)
-        pan = cfg["geometry"].pop("local_pan_correction")
-        baseline = SO101Kinematics(cfg)
+        cfg["geometry"]["local_pan_correction"] = pan
+        kin_pan = SO101Kinematics(cfg)
         q = np.array(pan["center_deg"], dtype=float)
         off_center = q + np.array([pan["sigma_deg"][0], 0., 0., 0., 0.])
         poses = np.stack((q, off_center, q + 5. * np.array(pan["sigma_deg"])))
-        delta = self.base_kin.effective_model_deg(poses) - baseline.effective_model_deg(poses)
+        delta = kin_pan.effective_model_deg(poses) - self.base_kin.effective_model_deg(poses)
         np.testing.assert_allclose(delta[:, 0], [-.6, -.6 * np.exp(-.5), 0.], atol=1e-12)
         np.testing.assert_array_equal(delta[:, 1:], 0.)
-        self.assertEqual(baseline.pan_correction_deg(q), 0.)
-        self.assertEqual(self.base_cfg["state_machine"]["max_dual_camera_xy_diff_mm"], 2.5)
+        self.assertEqual(self.base_kin.pan_correction_deg(q), 0.)
+        self.assertEqual(self.base_cfg["state_machine"]["max_dual_camera_xy_diff_mm"], 5.0)
 
         # 无重力柔度时，姿态修正也必须进入雅可比。
-        cfg["geometry"]["local_pan_correction"] = pan
         cfg["geometry"]["gravity_compliance_deg_per_nm"] = [0.] * 5
         kin = SO101Kinematics(cfg)
         step = np.eye(5)[0] * 1e-4
@@ -107,9 +114,15 @@ class JointAxisTiltKinematicsTest(unittest.TestCase):
                                    diff / (2000. * np.deg2rad(1e-4)), atol=1e-8)
 
     def test_invalid_local_pan_rejected(self):
+        base_pan = {
+            "center_deg": [-40.0, -10.0, 25.0, 60.0, -80.0],
+            "sigma_deg": [12.0, 30.0, 40.0, 30.0, 25.0],
+            "peak_deg": -0.6,
+        }
         for key, value in (("peak_deg", True), ("peak_deg", -.7), ("sigma_deg", [0.] * 5),
                            ("center_deg", [0.] * 4), ("center_deg", [np.nan] * 5)):
             cfg = copy.deepcopy(self.base_cfg)
+            cfg["geometry"]["local_pan_correction"] = dict(base_pan)
             cfg["geometry"]["local_pan_correction"][key] = value
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 SO101Kinematics(cfg)
@@ -246,7 +259,11 @@ class MultisourceCalibrationGuardsTest(unittest.TestCase):
                 apply_kinematics_to_task2_config(sol_p, ver_p, target)
 
             old_report = copy.deepcopy(valid_verify)
-            del old_report["local_pan_correction"]
+            old_report["local_pan_correction"] = {
+                "center_deg": [-40, -10, 25, 60, -80],
+                "sigma_deg": [12, 30, 40, 30, 25],
+                "peak_deg": -0.6,
+            }
             ver_p.write_text(json.dumps(old_report), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "pan correction"):
                 apply_kinematics_to_task2_config(sol_p, ver_p, target)

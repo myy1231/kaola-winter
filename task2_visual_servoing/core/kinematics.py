@@ -540,7 +540,12 @@ class SO101Kinematics:
         if not np.isfinite(corners).all() or not np.isfinite(min_bottom_z_mm):
             raise ValueError("Invalid carried-cube clearance geometry")
         span = float(np.max(abs(np.asarray(q_next_deg) - q_curr_deg)))
-        for q in np.linspace(q_curr_deg, q_next_deg, int(np.ceil(span / 0.5)) + 1):
+        if span <= 1e-12:
+            steps = 0
+        else:
+            steps = max(2, int(np.ceil(span / 0.25)))
+            steps += steps % 2  # 保证偶数段、奇数采样点，任何非零段必然覆盖精确中点 0.5
+        for q in np.linspace(q_curr_deg, q_next_deg, steps + 1):
             tcp = self.forward_tcp(q, self.tcp_offset_mm)
             if np.min(corners @ tcp[2, :3] + tcp[2, 3]) < min_bottom_z_mm - 1e-7:
                 raise ValueError("Carried cube bottom corner violates clearance")
