@@ -1808,10 +1808,10 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
                 actual, ticks = arm.motor_snapshot()
                 if abs(ticks["gripper"] - arm.cfg["gripper_ticks"]["open_tick"]) > 15:
                     raise RuntimeError(f"Gripper full opening unconfirmed (actual={ticks['gripper']})")
+                # 确认全开后，水平让位、抬升和回家均不检查叠块包络，仍保留桌面和设备保护。
                 offset_goal = machine.soft_open_goal(actual[:5], offset=True)
-                post_release_move(offset_goal, None, extraction_guard, label="M2.2 jaw_offset",
+                post_release_move(offset_goal, None, None, label="M2.2 jaw_offset",
                                   fine=True, z_dir=None)
-                # 让位到位后不再检查叠块包络，保留总线的桌面、限位和在线检查。
                 actual, _ = arm.motor_snapshot()
                 lift_goal = machine.soft_open_goal(actual[:5], offset=False)
                 post_release_move(lift_goal, None, None, label="M2.2 lift_12mm",

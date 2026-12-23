@@ -467,7 +467,7 @@ class M22StateMachine:
         final_error = np.linalg.norm(self._bottom_at(touchdown, blue)[:2] - xy)
         if final_error > self.cfg["settle_xy_mm"]:
             raise ValueError("Touchdown IK does not preserve XY alignment")
-        # 柔顺放置只在全开和水平让位阶段使用此叠块底线。
+        # 柔顺放置仅在开爪至确认全开期间使用此叠块底线。
         stack_top = top + self.stack["cube_edge_mm"]
         extraction_floor = min(
             stack_top,

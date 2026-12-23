@@ -2949,7 +2949,7 @@ class TestM22(unittest.TestCase):
         self.assertEqual([call.kwargs["label"] for call in moves],
                          ["M2.2 open_gripper", "M2.2 jaw_offset", "M2.2 lift_12mm", "M2.2 return_home"])
         self.assertEqual([call.kwargs["step_guard"] is not None for call in moves],
-                         [True, True, False, False])
+                         [True, False, False, False])
         self.assertTrue(all(not call.kwargs["via_deg"] for call in moves))
         self.assertEqual(machine.state, State.DONE)
         self.assertTrue(vision.released)

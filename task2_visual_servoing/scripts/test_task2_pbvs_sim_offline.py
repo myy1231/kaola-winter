@@ -458,7 +458,7 @@ def run_scenario(name: str) -> ScenarioResult:
                 clearance = floor if applied.kind == ActionType.SMOOTH_MOVE else applied.floor_z_mm
                 if clearance is not None:
                     step_guard = _carried_guard(kin, kin.bounds, applied, clearance)
-            elif applied is not None and (phase == "retreat" or (phase == "home" and not soft_place)):
+            elif applied is not None and phase in ("retreat", "home") and not soft_place:
                 clearance = applied.stack_top_z_mm if phase == "home" else applied.extraction_floor_z_mm
 
                 def step_guard(a, b):
