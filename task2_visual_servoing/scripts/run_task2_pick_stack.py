@@ -173,19 +173,13 @@ def _dry_run(cfg: dict, kin: SO101Kinematics, *, pick_only: bool = False) -> Non
     blue = controller.blue_pose(lift)
     transit = machine._plan_transit(lift, green, blue)
     q = transit.q_deg
-    hover = machine._ik_bottom(
-        np.r_[green.center_xyz_base_mm[:2], top+cfg["m22_stack"]["hover_clearance_mm"]],
-        machine.hover_tilt_deg, green.yaw_deg, q, blue, lowest_z=True)
-    machine._plan_step(q, hover, blue, top+cfg["m22_stack"]["hover_clearance_mm"]-1.5)
-    q = hover
-    start = float(controller.lowest_bottom_z(q, blue))
-    for z in np.linspace(start, top+cfg["m22_stack"]["pre_release_clearance_mm"], 12)[1:]:
-        mix = np.clip((start-z)/(start-top-cfg["m22_stack"]["pre_release_clearance_mm"]), 0., 1.)
-        tilt = machine.hover_tilt_deg + (machine.place_tilt_deg-machine.hover_tilt_deg)*mix
-        goal = machine._ik_bottom(np.r_[green.center_xyz_base_mm[:2], z], tilt, green.yaw_deg, q,
-                                  blue, lowest_z=True)
-        machine._plan_step(q, goal, blue, top+.5)
-        q = goal
+    # 沿规划选定的 90° 分支验证，避免预检时重新选择其他等价腕角。
+    place = machine._ik_bottom(
+        np.r_[green.center_xyz_base_mm[:2], top+cfg["m22_stack"]["pre_release_clearance_mm"]],
+        machine.place_tilt_deg, machine._target_yaw_deg, lift, blue, lowest_z=True, fixed_yaw=True)
+    machine._preview_descent(q, place, green, blue, machine.hover_tilt_deg,
+                             machine.place_tilt_deg, machine._target_yaw_deg)
+    q = place
     release = machine._plan_release(q, green, controller.blue_pose(q))
     if machine.soft_place.get("enabled", False):
         offset = machine.soft_open_goal(release.q_deg, offset=True)

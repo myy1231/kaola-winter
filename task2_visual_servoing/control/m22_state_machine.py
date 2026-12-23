@@ -319,61 +319,132 @@ class M22StateMachine:
         norm = float(np.linalg.norm(to_cam))
         return 0.0 if norm < 1e-6 else float(tool_y @ (to_cam / norm))
 
+    def _preview_descent(self, hover: np.ndarray, place: np.ndarray, green: CubePoseEstimate,
+                         blue: BlueBottomPose, hover_tilt: float, place_tilt: float,
+                         yaw: float) -> list[np.ndarray]:
+        """按缓降控制器的平滑俯角曲线检查名义路径，实际下行仍由 PBVS 闭环控制。"""
+        xy, top = green.center_xyz_base_mm[:2], green.top_z_mm
+        high, low = self.stack["hover_clearance_mm"], self.stack["pre_release_clearance_mm"]
+        points = [hover]
+        for mix in (.25, .5, .75):
+            self._poll()
+            tilt = hover_tilt + mix**2 * (3. - 2. * mix) * (place_tilt - hover_tilt)
+            z = top + high + mix * (low - high)
+            points.append(self._ik_bottom(np.r_[xy, z], tilt, yaw, points[-1], blue,
+                                          lowest_z=True, fixed_yaw=True))
+        points.append(place)
+        for start, end in zip(points, points[1:]):
+            self._plan_step(start, end, blue, top + .5)
+        return points
+
+    def _preview_release(self, place: np.ndarray, green: CubePoseEstimate, blue: BlueBottomPose,
+                         tilt: float, yaw: float) -> StateAction:
+        release = self._plan_release(place, green, blue, place_tilt=tilt, target_yaw=yaw)
+        if self.soft_place.get("enabled", False):
+            self._poll()
+            offset = self.soft_open_goal(release.q_deg, offset=True)
+            raised = self.soft_open_goal(offset, offset=False)
+            self._plan_step(raised, self.home_deg)
+        return release
+
     def _plan_transit(self, q: np.ndarray, green: CubePoseEstimate, blue: BlueBottomPose,
                       *, skip_transit: bool = False) -> StateAction | None:
-        """先找可达放置、悬停俯角与背离相机 F5 分支，再规划抬升→高位横移→直落悬停的持物轨迹。"""
+        """比较通过转运、缓降、释放和撤离检查的完整候选，选定后才更新执行状态。"""
         stack = self.stack
-        xy, top, raw_yaw = green.center_xyz_base_mm[:2], green.top_z_mm, green.yaw_deg
-        yaw_branches = [raw_yaw + delta for delta in (0., 90., -90., 180.)]
-        placements = []
+        xy, top = green.center_xyz_base_mm[:2], green.top_z_mm
+        pre = np.r_[xy, top + stack["pre_release_clearance_mm"]]
+        options = []
+        min_tilt = np.inf
+        last_error = "No reachable placement tilt"
         for tilt in stack["place_tilt_candidates_deg"]:
-            for cand_yaw in yaw_branches:
+            for delta in (0., 90., -90., 180.):
                 self._poll()
+                yaw = green.yaw_deg + delta
+                # 回抬后直接恢复 PBVS，不允许切到需要重新高位转腕的等价分支。
+                if skip_transit and abs((yaw - blue.yaw_deg + 180.) % 360. - 180.) > 45.:
+                    continue
                 try:
-                    place = self._ik_bottom(np.r_[xy, top + stack["pre_release_clearance_mm"]],
-                                            tilt, cand_yaw, q, blue, lowest_z=True, fixed_yaw=True)
+                    place = self._ik_bottom(pre, tilt, yaw, q, blue, lowest_z=True, fixed_yaw=True)
                     contact = self._ik_bottom(np.r_[xy, top + stack["contact_clearance_mm"]],
-                                              tilt, cand_yaw, place, blue, lowest_z=True, fixed_yaw=True)
+                                              tilt, yaw, place, blue, lowest_z=True, fixed_yaw=True)
                 except ValueError:
                     continue
-                R = self.kin.forward_tool(contact)[:3, :3] @ blue.rotation_tool_cube
-                cube_tilt = float(np.rad2deg(np.arccos(np.clip(R[2, 2], -1., 1.))))
-                score = self._pcb_camera_score(place, np.r_[xy, top + stack["pre_release_clearance_mm"]])
-                placements.append((round(cube_tilt, 6), tilt, score, cand_yaw, place))
-        if not placements:
-            raise ValueError("No reachable placement tilt")
-        min_cube_tilt = min(item[0] for item in placements)
-        # 在同等最优倾角（0.5° 内）下优先选取让腕部 PCB 背离外置相机的 F5 90° 分支。
-        best_group = [item for item in placements if item[0] <= min_cube_tilt + 0.5]
-        best_group.sort(key=lambda item: (item[1], item[2], item[0]))
-        chosen_hover = None
-        chosen_branch = None
-        for cube_tilt, place_tilt, _score, cand_yaw, place_q in best_group:
+                cube_tilt = self._cube_tilt(contact, blue)
+                min_tilt = min(min_tilt, cube_tilt)
+                if cube_tilt <= PLACE_TILT_MAX_DEG:
+                    options.append((cube_tilt, tilt, yaw, place))
+        if not options:
+            if np.isfinite(min_tilt):
+                raise ValueError(f"Reachable placement exceeds {PLACE_TILT_MAX_DEG:g}° cube normal tilt")
+            raise ValueError(last_error)
+
+        candidates = []
+        low, high = self.bounds
+        roll_low = max(low[4], self.kin.roll_safe_deg[0])
+        roll_high = min(high[4], self.kin.roll_safe_deg[1])
+        best_free_tilt = np.inf
+        for _, tilt, yaw, place in sorted(options, key=lambda option: option[0]):
+            try:
+                release = self._preview_release(place, green, blue, tilt, yaw)
+            except ValueError as exc:
+                last_error = str(exc)
+                continue
+            cube_tilt = self._cube_tilt(release.q_deg, blue)
+            # 只有已有完整路径且 F5 不贴限时，才可跳过不可能胜出的其余组合。
+            if cube_tilt > best_free_tilt + .5:
+                continue
             for h_tilt in stack["hover_tilt_candidates_deg"]:
                 self._poll()
                 try:
                     hover = self._ik_bottom(np.r_[xy, top + stack["hover_clearance_mm"]],
-                                            h_tilt, cand_yaw, place_q, blue, lowest_z=True, fixed_yaw=True)
-                    reached_tilt = np.rad2deg(self.controller.signed_tilt_and_jacobian(hover)[0])
-                    if abs(reached_tilt - h_tilt) > .75:
-                        continue
-                except ValueError:
+                                            h_tilt, yaw, place, blue, lowest_z=True, fixed_yaw=True)
+                    reached = np.rad2deg(self.controller.signed_tilt_and_jacobian(hover)[0])
+                    if abs(reached - h_tilt) > .75:
+                        raise ValueError("Hover tilt outside tolerance")
+                    descent = self._preview_descent(hover, place, green, blue, h_tilt, tilt, yaw)
+                    if skip_transit:
+                        self._plan_step(q, hover, blue, top + .5)
+                        action = None
+                        path = [q, hover]
+                    else:
+                        action = self._transit_path(q, green, blue, hover, h_tilt, yaw)
+                        path = [q, *action.via_deg, hover]
+                except ValueError as exc:
+                    last_error = str(exc)
                     continue
-                chosen_branch = (cube_tilt, place_tilt, h_tilt, cand_yaw)
-                chosen_hover = hover
-                break
-            if chosen_branch is not None:
-                break
-        if chosen_branch is None or chosen_hover is None:
-            raise ValueError("No reachable hover tilt")
-        self.actual_place_cube_tilt_deg, self.place_tilt_deg, self.hover_tilt_deg, self._target_yaw_deg = chosen_branch
+                servo = np.asarray([*descent, *release.via_deg, release.q_deg])
+                roll_room = min(servo[:, 4].min() - roll_low, roll_high - servo[:, 4].max())
+                flex_room = min(servo[:, 3].min() - low[3], high[3] - servo[:, 3].max())
+                travel = np.abs(np.diff(path, axis=0)).sum()
+                pcb = self._pcb_camera_score(place, pre)
+                # 贴限位优先避开。其余在近似同倾角下优先避让相机，再比较制动余量和路程。
+                rank = (flex_room < .1, pcb, -min(roll_room, self.controller.cfg["roll_brake_deg"]),
+                        travel)
+                if roll_room >= .1:
+                    if not np.isfinite(best_free_tilt):
+                        candidates.clear()  # 找到首条 F5 有余量的完整路径，丢弃贴限备选。
+                    best_free_tilt = min(best_free_tilt, cube_tilt)
+                elif np.isfinite(best_free_tilt):
+                    continue
+                candidates.append((cube_tilt, rank, tilt, h_tilt, yaw, action))
+        if not candidates:
+            raise ValueError(f"No safe complete stack path: {last_error}")
+        best = min(item[0] for item in candidates)
+        selected = min((item for item in candidates if item[0] <= best + .5),
+                       key=lambda item: (item[1], item[0]))
+        (self.actual_place_cube_tilt_deg, _, self.place_tilt_deg, self.hover_tilt_deg,
+         self._target_yaw_deg, action) = selected
         self.place_tilt_warning = self.actual_place_cube_tilt_deg > stack["place_tilt_warn_deg"]
-        if self.actual_place_cube_tilt_deg > PLACE_TILT_MAX_DEG:
-            raise ValueError(f"Reachable placement exceeds {PLACE_TILT_MAX_DEG:g}° cube normal tilt")
-        if skip_transit:
-            return None
-        hover = chosen_hover
-        yaw = self._target_yaw_deg
+        return action
+
+    def _cube_tilt(self, q: np.ndarray, blue: BlueBottomPose) -> float:
+        rotation = self.kin.forward_tool(q)[:3, :3] @ blue.rotation_tool_cube
+        return float(np.rad2deg(np.arccos(np.clip(rotation[2, 2], -1., 1.))))
+
+    def _transit_path(self, q: np.ndarray, green: CubePoseEstimate, blue: BlueBottomPose,
+                      hover: np.ndarray, hover_tilt: float, yaw: float) -> StateAction:
+        stack = self.stack
+        xy, top = green.center_xyz_base_mm[:2], green.top_z_mm
         floor = top + stack["transit_clearance_mm"]
         start_low = self.controller.lowest_bottom_z(q, blue)
         physical_floor = max(self.kin.clearance_z_mm, top + .5)
@@ -383,7 +454,7 @@ class M22StateMachine:
         hover_floor = max(physical_floor, top + stack["hover_clearance_mm"] - 2.0)
         start_yaw = blue.yaw_deg
         yaw_delta = (yaw - start_yaw + 180.0) % 360.0 - 180.0
-        for tilt in dict.fromkeys((self.hover_tilt_deg, *stack["hover_tilt_candidates_deg"])):
+        for tilt in dict.fromkeys((hover_tilt, *stack["hover_tilt_candidates_deg"])):
             self._poll()
             try:
                 transit_z = max(floor + 1.5, start_low + .5)
@@ -437,13 +508,14 @@ class M22StateMachine:
         self._plan_step(q, goal)
         return goal
 
-    def _plan_release(self, q: np.ndarray, green: CubePoseEstimate, blue: BlueBottomPose) -> StateAction:
+    def _plan_release(self, q: np.ndarray, green: CubePoseEstimate, blue: BlueBottomPose, *,
+                      place_tilt: float | None = None, target_yaw: float | None = None) -> StateAction:
         """沿锁定 XY 分段竖直触地，释放后先沿固定指背离方向微让位再垂直抽离并回 home。"""
         top = green.top_z_mm
         xy, raw_yaw = green.center_xyz_base_mm[:2], green.yaw_deg
-        if self._target_yaw_deg is not None:
-            yaw = self._target_yaw_deg
-        else:
+        place_tilt = self.place_tilt_deg if place_tilt is None else place_tilt
+        yaw = self._target_yaw_deg if target_yaw is None else target_yaw
+        if yaw is None:
             cur_yaw = blue.yaw_deg
             yaw = cur_yaw + wrap_angle_90(raw_yaw - cur_yaw)
         contact_z = top + self.stack["contact_clearance_mm"]
@@ -455,14 +527,13 @@ class M22StateMachine:
         prev = q
         for z in np.linspace(start_low, contact_z, 5)[1:]:
             self._poll()
-            target = self._ik_bottom(np.r_[xy, z], self.place_tilt_deg, yaw, prev, blue,
+            target = self._ik_bottom(np.r_[xy, z], place_tilt, yaw, prev, blue,
                                      lowest_z=True, fixed_yaw=True)
             self._plan_step(prev, target, blue, floor)
             path.append(target)
             prev = target
         touchdown = path[-1]
-        R = self.kin.forward_tool(touchdown)[:3, :3] @ blue.rotation_tool_cube
-        if np.rad2deg(np.arccos(np.clip(R[2, 2], -1., 1.))) > PLACE_TILT_MAX_DEG:
+        if self._cube_tilt(touchdown, blue) > PLACE_TILT_MAX_DEG:
             raise ValueError(f"Touchdown exceeds {PLACE_TILT_MAX_DEG:g}° cube normal tilt")
         final_error = np.linalg.norm(self._bottom_at(touchdown, blue)[:2] - xy)
         if final_error > self.cfg["settle_xy_mm"]:
@@ -492,7 +563,7 @@ class M22StateMachine:
         offset_candidates = tuple(dict.fromkeys((req_offset, 2.0, 0.0))) if req_offset > 0.0 else (0.0,)
         tool_yaw_locked = self.kin.tool_yaw_deg(touchdown)
         for retreat_offset in offset_candidates:
-            for retreat_tilt in dict.fromkeys((self.place_tilt_deg, *self.stack["hover_tilt_candidates_deg"],
+            for retreat_tilt in dict.fromkeys((place_tilt, *self.stack["hover_tilt_candidates_deg"],
                                              30., 35., 40.)):
                 self._poll()
                 retreat = []
@@ -509,7 +580,7 @@ class M22StateMachine:
                     for station_xy, station_z in init_stations:
                         self._poll()
                         next_q = self.kin.topdown_ik(
-                            np.r_[station_xy, station_z], self.place_tilt_deg, tool_yaw_locked,
+                            np.r_[station_xy, station_z], place_tilt, tool_yaw_locked,
                             bounds=self.bounds, seed=prev, exact_yaw=True, fixed_yaw=True)
                         self.kin.check_empty_retreat_step(
                             prev, next_q, xy, raw_yaw, extraction_floor, bounds=self.bounds,
@@ -521,7 +592,7 @@ class M22StateMachine:
                     for z in np.linspace(max(z_start + 1.0, opened[2] + 7.0), retreat_top, 11):
                         self._poll()
                         blend = np.clip((z - z_start) / 29., 0., 1.)
-                        tilt = self.place_tilt_deg + blend * (retreat_tilt - self.place_tilt_deg)
+                        tilt = place_tilt + blend * (retreat_tilt - place_tilt)
                         next_q = self.kin.topdown_ik(
                             np.r_[retreat_xy, z], tilt, tool_yaw_locked,
                             bounds=self.bounds, seed=prev, exact_yaw=True, fixed_yaw=True)

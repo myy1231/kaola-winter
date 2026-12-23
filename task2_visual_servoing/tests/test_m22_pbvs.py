@@ -1100,17 +1100,74 @@ class TestM22(unittest.TestCase):
                     tilts.append(tilt)
                     return q_vertical
 
+                # 隔离倾角判据。伪造的竖直姿态没有真实悬停高度，不能用于撤离预检。
+                preview = StateAction(ActionType.EXECUTE_RELEASE, q_vertical)
                 with patch.object(machine, "_ik_bottom", side_effect=reachable), \
+                        patch.object(machine, "_preview_release", return_value=preview) as release, \
+                        patch.object(machine, "_plan_step"), \
                         patch.object(ctl, "signed_tilt_and_jacobian", return_value=(np.deg2rad(15.), np.zeros(5))):
                     if should_reject:
                         with self.assertRaisesRegex(ValueError, "8° cube normal"):
                             machine._plan_transit(q_vertical, self.green, blue, skip_transit=True)
-                    else:
-                        machine._plan_transit(q_vertical, self.green, blue, skip_transit=True)
-                self.assertEqual(tilts[:48], [a for a in (0., 5., 10., 15., 20., 25.) for _ in range(8)])
+                        release.assert_not_called()
+                        self.assertIsNone(machine.place_tilt_deg)
+                        continue
+                    machine._plan_transit(q_vertical, self.green, blue, skip_transit=True)
+                self.assertTrue(set(machine.stack["place_tilt_candidates_deg"]).issubset(tilts))
                 self.assertAlmostEqual(machine.actual_place_cube_tilt_deg, roll, places=5)
                 self.assertEqual(machine.place_tilt_deg, 0.)
                 self.assertTrue(machine.place_tilt_warning)
+
+    def test_complete_path_falls_back_when_flattest_branch_hits_roll_limit(self):
+        # 01:59 交接姿态。低倾角分支在悬停时 F5 达到 -25°，另一个对称分支可达。
+        cfg = load_config()
+        q = np.array([-39.78, -2.154, .703, 83.824, -57.802])
+        grasp = np.array([-40.3956044, 19.5604396, -.967033, 78.1098901, -57.8021978])
+        for x, y, yaw, expected in ((257., -21., 60., 7.37), (280., 35., 75., 7.13)):
+            with self.subTest(x=x):
+                ctrl = StackedPBVSController(cfg, self.kin, grasp_q_deg=grasp, grasp_yaw_deg=65.642)
+                machine = M22StateMachine(cfg, self.kin, ctrl)
+                green = observation([x, y, 37.94846], yaw)
+                action = machine._plan_transit(q, green, ctrl.blue_pose(q))
+                self.assertEqual(machine._target_yaw_deg, yaw - 90.)
+                self.assertAlmostEqual(machine.actual_place_cube_tilt_deg, expected, delta=.02)
+                self.assertTrue(-140. < action.q_deg[4] < -35.)
+                self.assertEqual(action.kind, ActionType.SMOOTH_MOVE)
+                # 在悬停回抬后只允许重用同一分支。
+                hover = action.q_deg
+                self.assertIsNone(machine._plan_transit(hover, green, ctrl.blue_pose(hover), skip_transit=True))
+                self.assertEqual(machine._target_yaw_deg, yaw - 90.)
+
+    def test_recorded_stack_prefers_shorter_transit_with_flex_room(self):
+        # 01:59 初始 8 帧估计的持物变换。15° 与 20° 的 F4 余量都超过 0.1°。
+        cfg = load_config()
+        ctrl = StackedPBVSController(cfg, self.kin)
+        ctrl.nominal_rotation_tool = Rotation.from_matrix([
+            [-.05371795, .99639271, .06569592],
+            [.99492490, .05901231, -.08149837],
+            [-.08508125, .06098458, -.99450594],
+        ]).as_matrix()
+        ctrl.nominal_bottom_offset_tool_mm = np.array([-4.23819383, 2.13822813, 24.40385326])
+        machine = M22StateMachine(cfg, self.kin, ctrl)
+        q = np.array([-39.78, -2.066, .967, 83.824, -57.802])
+        green = observation([257.036, -20.589, 37.94846], 33.743)
+        machine._plan_transit(q, green, ctrl.blue_pose(q))
+        self.assertEqual(machine.hover_tilt_deg, 15.)
+        self.assertAlmostEqual(machine.actual_place_cube_tilt_deg, 6.09, delta=.02)
+
+    def test_rejected_exit_cannot_commit_candidate_or_issue_transit(self):
+        cfg = load_config()
+        ctrl = StackedPBVSController(cfg, self.kin)
+        machine = M22StateMachine(cfg, self.kin, ctrl)
+        with patch.object(machine, "soft_open_goal", side_effect=ValueError("blocked exit")) as plan, \
+                patch.object(machine, "_transit_path") as transit:
+            with self.assertRaisesRegex(ValueError, "blocked exit"):
+                machine._plan_transit(self.q, self.green, ctrl.blue_pose(self.q))
+        self.assertGreater(plan.call_count, 1)
+        transit.assert_not_called()
+        self.assertIsNone(machine._target_yaw_deg)
+        self.assertIsNone(machine.hover_tilt_deg)
+        self.assertIsNone(machine.place_tilt_deg)
 
     def test_static_green_xy_yaw_noise_cannot_reset_lock_or_block_descent(self):
         machine, ctrl, q = self._release_machine()

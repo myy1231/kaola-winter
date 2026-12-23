@@ -2,6 +2,8 @@
 
 ## 共享进度 · 实机与 P0（2026-12-23）
 
+- **12 月 23 日 [完整路径择优](#stack-complete-path)**　保留 F5 安全范围和蓝块 8° 上限，按完整可行路径回溯。01:59 起姿离线规划 93→95/108，原通过组均保留。带响应回放中实录与第一反例回家，第二反例仍在柔顺下探时量化拒绝。待查低位反馈与实机耗时，未动仿真平台。
+
 - **12 月 23 日 [柔顺放置后直接抬升](#soft-direct-lift)**　确认全开后水平让位 4 mm，再上抬 12 mm 回 Home。全开确认后即取消叠块包络检查。8 组静止回归通过，01:59 摆位带响应模型已回家，待实机验证。
 
 - **12 月 23 日 [联动中断排查](#m22-stop-review)**　01:59 实录在悬停截断，无法确认最终停因。`a62ab2a` 离线近中区 48 组单抓控制完成，42 组转运可规划。加入五轴响应后暴露释放净空和悬停停滞，保留门限的候选修正仅部分有效。先补离线验证，未改实机与仿真。
@@ -90,6 +92,7 @@
 | [五、独立代码基线与 Task 1 迁移规范](#五独立代码基线与-task-1-迁移规范) | `task2_visual_servoing/` 隔离边界与只读复用资产 |
 | [Task 2 运行日志路径](#task2-run-log-path) | E 盘写入、原路径回放与离线验证 |
 | [六、前置依赖与已封板标定基线](#六前置依赖与已封板标定基线) | 2026-12-11 封板指标、2026-12-19 实机事故排查（掉高/误锁/自检/自臂遮挡） |
+| [完整路径择优](#stack-complete-path) | 偏航分支回溯、关节余量、撤离预检及两组反例的执行边界 |
 | [柔顺放置后直接抬升](#soft-direct-lift) | 全开后的检查边界、水平让位、直接抬升与响应回放 |
 | [联动中断排查](#m22-stop-review) | 01:59 残尾、MuJoCo 浅抓、转运拒绝、悬停超时及柔顺释放对照 |
 | [M2.2 +8 mm 漏斗 PBVS 与两步 SOFT_PLACE](#m22-pbvs-soft-place) | 遮罩补全、8 帧静态 6-DoF 校准与写死绿块、+8 mm 漏斗精修、两步柔顺放块与 Codex QA 修复 |
@@ -295,6 +298,24 @@ Task 2 旨在将系统从 Task 1 的 **“静态开环规划 + 悬停精修（Lo
       2. **线程安全位姿反馈、防缓存复活与 3D/遮挡守卫**：[servo_bus.py](../task2_visual_servoing/core/servo_bus.py) 新增 `set_pose_listener` 在每次 `motor_snapshot()` 上报读写中点时刻与 5 轴实测角；[task2.json](../task2_visual_servoing/config/task2.json) / [loader.py](../task2_visual_servoing/config/loader.py) 新增 `gemini305.{max_cube_top_z_mm=115.0, max_cube_footprint_mm=85.0, robot_mask_dilate_px=4, robot_pose_max_age_s=0.5}`；[gemini305_rgbd.py](../task2_visual_servoing/perception/gemini305_rgbd.py) 实现 `enable_robot_exclusion` / `disable_robot_exclusion` / `update_robot_pose`、以 `q_now` 为基并在 `max|q_now - q_lat| > 0.8°` 时并集 `q_lat` 的按分辨率缩放遮罩、位姿过期/断档时清空 `_latest` 并推进 `_exclusion_generation` 与 `_pose_epoch_s`（采集前采样代数并拦截旧纪元帧回写）；`detect_blue_cube_from_rgbd` 增加 `ignore_mask`、`max_top_z_mm`、实测 XY `ptp` `max_footprint_mm`、周长比例单侧遮挡边锚定，以及对四周包围、双侧夹逼、旋转/斜向遮挡（含 `minAreaRect` 旋转不变短边校验）与遮挡边界缺深度的模糊候选拒绝。
       3. **状态机 Z 边界、写前实时缓存复核与叠加图防溢出**：[m21_state_machine.py](../task2_visual_servoing/control/m21_state_machine.py) `_external()` 过滤非有限值与越界顶高；[run_task2_pick_stack.py](../task2_visual_servoing/scripts/run_task2_pick_stack.py) `_run_live()` 用独立 `ExitStack` 挂接/清理 M2.1 位姿监听与张爪自臂遮挡（切入 M2.2 或异常时立即解除），并在 `_run_pick` 的 `STREAM_JOINTS (IBVS_DESCENT)`、`SMOOTH_MOVE (external，含 3D XYZ 锚点)`、`EXECUTE_GRASP` 下探与首次闭爪 `before_write_cancel` 中加入零串口 I/O 的实时 `gemini.get_latest_cube()` 复核；[run_m21_ibvs_pick.py](../task2_visual_servoing/scripts/run_m21_ibvs_pick.py) `_draw_marker_safe()` 拦截非有限值及越界畸变投影并显式转 Python `int`。
     - **离线与真实录像回放验证**：Task 2 全量单测 `185/185`（覆盖张爪包络、位姿断档采集/检测竞态、四侧/旋转斜切/缺深度对抗遮挡、4 阶段含 Z 偏移写前缓存复核与 `drawMarker` 溢出）、`--dry-run`、`--dry-run --pick-only` 与 IBVS 4 场景仿真全过；配对真实录像 `rec-20261219-014300` + `run-20261219-014443-X7TMnQ/motion.jsonl` 生产链路回放结果：`1280×800` 与 `848×530` 在 `f=1100..1310` 均为 **`211/211`** 连续命中、`0` 机械臂误锁、下探段 `f=1296..1310` 最大漂移 **`5.309 mm`（`vsRef 4.755 mm`）/ `5.429 mm`（`vsRef 4.519 mm`）`< 7.5 mm`**，腕部相机物理遮埋蓝块顶面的 `f=1315..1330` 均安全拒绝 **`0/16`**。**待验证项**：受监护实机依次复测 `task2-so101-save check` → `task2-so101-save pick --track-only --show`（确认 `Initial hover` 一次到位切入 `IBVS_TRACK` 且无反复取消/崩溃）→ `task2-so101-save pick` → 全流程叠放。
+
+<a id="stack-complete-path"></a>
+
+### 2026-12-23 M2.2 完整路径择优
+
+**决策与实现。** 基于 `task2@8c3e473`。原规划在检查悬停前先截取最小蓝块倾角 +0.5° 以内的候选，首个悬停可达分支转运失败也会中止。现在按配置枚举放置俯角和四个对称偏航，保留 F5 −150° 至 −25° 与蓝块法向 8° 硬上限。用同一持物变换检查触地、撤离及回家，柔顺分支按全开后的水平让位和上抬 12 mm 预演，现场仍从实际位置逐段重算。对候选检查悬停、缓降平滑俯角曲线的 1/4、1/2、3/4 和端点、相邻段净空及起升横移路径。任一环节不可行就换候选，选定后才写入执行状态。回抬恢复时只允许当前偏航附近的分支，避免低位切换 90°。联动预检沿用选定分支。
+
+**排序。** 沿悬停至触地各规划点计算 F4/F5 最小双向余量。优先 F5 余量 ≥0.1° 的完整路径，同组内只在最佳可行蓝块倾角 +0.5° 内比较 F4 是否贴限（同为 0.1°）、腕部 PCB 朝向、F5 制动区余量和转运五轴累计绝对角位移。0.1° 沿用控制器贴限判断，仅作排序。PCB 朝向是遮挡代理量。初版按连续 F4 余量排序，01:59 摆位为多约 0.07° 余量选中 20° 悬停，带响应转运报 1.694° 超出 0.55°。改用贴限判断后选回 15°，未放宽步长。
+
+**离线复现。** 沿用[中断排查](#m22-stop-review)的两种持物模型与 108 个目标组合，本机诊断目录 `outputs/task2-so101-runs/review-015927-a62ab2a/complete-path/`。在原诊断临时目录中放入该目录的 `grid.py`、`dyn.py` 和上一轮 `sweep.jsonl`，按上轮 README 生成本轮校准窗缓存后，从仓库根目录用同一 Python 环境运行。仿真树 `0a271f7` 仅复用五轴响应。与上轮记录比较，标称 51→53/54、实录估计 42→42/54，其余 13 组仍触发倾角上限。三组带响应对照采用理想视觉与空臂响应外推，不含自由块接触、真实落稳和回家后验收。
+
+| 绿块 XY（mm）、偏航 | 选定偏航 | 预计蓝块倾角 | 带响应回放 |
+| --- | --- | --- | --- |
+| 01:59 实录估计 (257.036, −20.589)、33.743° | 33.743° | 6.09° | 完成回家 |
+| 标称 (257, −21)、60° | −30° | 7.37° | 原悬停拒绝，现完成回家 |
+| 标称 (280, 35)、75° | −15° | 7.13° | 原悬停拒绝，现至 `M2.2 soft_plunge` 仍报 `No adjacent tick goal satisfies pose and step limits` |
+
+**回归。** `test_m22_pbvs`、`test_pick_stack_handoff`、`test_task2_hardening` 共 114 项通过，两种 `--dry-run` 和原 8 组静止目标 PBVS 仿真通过。下一步分解第二反例的量化拒因，验证低位预紧与净空，受监护复测规划时延和实际释放。未连接硬件。
 
 <a id="soft-direct-lift"></a>
 
