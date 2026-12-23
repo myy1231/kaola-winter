@@ -10,7 +10,7 @@
 
 - **12 月 23 日 [完整路径择优](#stack-complete-path)**　保留 F5 安全范围和蓝块 8° 上限，按完整可行路径回溯。01:59 起姿离线规划 93→95/108，原通过组均保留。带响应回放中实录与第一反例回家，第二反例仍在柔顺下探时量化拒绝。待查低位反馈与实机耗时，未动仿真平台。
 
-- **12 月 23 日 [柔顺放置后直接抬升](#soft-direct-lift)**　确认全开后水平让位 4 mm，再上抬 12 mm 回 Home。全开确认后即取消叠块包络检查。8 组静止回归通过，01:59 摆位带响应模型已回家，待实机验证。
+- **12 月 23 日 [柔顺放置后直接抬升](#soft-direct-lift)**　确认全开后水平让位 4 mm，再上抬 12 mm 回 Home。全开确认后即取消叠块包络检查。**21:30 实录（`r6GhzF`）验证初始 8 帧锁定一次通过**，对准 `dxy=0.262 mm`、`dyaw=0.575°`、`dz=0.03 mm`，但 `M2.2 soft_plunge` 第 24/28 步报错：因 `z_dir=None` 无抗重力前馈且 `F3` 反向静差约 `2.5°~3.5°`，`F3` 卡在 `3.87°` 而 `F2` 顺重力独自下压使底角微破 `floor=top+0.5 mm`，连原地 tick 也被拒。已启用 `z_dir="auto", blend_preload=True, sync_elbow_lag_deg=1.0`，增 `soft_guard` 微越界（`≤1.5 mm`）原地保持/上抬防死锁，并明确 `_quantized_goal()` 拒因。157/157 单测与 `--dry-run` 通过，待受监护实测。
 
 - **12 月 23 日 [联动中断排查](#m22-stop-review)**　01:59 实录在悬停截断，无法确认最终停因。`a62ab2a` 离线近中区 48 组单抓控制完成，42 组转运可规划。加入五轴响应后暴露释放净空和悬停停滞，保留门限的候选修正仅部分有效。先补离线验证，未改实机与仿真。
 
@@ -362,6 +362,8 @@ M2.1 抬升或持物单跑进入 M2.2 后，先在原位保持五轴并保留夹
 离线以 `5f94c24` 为修改前基线。用 `.venv-arm/bin/python -B -m task2_visual_servoing.scripts.run_task2_pick_stack --dry-run`，单抓追加 `--pick-only`。本树 `test_task2_pbvs_sim_offline` 的 8 个静止目标场景通过。按下节本地诊断先运行 `diagnose.py` 再运行 `center.py`，仿真树 `0a271f7` 空臂响应外推，01:59 精确摆位在 11.63 s 的 `jaw_offset` 仍报无合法 tick，未到上抬。仅调整水平步长或延续预紧也未解决。此为 `ebbc63c` 历史结果。
 
 **12 月 23 日全开后取消水平让位的叠块检查。** 保留全开反馈门限和非柔顺分支。上述 `center.py` 首组使用默认控制，在同一位置完成回家。模拟反馈让位 XY 4.34 mm、Z −0.83 mm，随后抬升 11.67 mm。MuJoCo 3.3.7 独立几何复核取 `jaw_offset / lift_12mm / return_home` 三段 243 次五轴反馈，用 `set_arm` 和配置开度，假设两块同心同向，蓝绿中心高度为锁定顶高 ±20 mm。双指至蓝块最小距离分别 4.64 / 7.66 / 12.25 mm。只验证采样姿态，未模拟实际落稳偏移或连续接触。相关单测 111/111，静止场景 8/8，完整离线预检通过。下一步按[实机手册](Task2实机调试与协作学习手册.md#soft-direct-lift)监护验证。
+
+**21:30 实录修复（`M2.2 soft_plunge` 抗重力前馈、`F3` 滞后同步与微越界防死锁）。** `/mnt/e/kaola-winter/task2-so101-runs/run-20261223-213038-r6GhzF/` 中 `c869f9d` 的初始 8 帧锁定一次通过（`n=5/8`, `depth=9.3 mm`, `tilt=8.69°`, `spread=1.9 mm / 4.65°`），`GUARDED_DESCENT` 到位 `dxy=0.262 mm`、`dyaw=0.575°`、`dz=0.03 mm`。随后 `M2.2 soft_plunge`（`steps=28`, `z_dir=None`, `ff=0`）在第 24/28 步报 `No adjacent tick goal satisfies pose and step limits` 未进入开爪/撤爪：从实测雅可比与全程误差看，`F3` 减小为抗重力抬升（稳态起动门限约 `2.5°~3.5°`），而 `soft_plunge` 目标仅要求 `F3: 3.87° → 2.27°`（`-1.60°`）且刚从顺重力换向、无前馈，导致 `F3` 全程停在 `3.87°`；与此同时 `F2` 从 `-2.68°` 预紧释放后顺重力下压至 `3.03°`（每步 `+0.35~0.44°`），实测 TCP 已低于目标 `0.79 mm`，再推进 2 tick 即跌破 `floor=top+0.5 mm`，而 `check_carried_cube_clearance` 将起点 `actual_q` 纳入检查，导致原地 `actual_tick` 也被全部拒掉。修复：① `M2.2 soft_plunge` 改为 `z_dir="auto", blend_preload=True, sync_elbow_lag_deg=1.0`（复算本次姿态 `nominal_ff=[0, -0.44, -2.25, 0, 0]°`，从实测起步平滑过渡预紧，并在 `F3` 抗重力滞后 `>1.0°` 时暂缓 `F2` 下压且持续拉升 `F3` 前馈，上限 `1.0 s`）；② `_carried_guard(..., soft_recovery_margin_mm=1.5)` 仅用于 `M2.2 soft_plunge`，当实测微压底线 `≤1.5 mm` 时允许原地保持或向上回抬（严格保留 `check_step_safety` 与禁进一步下压），常规运动与 `open_gripper` 的 `extraction_guard` 保持不变；③ `_quantized_goal()` 报错保留原前缀并打印空候选轴参数或首个 `step_guard` 拒因。新增回归 `test_soft_plunge_auto_ff_sync_and_micro_dip_recovery`；`test_m22_pbvs`、`test_pick_stack_handoff`、`test_task2_hardening`、`test_servo_gravity_trim` 共 `157/157` 通过（含定向复测 `sync_write` 粘滞用例），`--dry-run` 通过。*(本轮 Codex `accept_report` 3 分钟超时，由 Antigravity 依据完整 `git diff` 完成自审并修复注释措辞。)* 待受监护实机复测确认完整放块、开爪与撤离回 Home。
 
 <a id="m22-stop-review"></a>
 

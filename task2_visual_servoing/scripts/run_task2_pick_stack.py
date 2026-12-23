@@ -1558,7 +1558,7 @@ class _StackVision:
 
 
 def _carried_guard(kin: SO101Kinematics, bounds: Bounds, action: StateAction,
-                   floor: float | None = None):
+                   floor: float | None = None, *, soft_recovery_margin_mm: float = 0.0):
     carried = action.carried
     if floor is None:
         floor = action.floor_z_mm
@@ -1567,6 +1567,22 @@ def _carried_guard(kin: SO101Kinematics, bounds: Bounds, action: StateAction,
         if action.retreat_xy_mm is not None:
             offset = kin.tcp_offset_mm + carried.offset_tool_mm
             kin.check_retreat_channel(a, b, offset, action.retreat_xy_mm)
+        if soft_recovery_margin_mm > 0.0:
+            corners = kin.carried_bottom_corners_mm(carried.offset_tool_mm, carried.rotation_tool_cube)
+            tcp_a = kin.forward_tcp(a, kin.tcp_offset_mm)
+            min_a = float(np.min(corners @ tcp_a[2, :3] + tcp_a[2, 3]))
+            if floor - soft_recovery_margin_mm <= min_a < floor - 1e-7:
+                # 柔顺下探若实测已微压底线（≤1.5 mm），允许原地保持或向上回抬，禁止进一步下压。
+                kin.check_step_safety(a, b, bounds=bounds, max_step_deg=float(max(abs(b - a))))
+                span = float(np.max(abs(np.asarray(b) - a)))
+                for q in np.linspace(a, b, int(np.ceil(span / 0.5)) + 1):
+                    tcp_q = kin.forward_tcp(q, kin.tcp_offset_mm)
+                    if float(np.min(corners @ tcp_q[2, :3] + tcp_q[2, 3])) < min_a - 0.05:
+                        raise ValueError("Carried cube bottom corner violates clearance")
+                tcp_b = kin.forward_tcp(b, kin.tcp_offset_mm)
+                if float(np.min(corners @ tcp_b[2, :3] + tcp_b[2, 3])) < min_a - 1e-6:
+                    raise ValueError("Carried cube bottom corner violates clearance")
+                return
         kin.check_carried_cube_clearance(a, b, carried.offset_tool_mm, floor, bounds=bounds,
                                          max_step_deg=float(max(abs(b-a))),
                                          cube_rotation_tool=carried.rotation_tool_cube)
@@ -1771,11 +1787,13 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
                 log = getattr(live, "motion_log", None)
                 if log is not None:
                     log({"event": "stack_soft_place_unload", "phase": "M2.2", **unload})
+                soft_guard = _carried_guard(kin, bounds, action, soft_recovery_margin_mm=1.5)
                 arm.move_smooth_to(action.q_deg, None, bounds, fine=True,
                                    check_cancel=soft_plunge_guard,
-                                   label="M2.2 soft_plunge", z_dir=None,
+                                   label="M2.2 soft_plunge", z_dir="auto",
+                                   blend_preload=True, sync_elbow_lag_deg=1.0,
                                    before_write_cancel=soft_before_write,
-                                   via_deg=action.via_deg, step_guard=step_guard,
+                                   via_deg=action.via_deg, step_guard=soft_guard,
                                    preserve_gripper_goal=True)
                 # 步骤 2a：到位后增 tick (+15 tick) 形成窄槽导向落座并驻留。
                 initial_tick = arm.motor_snapshot()[1]["gripper"]

@@ -710,18 +710,37 @@ class SO101ServoBus:
                             and abs(angle - actual_q[index]) <= max_feedback_step + 1e-8):
                         options.append((candidate, angle, (angle - goal[index]) ** 2))
             choices.append(options)
+        empty_details = []
+        for index, name in enumerate(JOINTS):
+            if choices[index]:
+                continue
+            ref_a = float(reference_q[index])
+            act_a = float(actual_q[index])
+            goal_a = float(goal[index])
+            empty_details.append(
+                f"{name}(actual={act_a:.2f}, ref={ref_a:.2f}, goal={goal_a:.2f}, "
+                f"bounds=[{goal_low[index]:.2f},{goal_high[index]:.2f}], "
+                f"max_step={max_step:.2f}, fb_limit={max_feedback_step:.2f})")
+        if empty_details:
+            raise ValueError("No adjacent tick goal satisfies pose and step limits: "
+                             + "; ".join(empty_details))
+        first_guard_error: str | None = None
         for combination in sorted(product(*choices), key=lambda row: sum(v[2] for v in row)):
             decoded = np.array([v[1] for v in combination])
             try:
                 self.kin.check_step_safety(actual_q, decoded, bounds=bounds, max_step_deg=max_feedback_step)
                 if step_guard is not None:
                     step_guard(actual_q, decoded)
-            except ValueError:
+            except ValueError as err:
+                if first_guard_error is None:
+                    first_guard_error = (f"{err} (actual={np.round(actual_q, 2).tolist()}, "
+                                         f"decoded={np.round(decoded, 2).tolist()})")
                 continue
             ticks.update({name: v[0] for name, v in zip(JOINTS, combination, strict=True)})
             self._check_ticks(ticks)
             return decoded, ticks
-        raise ValueError("No adjacent tick goal satisfies pose and step limits")
+        detail = f": {first_guard_error}" if first_guard_error else ""
+        raise ValueError(f"No adjacent tick goal satisfies pose and step limits{detail}")
 
     def _quantized_joint_goal_unrestricted(
         self,
@@ -1121,7 +1140,8 @@ class SO101ServoBus:
                        upward_preload_headroom: bool = False,
                        blend_preload: bool = False,
                        carried_transit: bool = False,
-                       check_settle_z_tol_mm: float | None = None) -> None:
+                       check_settle_z_tol_mm: float | None = None,
+                       sync_elbow_lag_deg: float | None = None) -> None:
         """按 Minimum-Jerk 时间律执行悬停、恢复、下探或抬升的分段轨迹。
 
         目标、途经点及关节限位用 deg，夹爪开度用百分比。fine 选精细步长和
@@ -1446,6 +1466,16 @@ class SO101ServoBus:
             next_tick = last_sample = time.monotonic()
             step_idx = 0
             reference = origin
+            sync_elbow_enabled = (
+                sync_elbow_lag_deg is not None
+                and sync_elbow_lag_deg > 0
+                and plunge is None
+                and not transit_path
+                and float(target_q[1] - start[1]) > _FF_DIRECTION_DEADBAND_DEG
+                and float(target_q[2] - start[2]) < -_FF_DIRECTION_DEADBAND_DEG
+            )
+            sync_wait_started: float | None = None
+            sync_elbow_ff: float | None = None
             while step_idx < total_steps:
                 if check_cancel is not None and check_cancel():
                     raise MotionCanceled("Guard canceled smooth motion")
@@ -1454,8 +1484,20 @@ class SO101ServoBus:
                 tick_ms = (now - last_sample) * 1000
                 last_sample = now
                 paused = False
+                sync_paused = False
                 if plunge is not None:
                     paused, compensation, xy_error, z_error = plunge.update(reference[:5], actual[:5], now)
+                elif sync_elbow_enabled and step_idx > 0:
+                    # F3 抗重力回缩滞后超过阈值时暂缓推进 F2 下压，并继续向目标前馈拉升 F3。
+                    intended_prev = reference[:5]
+                    f3_lag = float(actual[2] - intended_prev[2])
+                    if f3_lag > float(sync_elbow_lag_deg) and float(intended_prev[1]) > float(actual[1]) - quantization:
+                        if sync_wait_started is None:
+                            sync_wait_started = now
+                        if now - sync_wait_started < 1.0:
+                            paused = sync_paused = True
+                    else:
+                        sync_wait_started = None
                 if not paused:
                     reference = samples[step_idx]
                     step_idx += 1
@@ -1482,6 +1524,17 @@ class SO101ServoBus:
                         compensation = (1.0 - ff_rel) * blend_init_ff + ff_rel * ramp_ff
                     else:
                         compensation = ff_scale * ramp_ff
+                    if sync_elbow_enabled:
+                        if sync_paused:
+                            base_ff2 = float(compensation[2]) if sync_elbow_ff is None else sync_elbow_ff
+                            target_ff2 = float(ramp_ff[2])
+                            if target_ff2 < base_ff2:
+                                sync_elbow_ff = max(target_ff2, base_ff2 - margin)
+                            else:
+                                sync_elbow_ff = base_ff2
+                        if sync_elbow_ff is not None:
+                            compensation = compensation.copy()
+                            compensation[2] = min(float(compensation[2]), sync_elbow_ff)
                 goal = intended + compensation
                 if lift_clear_z is not None:
                     if self.kin.forward_tcp(actual[:5], self.kin.tcp_offset_mm)[2, 3] >= lift_clear_z:

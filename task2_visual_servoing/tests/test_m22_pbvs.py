@@ -3177,6 +3177,93 @@ class TestM22(unittest.TestCase):
         self.assertEqual(bus.position["gripper"], cfg["gripper_ticks"]["open_tick"])
         np.testing.assert_allclose(arm.motor_snapshot()[0][:5], self.home, atol=0.5)
 
+    def test_soft_plunge_auto_ff_sync_and_micro_dip_recovery(self):
+        cfg = load_config()
+        ctrl = StackedPBVSController(cfg, self.kin)
+        machine = M22StateMachine(cfg, self.kin, ctrl)
+        machine.locked_green = machine._anchor = self.green
+        machine.hover_tilt_deg = 15.0
+        machine.place_tilt_deg = 0.0
+        # 复现 21:30 实录姿态特征：F2 下压、F3 抗重力上抬。
+        start_q = np.array([4.26, 0.13, 3.87, 89.8, -101.32])
+        target_q = np.array([4.26, 4.01, 2.27, 90.0, -101.96])
+        blue = ctrl.blue_pose(start_q)
+        corners = self.kin.carried_bottom_corners_mm(blue.offset_tool_mm, blue.rotation_tool_cube)
+        tcp_tgt = self.kin.forward_tcp(target_q, self.kin.tcp_offset_mm)
+        tgt_min_z = float(np.min(corners @ tcp_tgt[2, :3] + tcp_tgt[2, 3]))
+        floor = tgt_min_z - 1.0
+        action = StateAction(ActionType.EXECUTE_RELEASE, target_q, (),
+                             floor_z_mm=floor, carried=blue, stack_xy_mm=self.green.center_xyz_base_mm[:2],
+                             stack_yaw_deg=self.green.yaw_deg, extraction_floor_z_mm=floor)
+
+        # 1) soft_guard：常规检查在微越界时拒绝；soft_recovery_margin_mm=1.5 允许原地保持/上抬，禁止继续下压。
+        strict_guard = runner._carried_guard(self.kin, self.kin.bounds, action)
+        soft_guard = runner._carried_guard(self.kin, self.kin.bounds, action, soft_recovery_margin_mm=1.5)
+        dip_q = np.array([4.26, 3.30, 3.87, 89.8, -101.49])  # 约低于 floor 0.47 mm
+        deeper_q = np.array([4.26, 3.50, 3.87, 89.8, -101.49])
+        higher_q = np.array([4.26, 3.03, 3.87, 89.8, -101.49])
+        with self.assertRaises(ValueError):
+            strict_guard(dip_q, dip_q)
+        soft_guard(dip_q, dip_q)
+        soft_guard(dip_q, higher_q)
+        with self.assertRaises(ValueError):
+            soft_guard(dip_q, deeper_q)
+        too_low_q = np.array([4.26, 4.10, 3.87, 89.8, -101.49])  # 超过 1.5 mm 保护带
+        with self.assertRaises(ValueError):
+            soft_guard(too_low_q, too_low_q)
+
+        # 2) _quantized_goal 报错必须保留原前缀并打印具体拒绝原因。
+        clock = self._clock()
+        bus = EncoderBus(dip_q, gripper_tick=1810)
+        arm = bus.arm(cfg, self.kin)
+        with self.assertRaisesRegex(ValueError, "No adjacent tick goal satisfies pose and step limits.*clearance"):
+            arm._quantized_goal(dip_q, None, dip_q, self.kin.bounds, dip_q, 0.55, 8.0, step_guard=strict_guard)
+
+        # 3) soft_plunge 启用 z_dir="auto" + blend_preload + sync_elbow_lag_deg：F3 应获得明显抗重力负前馈。
+        bus2 = EncoderBus(start_q, gripper_tick=1810)
+        arm2 = bus2.arm(cfg, self.kin)
+        captured = []
+        orig_log = arm2._log_motion
+        arm2._log_motion = lambda ev, **kw: (captured.append((ev, kw)), orig_log(ev, **kw))[1]
+        with patch.object(servo_module, "time", clock):
+            arm2.move_smooth_to(target_q, None, self.kin.bounds, fine=True, z_dir="auto",
+                                blend_preload=True, sync_elbow_lag_deg=1.0,
+                                label="M2.2 soft_plunge", step_guard=soft_guard, preserve_gripper_goal=True)
+        smooth_starts = [kw for ev, kw in captured if ev == "smooth_start"]
+        self.assertEqual(len(smooth_starts), 1)
+        self.assertLess(float(smooth_starts[0]["ff"][2]), -1.5)
+        self.assertAlmostEqual(float(smooth_starts[0]["ff"][1]), -0.44, delta=0.15)
+        np.testing.assert_allclose(arm2.motor_snapshot()[0][:5], target_q, atol=0.5)
+
+        # 4) 验证 F3 滞后超过 1.0° 时会暂停推进 F2 下压，并继续把 F3 前馈向终点拉升。
+        bus3 = EncoderBus(start_q, gripper_tick=1810)
+        arm3 = bus3.arm(cfg, self.kin)
+        freeze_steps = {"n": 0}
+        elbow_start_tick = bus3.position["elbow_flex"]
+        orig_sync_write = bus3.sync_write
+
+        def sticky_sync_write(register, values, *, normalize):
+            orig_sync_write(register, values, normalize=normalize)
+            if register == "Goal_Position" and "elbow_flex" in values and freeze_steps["n"] < 20:
+                freeze_steps["n"] += 1
+                bus3.position["elbow_flex"] = elbow_start_tick
+
+        bus3.sync_write = sticky_sync_write
+        captured3 = []
+        orig_log3 = arm3._log_motion
+        arm3._log_motion = lambda ev, **kw: (captured3.append((ev, kw)), orig_log3(ev, **kw))[1]
+        with patch.object(servo_module, "time", clock):
+            arm3.move_smooth_to(target_q, None, self.kin.bounds, fine=True, z_dir="auto",
+                                blend_preload=True, sync_elbow_lag_deg=1.0,
+                                label="M2.2 soft_plunge", step_guard=soft_guard, preserve_gripper_goal=True)
+        moving3 = [kw for ev, kw in captured3 if ev == "smooth_moving"]
+        self.assertGreater(len(moving3), 0)
+        # 只要 F3 被粘住超过 1.0° 滞后，F2 的 intended 必须保持暂停不冲过头，且 F3 的 sent 持续向负方向拉升。
+        lagging = [m for m in moving3 if m["actual"][2] - m["intended"][2] > 1.0]
+        self.assertGreater(len(lagging), 0)
+        self.assertLess(min(m["sent"][2] for m in lagging), 1.0)
+        self.assertLessEqual(max(m["intended"][1] for m in lagging), target_q[1] + 0.05)
+
     def test_soft_place_partial_open_never_starts_offset(self):
         cfg = load_config()
         ctrl = StackedPBVSController(cfg, self.kin)
