@@ -4,6 +4,8 @@
 > **编写原则**：与即将开展的真机调试、参数微调、异常排障强相关的内容**结合当前代码逐层讲透**；纯数学推导和外围理论**只讲工程直觉并附优质外部链接**。  
 > **适用代码基线**：独立目录 [task2_visual_servoing/](../task2_visual_servoing/)（不改动 Task 1 的 `src/` 与 `config/local.json`）及 2026-12-11 重固机位封板标定 [gemini305_calibration.json](../task2_visual_servoing/config/gemini305_calibration.json)。
 >
+> **12 月 24 日 [缓降暂停与续降](#m22-descent-pause)**　暂停时收回超前参考，连续对中并确认底心停稳后续降。与回抬同步改动一起待受监护复测。
+>
 > **12 月 24 日 [回抬反馈同步](#m22-retreat-feedback)**　流式回抬增加腕部先行检查，分段前等待稳定并复核起点。离线通过，待受监护验证。
 >
 > **12 月 24 日 [回退 M2.2 悬停后保护增量](#soft-direct-lift)**　悬停后的持物净空采样和柔顺放置守卫恢复 `110c243` 父提交的执行口径。转运保预紧及 12° 放置法向继续生效，待受监护实机复测。
@@ -74,6 +76,7 @@
 ## 目录
 
 - [第 0 章：全局地图与四步渐进式真机开跑](#第-0-章全局地图与四步渐进式真机开跑)
+  - [M2.2 缓降暂停与续降](#m22-descent-pause)
   - [M2.2 回抬反馈同步](#m22-retreat-feedback)
   - [M2.2 放置法向超限与复测](#m22-placement-tilt)
   - [零 FK 固定指自检、5 mm 粗异常门卫与 M2.2 转运预紧复测](#zero-fk-fixed-jaw-check)
@@ -109,6 +112,12 @@
 ---
 
 ## 第 0 章：全局地图与四步渐进式真机开跑
+
+<a id="m22-descent-pause"></a>
+
+### M2.2 缓降暂停与续降
+
+按下节清场和带原帧流程复测，固定绿块，保持人员远离运动区域。检查 `motion.jsonl` 的 `stack_sample.reason`。出现 `Descent paused for alignment and settling` 时仍会发送保持和对准指令。此时 `dz_mm` 表示向上恢复量，应 ≥0。结合 `stream.actual/target/sent` 核对关节参考收回，按固定持物偏移复算底心高度，确认实际未持续下降。回到 3 mm / 3° 内还需连续稳定才能恢复，超过 6 mm 或 6° 仍进入回抬。若继续下沉或接近碰撞，立即急停并保留原帧与日志。[门限与离线对照](Task2视觉伺服与深度感知规划.md#m22-descent-pause)。
 
 <a id="m22-retreat-feedback"></a>
 

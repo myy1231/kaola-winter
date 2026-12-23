@@ -3164,6 +3164,88 @@ class TestM22(unittest.TestCase):
         self.assertTrue(ctrl.visual_available)
         self.assertAlmostEqual(ctrl._grasp_yaw_offset_deg, before_yaw, delta=1e-9)
 
+    def test_funnel_021359_brakes_lagging_axes_without_chasing_low_reference(self):
+        ctrl = StackedPBVSController(self.cfg, self.kin,
+                                     grasp_q_deg=np.array([-34.066, 17.099, 1.758, 73.802, -72.132]),
+                                     grasp_yaw_deg=44.545)
+        ctrl.nominal_bottom_offset_tool_mm += [-1.32, .59, 1.01]
+        machine = M22StateMachine(self.cfg, self.kin, ctrl, disable_hand_guard=True)
+        machine.state = State.GUARDED_DESCENT
+        machine._clearance = 16.34
+        machine.hover_tilt_deg, machine.place_tilt_deg = 15., 0.
+        q = np.array([-2.505, -19.209, 22.33, 84.176, -50.505])
+        old = np.array([-2.47, -16.64, 20.58, 84.70, -50.87])
+        ctrl._cmd_ref_q = old.copy()
+        ctrl.previous = np.deg2rad([0., 13., -7., 3., 0.])
+        blue = ctrl.blue_pose(q)
+        machine.locked_green = machine._anchor = observation(
+            [*(blue.xyz_mm[:2] + [3.059, 0.]), 37.6], blue.yaw_deg + 2.617)
+        machine._last = 64.708
+        for i in range(8):
+            t = 64.775 + i / 15.
+            frame = held_cube(self.kin, q, ctrl, np.zeros(3), 0., 40., t)
+            action = machine.step(t, q, np.zeros(5), None, frame, True, "clear", frame_timestamp_s=t)
+            self.assertEqual(action.kind, ActionType.STREAM_JOINTS, action.reason)
+            self.assertIn("Descent paused", action.reason)
+            self.assertAlmostEqual(action.command.z_error_mm, 0.)
+            self.assertLessEqual(max(abs(action.q_deg - old)), .85 + 1e-8)
+            self.assertGreaterEqual(machine._bottom_at(action.q_deg, blue)[2], blue.xyz_mm[2] - .05)
+            if i >= 2:
+                self.assertLessEqual(max(abs(action.q_deg - q)), .85 + 1e-8)
+            old = action.q_deg
+        self.assertEqual(machine._clearance, 16.34)
+        self.assertIsNotNone(machine._pause_blue)
+
+    def test_funnel_preload_headroom_is_directional_and_limited_to_shoulder_elbow(self):
+        _, ctrl, q = self._release_machine()
+        for i in range(5):
+            for sign in (-1., 1.):
+                with self.subTest(axis=i, sign=sign):
+                    ctrl._cmd_ref_q = q.copy()
+                    ctrl._cmd_ref_q[i] += sign * 1.2
+                    self.assertEqual(ctrl.reference_caught_up(q), i in (1, 2) and sign < 0.)
+                    ctrl._cmd_ref_q[i] += sign * .6
+                    self.assertFalse(ctrl.reference_caught_up(q))
+
+    def test_funnel_resume_needs_fresh_aligned_feedback_and_rebases_clearance(self):
+        machine, ctrl, q = self._release_machine()
+        machine.hand_guard = False
+        machine.state = State.GUARDED_DESCENT
+        machine._clearance = 13.
+
+        def pose(x, z):
+            return machine._ik_bottom(np.r_[self.green.center_xyz_base_mm[:2] + [x, 0.],
+                                            self.green.top_z_mm + z], 5., self.green.yaw_deg,
+                                      q, ctrl.blue_pose(q), lowest_z=True)
+
+        def step(t, actual, stamp=None):
+            frame = held_cube(self.kin, actual, ctrl, np.zeros(3), 0., 40., t if stamp is None else stamp)
+            return machine.step(t, actual, np.zeros(5), None, frame, True, "clear", frame_timestamp_s=t)
+
+        start = pose(3.5, 19.)
+        self.assertEqual(step(1., start).kind, ActionType.STREAM_JOINTS)
+        centered = pose(0., 18.)
+        ctrl._cmd_ref_q = centered.copy()
+        drop = ctrl.blue_pose(start).xyz_mm[2] - ctrl.blue_pose(centered).xyz_mm[2]
+        self.assertGreater(drop, 1.)
+        self.assertAlmostEqual(step(1.05, centered).command.z_error_mm, drop)
+        step(1.12, centered, 1.05)
+        step(1.19, centered, 1.05)
+        self.assertEqual(machine._clearance, 13.)
+        # 视觉已对中但实际底心仍在下降，或关节仍未追上参考，均不许续降。
+        lower = pose(0., 17.)
+        for t, actual in ((1.24, centered), (1.31, centered), (1.38, lower)):
+            step(t, actual)
+            self.assertEqual(machine._clearance, 13.)
+        ctrl._cmd_ref_q = lower + [0., 1.1, 0., 0., 0.]
+        step(1.45, lower)
+        self.assertFalse(machine._resume_samples)
+        for t in (1.52, 1.59, 1.66):
+            step(t, lower)
+        self.assertIsNone(machine._pause_blue)
+        clearance = ctrl.lowest_bottom_z(lower, ctrl.blue_pose(lower)) - self.green.top_z_mm
+        self.assertAlmostEqual(machine._clearance, clearance - 18.*2./30.)
+
     def test_funnel_descent_pauses_z_locks_yaw_and_tolerates_brief_blue_dropout(self):
         cfg = load_config()
         ctrl = StackedPBVSController(cfg, self.kin)

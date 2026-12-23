@@ -75,6 +75,33 @@ class LookAtBothPBVSController:
         self.previous = np.zeros(5)
         self._cmd_ref_q: np.ndarray | None = None
 
+    @staticmethod
+    def _pause_bounds(q_deg: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        # F2/F3 承重方向另留一步克服静摩擦。下压方向和其余轴均只留一步。
+        low = q_deg - ARM_STEP_CEILING_DEG
+        low[1:3] -= ARM_STEP_CEILING_DEG
+        return low, q_deg + ARM_STEP_CEILING_DEG
+
+    def reference_caught_up(self, q_deg: np.ndarray) -> bool:
+        """只比较未加承重前馈的 PBVS 参考，避免把静态预紧当作关节滞后。"""
+        low, high = self._pause_bounds(q_deg)
+        return (self._cmd_ref_q is not None and np.all(self._cmd_ref_q >= low - 1e-8)
+                and np.all(self._cmd_ref_q <= high + 1e-8))
+
+    def _pause_origin(self, q: np.ndarray, nearest: np.ndarray, jac_z: np.ndarray) -> np.ndarray:
+        """旧参考超前多步时，先撤下压分量，保留维持底心高度所需的上抬分量。"""
+        if self._cmd_ref_q is None or np.array_equal(nearest, q):
+            return nearest
+        mm_per_deg = jac_z * (1000. * np.pi / 180.)
+        dz = float(mm_per_deg @ (nearest - q))
+        if dz >= 0.:
+            return nearest
+        # 只在上拍参考到本拍最近合法位置之间选取，不增加任何轴的领先量。
+        remaining = self._cmd_ref_q - nearest
+        support = np.where(mm_per_deg * remaining > 0., remaining, 0.)
+        lift = float(mm_per_deg @ support)
+        return nearest + support * min(1., (.05 - dz) / max(lift, 1e-9))
+
     @property
     def yaw_locked(self) -> bool:
         return self._yaw_locked
@@ -311,7 +338,7 @@ class LookAtBothPBVSController:
               v_z_ff_m_s: float = 0., xy_enabled: bool = True,
               min_blue_bottom_z_mm: float | None = None,
               retreat_xy_mm: np.ndarray | None = None,
-              blue_override: BlueBottomPose | None = None) -> PBVSCommand:
+              blue_override: BlueBottomPose | None = None, pause_descent: bool = False) -> PBVSCommand:
         """求下一帧角度，底面目标高度和硬下限以 base 系 mm 给定。"""
         if not 0. < dt <= .25:
             raise ValueError("Invalid PBVS timestep")
@@ -348,6 +375,9 @@ class LookAtBothPBVSController:
             yaw_rate = 0.
         xy_rate = .001 * cfg["k_xy"] * _deadband(xy_task, cfg["xy_deadband_mm"])
         z_error = z_des_bottom_mm - blue.xyz_mm[2]
+        if pause_descent:
+            z_error = max(0., z_error)
+            v_z_ff_m_s = 0.
         J = np.vstack((J_blue, J_tilt, J_yaw))
         weights = np.array(cfg["weights"])
         if not xy_enabled:
@@ -379,7 +409,9 @@ class LookAtBothPBVSController:
         velocity *= min(1., speed / max(1e-12, max(abs(velocity))))
         accel = np.deg2rad(cfg["max_accel_deg_s2"]) * dt
         alpha = -np.expm1(-dt / cfg["output_tau_s"])
-        velocity = self.previous + np.clip(alpha * (velocity - self.previous), -accel, accel)
+        # 暂停时不再滤入上一拍的下降速度。参考与总线仍分别遵守相邻指令限步。
+        previous = np.zeros(5) if pause_descent else self.previous
+        velocity = previous + np.clip(alpha * (velocity - previous), -accel, accel)
         velocity[~free] = 0.
         velocity, braked = self._brake(q_deg, velocity, blue, J_blue, dt)
         velocity *= min(1., min(speed, np.deg2rad(max_step) / dt) / max(1e-12, max(abs(velocity))))
@@ -389,6 +421,16 @@ class LookAtBothPBVSController:
         if self._cmd_ref_q is not None and not braked:
             # 受限位阻挡的轴保持在裁剪后的参考指令，避免静摩擦下退回实测角引起限位附近反复抖动。
             base_q = np.clip(self._cmd_ref_q, step_low, step_high)
+        if pause_descent:
+            if not self.reference_caught_up(q_deg):
+                # 超出暂停的跟随范围时只制动，下一拍重新评估。不能越过反馈安全界限。
+                base_q = feedback_origin = np.clip(self._pause_origin(q_deg, feedback_origin, J_blue[2]),
+                                                   step_low, step_high)
+                velocity = np.zeros(5)
+            else:
+                low, high = self._pause_bounds(q_deg)
+                step_low = np.maximum(step_low, low)
+                step_high = np.minimum(step_high, high)
         for scale in (1., .5, .25, .125, 0.):
             origin = base_q if scale == 1. else feedback_origin
             candidate = np.clip(origin + np.rad2deg(velocity * dt * scale), step_low, step_high)
@@ -406,6 +448,10 @@ class LookAtBothPBVSController:
                 if self.kin.workspace_signed_margin_mm(next_bottom[:2]) < min(distance, cfg["workspace_guard_mm"]) - 1e-7:
                     raise ValueError("Carried cube center would leave the workspace guard")
             except ValueError:
+                braked = True
+                continue
+            if pause_descent and scale > 0. and next_bottom[2] < blue.xyz_mm[2] - .05:
+                # 退到最接近反馈的合法参考；旧参考超前多步时仍须逐拍制动。
                 braked = True
                 continue
             if (retreat_xy_mm is not None and scale > 0. and

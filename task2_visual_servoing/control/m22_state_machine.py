@@ -22,6 +22,8 @@ RETREAT_STALL_S = .5
 RETREAT_STABLE_S = .10
 RETREAT_STABLE_DEG = .10
 RETREAT_STABLE_MM = .30
+DESCENT_RESUME_S = .12
+DESCENT_RESUME_Z_SPAN_MM = .40
 
 
 @dataclass(frozen=True)
@@ -122,6 +124,8 @@ class M22StateMachine:
         self._anchor: CubePoseEstimate | None = None
         self._pending: StateAction | None = None
         self._clearance = self.stack["hover_clearance_mm"]
+        self._pause_blue: BlueBottomPose | None = None
+        self._resume_samples: deque[tuple[float, float, float]] = deque()
         self._retreat_xy = self._retreat_tilt = self._retreat_floor = self._retreat_start_z = None
         self._retreat_carried: BlueBottomPose | None = None
         self._retreat_progress_since: float | None = None
@@ -138,6 +142,8 @@ class M22StateMachine:
         self.last_transition_reason = reason
         self._stable_since = None
         self._blue_lost_since = None
+        self._pause_blue = None
+        self._resume_samples.clear()
         if reset_controller:
             self.controller.reset()
         if state in (State.LOCK_GREEN_TARGET, State.TRACK_HOVER, State.RETREAT_HOVER):
@@ -648,7 +654,8 @@ class M22StateMachine:
             self.controller.reset()
             return StateAction(ActionType.HOLD, reason=str(error))
         return StateAction(ActionType.STREAM_JOINTS, self.last_command.q_next_deg,
-                           floor_z_mm=floor, carried=self.last_command.blue, command=self.last_command)
+                           floor_z_mm=floor, carried=self.last_command.blue, command=self.last_command,
+                           reason="Descent paused for alignment and settling" if kwargs.get("pause_descent") else "")
 
     def retreat_stream_written(self, now: float) -> None:
         """只给首次成功写入留出完整响应时间。重复写入不能掩盖无进展。"""
@@ -810,7 +817,8 @@ class M22StateMachine:
             if self.state == State.LOCK_GREEN_TARGET and self.locked_green is None:
                 return self._initial_lock(now_s, q_deg, q_dot_rad_s, green, blue_obs, q_blue, frame_timestamp_s)
             self.controller.observe_blue(q_blue, blue_obs, dt)
-            return self._advance(now_s, q_deg, q_dot_rad_s, green, self.controller.blue_pose(q_deg), dt)
+            return self._advance(now_s, q_deg, q_dot_rad_s, green, self.controller.blue_pose(q_deg), dt,
+                                 None if blue_obs is None else blue_obs.timestamp_s)
         except (ValueError, np.linalg.LinAlgError) as error:
             return self._abort(str(error))
 
@@ -862,8 +870,25 @@ class M22StateMachine:
         self._transition(State.TRACK_HOVER, "Tracking fixed green target")
         return StateAction(ActionType.HOLD)
 
+    def _resume_ready(self, now: float, stamp: float | None, z: float, aligned: bool) -> bool:
+        """只用不同曝光的连续反馈确认底心停稳，不把视觉偏移更新计作升降。"""
+        samples = self._resume_samples
+        if not aligned or stamp is None:
+            samples.clear()
+            return False
+        if samples and (stamp < samples[-1][1] or now - samples[-1][0] > .15):
+            samples.clear()
+        if samples and stamp == samples[-1][1]:
+            return False
+        samples.append((now, stamp, z))
+        while len(samples) > 3 and now - samples[1][0] >= DESCENT_RESUME_S:
+            samples.popleft()
+        return (len(samples) >= 3 and now - samples[0][0] >= DESCENT_RESUME_S
+                and np.ptp([s[2] for s in samples]) <= DESCENT_RESUME_Z_SPAN_MM)
+
     def _advance(self, now: float, q: np.ndarray, velocity: np.ndarray,
-                 green: CubePoseEstimate | None, blue: BlueBottomPose, dt: float) -> StateAction:
+                 green: CubePoseEstimate | None, blue: BlueBottomPose, dt: float,
+                 blue_stamp: float | None) -> StateAction:
         cfg, stack = self.cfg, self.stack
         hover = stack["hover_clearance_mm"]
         visual_blue = self.controller.visual_available
@@ -911,6 +936,7 @@ class M22StateMachine:
                                 descent=self.state == State.GUARDED_DESCENT)
         if self.hand_guard and self._hand_status == "unknown":
             self._stable_since = None
+            self._resume_samples.clear()
             self.controller.reset()
             return StateAction(ActionType.HOLD, reason="Depth visibility unknown during descent")
         yaw_lock_clear = float(self.stack["pbvs"].get("yaw_lock_clearance_mm", 18.0))
@@ -925,6 +951,7 @@ class M22StateMachine:
             grace = float(cfg.get("descent_lost_grace_s", 0.25))
             if now - self._blue_lost_since <= grace:
                 self._stable_since = None
+                self._resume_samples.clear()
                 self.controller.reset()
                 return StateAction(ActionType.HOLD, reason="Waiting for transient blue dropout during descent")
             violation = "Held blue target lost during descent"
@@ -940,8 +967,27 @@ class M22StateMachine:
         pause_xy = float(cfg.get("funnel_pause_xy_mm", max(cfg["settle_xy_mm"], 3.0)))
         pause_yaw = float(cfg.get("funnel_pause_yaw_deg", max(cfg["settle_yaw_deg"], 3.0)))
         funnel_ok = xy_error <= pause_xy and yaw_error <= pause_yaw
-        if clear and funnel_ok:
-            self._clearance = max(pre, self._clearance - speed * dt)
+        if not clear:
+            self._stable_since = None
+            self._resume_samples.clear()
+            self.controller.reset()
+            return StateAction(ActionType.HOLD, reason="Depth guard awaiting clear dwell")
+        if not funnel_ok and self._pause_blue is None:
+            self._pause_blue = blue
+        if self._pause_blue is not None:
+            self._stable_since = None
+            fixed_z = self._bottom_at(q, self._pause_blue)[2]
+            ready = funnel_ok and np.linalg.norm(velocity) < .12 and self.controller.reference_caught_up(q)
+            if not self._resume_ready(now, blue_stamp, fixed_z, ready):
+                # 锁住进入暂停时的 FK 高度，抵消下沉；继续用最新视觉修正 XY 和偏航。
+                hold_z = blue.xyz_mm[2] + max(0., self._pause_blue.xyz_mm[2] - fixed_z)
+                hold_tilt = np.rad2deg(self.controller.signed_tilt_and_jacobian(q)[0])
+                return self._stream(q, target, dt, hold_z, hold_tilt, floor, descent=True, pause_descent=True)
+            # 恢复时从实测最低底角接续，避免追赶暂停前的低目标。
+            self._clearance = float(np.clip(blue.xyz_mm[2] - dz_corner - top, pre, hover))
+            self._pause_blue = None
+            self._resume_samples.clear()
+        self._clearance = max(pre, self._clearance - speed * dt)
         mix = float(np.clip((hover - self._clearance) / max(1.0, hover - pre), 0., 1.))
         smooth = mix**2 * (3. - 2. * mix)
         tilt = self.hover_tilt_deg + smooth * (self.place_tilt_deg - self.hover_tilt_deg)
@@ -951,10 +997,7 @@ class M22StateMachine:
             action = self._plan_release(q, target, blue)
             self._transition(State.RELEASE_AND_RETREAT, "Pre-release pose settled")
             return self._issue(action)
-        if not clear:
-            self.controller.reset()
-            return StateAction(ActionType.HOLD, reason="Depth guard awaiting clear dwell")
-        feedforward = 0. if (self._clearance <= pre or not funnel_ok) else -min(
+        feedforward = 0. if self._clearance <= pre else -min(
             speed, self.controller.cfg["k_z"] * max(0., blue.xyz_mm[2] - (top + pre + dz_corner)))
         return self._stream(q, target, dt, z_goal, tilt, floor, descent=True,
                             v_z_ff_m_s=.001*feedforward)
