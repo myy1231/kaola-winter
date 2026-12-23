@@ -176,11 +176,19 @@ def send_pose(robot, pose, bounds, *, actual=None, cfg=None):
 
 
 def check_tracking(step, actual, command, carrying, holding_range):
-    if np.max(np.abs(command[:5] - actual[:5])) > TRACKING_ERROR_DEG:
-        raise RuntimeError(f"{step.name} 关节跟随误差超过 {TRACKING_ERROR_DEG:g} 度")
+    errors = np.asarray(actual[:5], dtype=float) - np.asarray(command[:5], dtype=float)
+    worst_idx = int(np.argmax(np.abs(errors)))
+    if abs(errors[worst_idx]) > TRACKING_ERROR_DEG:
+        raise RuntimeError(
+            f"{step.name} 关节跟随误差超过 {TRACKING_ERROR_DEG:g} 度"
+            f"（{JOINTS[worst_idx]} {errors[worst_idx]:+.2f}°）"
+        )
     grip_low, grip_high = holding_range
     if carrying and not grip_low <= actual[-1] <= grip_high:
-        raise RuntimeError(f"{step.name} 持物开度异常")
+        raise RuntimeError(
+            f"{step.name} 持物开度异常"
+            f"（实测 {actual[-1]:.2f}%，允许 [{grip_low:.2f}%, {grip_high:.2f}%]）"
+        )
 
 
 def _goal_with_gravity_feedforward(target_joints, direction, cfg, bounds):

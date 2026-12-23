@@ -75,14 +75,14 @@ def test_waypoint_segmentation_and_config_validation() -> None:
     fine = resolve_motion_settings(cfg, waypoint="pick_work")
     home = resolve_motion_settings(cfg, waypoint="")
 
-    assert fast.joint_step_deg == pytest.approx(1.0)
+    assert fast.joint_step_deg == pytest.approx(0.85)
     assert fast.settle_frames == 2
     assert fast.acceleration == 45
 
     assert fine.joint_step_deg == pytest.approx(0.55)
     assert fine.settle_frames == 4
 
-    assert home.joint_step_deg == pytest.approx(1.0)
+    assert home.joint_step_deg == pytest.approx(0.85)
     assert home.settle_frames == 4
 
     # 未配置 motion 时保持默认加速度 20，确保旧单元测试完全兼容
