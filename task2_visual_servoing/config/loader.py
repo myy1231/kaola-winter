@@ -268,7 +268,8 @@ def _validate_stack(cfg: dict, table_z_mm: float, close_torque_limit: int = 220)
     _number(soft.setdefault("guide_dwell_s", 0.18), "m22_stack.soft_place.guide_dwell_s", 0.0, 1.0)
     _number(soft.setdefault("retreat_fixed_jaw_offset_mm", 4.0),
             "m22_stack.soft_place.retreat_fixed_jaw_offset_mm", 0.0, 8.0)
-    _number(soft.setdefault("retreat_offset_lift_mm", 6.0),
+    # 兼容旧配置，仅非柔顺模式使用同步上升量。
+    _number(soft.get("retreat_offset_lift_mm", 6.0),
             "m22_stack.soft_place.retreat_offset_lift_mm", 2.0, 20.0)
 
 

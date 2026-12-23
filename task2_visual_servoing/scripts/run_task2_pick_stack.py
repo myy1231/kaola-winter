@@ -187,9 +187,16 @@ def _dry_run(cfg: dict, kin: SO101Kinematics, *, pick_only: bool = False) -> Non
         machine._plan_step(q, goal, blue, top+.5)
         q = goal
     release = machine._plan_release(q, green, controller.blue_pose(q))
+    if machine.soft_place.get("enabled", False):
+        offset = machine.soft_open_goal(release.q_deg, offset=True)
+        raised = machine.soft_open_goal(offset, offset=False)
+        machine._plan_step(raised, home)
+        exit_mode = "horizontal offset, lift 12 mm"
+    else:
+        exit_mode = f"{len(release.retreat_deg)} retreat points"
     print(f"离线预检通过 / Offline preflight passed. "
           f"Grasp {pick.last_grasp_tilt_deg:g}°, hover {machine.hover_tilt_deg:g}°, "
-          f"place {machine.place_tilt_deg:g}°, return home ({len(release.retreat_deg)} retreat points).")
+          f"place {machine.place_tilt_deg:g}°, {exit_mode}, return home.")
 
 
 def _format_exception_chain(error: BaseException) -> str:
@@ -1798,9 +1805,17 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
                 actual = arm.motor_snapshot()[0]
                 post_release_move(actual[:5], opening, extraction_guard,
                                   label="M2.2 open_gripper", fine=True, z_dir=None)
-                _, ticks = arm.motor_snapshot()
-                if ticks["gripper"] <= arm.cfg["gripper_ticks"]["holding_tick_range"][1]:
-                    raise RuntimeError("Gripper release unconfirmed; feedback remained within holding_tick_range")
+                actual, ticks = arm.motor_snapshot()
+                if abs(ticks["gripper"] - arm.cfg["gripper_ticks"]["open_tick"]) > 15:
+                    raise RuntimeError(f"Gripper full opening unconfirmed (actual={ticks['gripper']})")
+                offset_goal = machine.soft_open_goal(actual[:5], offset=True)
+                post_release_move(offset_goal, None, extraction_guard, label="M2.2 jaw_offset",
+                                  fine=True, z_dir=None)
+                # 让位到位后不再检查叠块包络，保留总线的桌面、限位和在线检查。
+                actual, _ = arm.motor_snapshot()
+                lift_goal = machine.soft_open_goal(actual[:5], offset=False)
+                post_release_move(lift_goal, None, None, label="M2.2 lift_12mm",
+                                  fine=True, z_dir="auto")
             else:
                 arm.move_smooth_to(action.q_deg, None, bounds, fine=True, check_cancel=guard,
                                    label="M2.2 touchdown", z_dir=None,
@@ -1848,10 +1863,10 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
                     until = time.monotonic() + machine.cfg["release_settle_s"]
                 time.sleep(.02)
 
-            if action.retreat_deg:
+            if not soft_enabled and action.retreat_deg:
                 post_release_move(action.retreat_deg[-1], None, extraction_guard, label="M2.2 retreat",
                                   fine=True, z_dir=None, extraction_via=action.retreat_deg[:-1])
-            post_release_move(action.home_deg, None, empty_guard(action.stack_top_z_mm),
+            post_release_move(action.home_deg, None, None if soft_enabled else empty_guard(action.stack_top_z_mm),
                               label="M2.2 return_home", z_dir="auto")
     except MotionCanceled as error:
         # 已降低夹爪力矩开始柔顺下探但在落座前中断时，原地冻结中止而非带松弛夹持上抬。

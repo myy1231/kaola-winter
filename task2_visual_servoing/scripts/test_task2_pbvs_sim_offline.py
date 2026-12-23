@@ -416,8 +416,12 @@ def run_scenario(name: str) -> ScenarioResult:
                     released = observation([*actual_bottom[:2], green.top_z_mm + camera.edge], blue.yaw_deg)
                     vision.released = True
                     phase = "retreat"
-                    segment = begin_path(q, active.retreat_deg, .85)
-                elif phase == "retreat":
+                    goals = (machine.soft_open_goal(q, offset=True),) if soft_place else active.retreat_deg
+                    segment = begin_path(q, goals, .85)
+                elif phase == "retreat" and soft_place:
+                    phase = "lift"
+                    segment = begin_path(q, (machine.soft_open_goal(q, offset=False),), .85)
+                elif phase in ("retreat", "lift"):
                     phase = "home"
                     segment = begin_path(q, (active.home_deg,), .9)
                 else:
@@ -454,7 +458,7 @@ def run_scenario(name: str) -> ScenarioResult:
                 clearance = floor if applied.kind == ActionType.SMOOTH_MOVE else applied.floor_z_mm
                 if clearance is not None:
                     step_guard = _carried_guard(kin, kin.bounds, applied, clearance)
-            elif applied is not None and phase in ("retreat", "home"):
+            elif applied is not None and (phase == "retreat" or (phase == "home" and not soft_place)):
                 clearance = applied.stack_top_z_mm if phase == "home" else applied.extraction_floor_z_mm
 
                 def step_guard(a, b):

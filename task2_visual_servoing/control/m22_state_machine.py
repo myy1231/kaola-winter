@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from enum import Enum, auto
 
 import numpy as np
+from scipy.optimize import least_squares
 
 from ..core.kinematics import SO101Kinematics, wrap_angle_90
 from ..perception.cube_model_rgbd import CubePoseEstimate, HandStatus, fuse_static_cube_poses
@@ -415,6 +416,27 @@ class M22StateMachine:
                                path_floors_mm=tuple(floors))
         raise ValueError("No safe transit and hover path")
 
+    def soft_open_goal(self, q: np.ndarray, *, offset: bool) -> np.ndarray:
+        """按当前空爪 TCP 直接求下一条指令，先让位，再从实际让位终点抬高 12 mm。"""
+        tcp = self.kin.forward_tcp(q)
+        target = tcp[:3, 3].copy()
+        if offset:
+            direction = tcp[:2, 0]
+            target[:2] += self.soft_place["retreat_fixed_jaw_offset_mm"] * direction / np.linalg.norm(direction)
+        else:
+            target[2] += 12.
+        # 固定 F5。位置优先，允许腕俯仰在接近限位时随动，避免切换偏航分支。
+        def residual(arm: np.ndarray) -> np.ndarray:
+            pose = self.kin.forward_tcp(np.r_[arm, q[4]])
+            return np.r_[pose[:3, 3] - target, 10. * (pose[:3, 2] - tcp[:3, 2]), .01 * (arm - q[:4])]
+
+        fit = least_squares(residual, q[:4], bounds=tuple(v[:4] for v in self.bounds))
+        if not fit.success or np.linalg.norm(fit.fun[:3]) > .5:
+            raise ValueError(f"Unreachable open-gripper TCP target {target.tolist()} mm")
+        goal = np.r_[fit.x, q[4]]
+        self._plan_step(q, goal)
+        return goal
+
     def _plan_release(self, q: np.ndarray, green: CubePoseEstimate, blue: BlueBottomPose) -> StateAction:
         """沿锁定 XY 分段竖直触地，释放后先沿固定指背离方向微让位再垂直抽离并回 home。"""
         top = green.top_z_mm
@@ -442,12 +464,23 @@ class M22StateMachine:
         R = self.kin.forward_tool(touchdown)[:3, :3] @ blue.rotation_tool_cube
         if np.rad2deg(np.arccos(np.clip(R[2, 2], -1., 1.))) > PLACE_TILT_MAX_DEG:
             raise ValueError(f"Touchdown exceeds {PLACE_TILT_MAX_DEG:g}° cube normal tilt")
-        # 开爪后按空爪 TCP 撤离，直到越过叠放顶面才允许回 home。
-        stack_top = top + self.stack["cube_edge_mm"]
-        retreat_top = stack_top + self.stack["retreat_clearance_mm"]
         final_error = np.linalg.norm(self._bottom_at(touchdown, blue)[:2] - xy)
         if final_error > self.cfg["settle_xy_mm"]:
             raise ValueError("Touchdown IK does not preserve XY alignment")
+        # 柔顺放置只在全开和水平让位阶段使用此叠块底线。
+        stack_top = top + self.stack["cube_edge_mm"]
+        extraction_floor = min(
+            stack_top,
+            max(self.kin.clearance_z_mm, self.kin.gripper_height_over_stack(touchdown, xy, raw_yaw) - 1.),
+        )
+        if self.soft_place.get("enabled", False):
+            # 柔顺放置只预规划到触地。全开后由执行器按实测位置逐次求目标。
+            return StateAction(ActionType.EXECUTE_RELEASE, touchdown, tuple(path[:-1]),
+                               home_deg=self.home_deg, floor_z_mm=floor, carried=blue,
+                               reason="Soft touchdown and direct lift", stack_xy_mm=xy.copy(),
+                               stack_yaw_deg=raw_yaw, extraction_floor_z_mm=extraction_floor)
+
+        retreat_top = stack_top + self.stack["retreat_clearance_mm"]
         opened = self.kin.forward_tcp(touchdown)[:3, 3]
         tool_td = self.kin.forward_tool(touchdown)
         # 固定指位于 +X_tool 侧，向 +X_tool 水平微移 3.5-4.5 mm 可使固定指脱离蓝块侧面避免拉挂。
@@ -458,10 +491,6 @@ class M22StateMachine:
         offset_lift = float(self.soft_place.get("retreat_offset_lift_mm", 6.0))
         offset_candidates = tuple(dict.fromkeys((req_offset, 2.0, 0.0))) if req_offset > 0.0 else (0.0,)
         tool_yaw_locked = self.kin.tool_yaw_deg(touchdown)
-        extraction_floor = min(
-            stack_top,
-            max(self.kin.clearance_z_mm, self.kin.gripper_height_over_stack(touchdown, xy, raw_yaw) - 1.),
-        )
         for retreat_offset in offset_candidates:
             for retreat_tilt in dict.fromkeys((self.place_tilt_deg, *self.stack["hover_tilt_candidates_deg"],
                                              30., 35., 40.)):

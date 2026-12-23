@@ -2918,16 +2918,19 @@ class TestM22(unittest.TestCase):
                                    0.0, self.green.yaw_deg, self.q, ctrl.blue_pose(self.q), lowest_z=True)
         action = machine._plan_release(q_pre, self.green, ctrl.blue_pose(q_pre))
         self.assertEqual(action.kind, ActionType.EXECUTE_RELEASE)
-        # 撤离首两步应保持 F5 恒定，并沿 +X_tool 朝背离固定指方向让位 ~4 mm。
+        self.assertEqual(action.retreat_deg, ())
         td = action.q_deg
         tool_td = self.kin.forward_tool(td)
         tcp_td = self.kin.forward_tcp(td)[:3, 3]
-        tcp_off = self.kin.forward_tcp(action.retreat_deg[1])[:3, 3]
+        offset = machine.soft_open_goal(td, offset=True)
+        tcp_off = self.kin.forward_tcp(offset)[:3, 3]
+        lift = machine.soft_open_goal(offset, offset=False)
+        np.testing.assert_allclose(self.kin.forward_tcp(lift)[:3, 3] - tcp_off, [0, 0, 12], atol=.6)
         delta_xy = tcp_off[:2] - tcp_td[:2]
         x_dir = tool_td[:2, 0] / np.linalg.norm(tool_td[:2, 0])
         self.assertAlmostEqual(float(delta_xy @ x_dir), 4.0, delta=0.6)
-        self.assertAlmostEqual(float(tcp_off[2] - tcp_td[2]), 6.0, delta=0.6)
-        self.assertLess(abs(float(action.retreat_deg[1][4] - td[4])), 2.5)
+        self.assertAlmostEqual(float(tcp_off[2] - tcp_td[2]), 0.0, delta=0.1)
+        self.assertLess(abs(float(offset[4] - td[4])), 2.5)
 
         # 执行两步 SOFT_PLACE，验证降力卸载 -> 柔顺下探 -> +15 tick 导向驻留 -> 恢复力矩并全开 -> 撤离回 home。
         machine.state = State.RELEASE_AND_RETREAT
@@ -2939,8 +2942,15 @@ class TestM22(unittest.TestCase):
         live = runner._LiveArm(arm, self.kin.bounds, argparse.Namespace(show=False))
         live.holding_ok = lambda _t=None: False
         vision = SimpleNamespace(released=False, observe=lambda *_a: None)
-        with patch.object(runner, "time", clock), patch.object(servo_module, "time", clock):
+        with (patch.object(runner, "time", clock), patch.object(servo_module, "time", clock),
+              patch.object(arm, "move_smooth_to", wraps=arm.move_smooth_to) as move):
             runner._execute_stack_move(live, machine, vision, action)
+        moves = move.call_args_list[-4:]
+        self.assertEqual([call.kwargs["label"] for call in moves],
+                         ["M2.2 open_gripper", "M2.2 jaw_offset", "M2.2 lift_12mm", "M2.2 return_home"])
+        self.assertEqual([call.kwargs["step_guard"] is not None for call in moves],
+                         [True, True, False, False])
+        self.assertTrue(all(not call.kwargs["via_deg"] for call in moves))
         self.assertEqual(machine.state, State.DONE)
         self.assertTrue(vision.released)
         torque_writes = [vals["gripper"] for reg, vals in bus.writes if reg == "Torque_Limit" and "gripper" in vals]
@@ -2952,6 +2962,23 @@ class TestM22(unittest.TestCase):
                       + cfg["m22_stack"]["soft_place"]["guide_delta_ticks"], grip_goals)
         self.assertEqual(bus.position["gripper"], cfg["gripper_ticks"]["open_tick"])
         np.testing.assert_allclose(arm.motor_snapshot()[0][:5], self.home, atol=0.5)
+
+    def test_soft_place_partial_open_never_starts_offset(self):
+        cfg = load_config()
+        ctrl = StackedPBVSController(cfg, self.kin)
+        machine = M22StateMachine(cfg, self.kin, ctrl)
+        machine.place_tilt_deg = 0.
+        q = machine._ik_bottom(np.r_[self.green.center_xyz_base_mm[:2], self.green.top_z_mm + 8.],
+                               0., self.green.yaw_deg, self.q, ctrl.blue_pose(self.q), lowest_z=True)
+        action = machine._issue(machine._plan_release(q, self.green, ctrl.blue_pose(q)))
+        machine.state = State.RELEASE_AND_RETREAT
+        arm = Mock(cfg=cfg)
+        arm.motor_snapshot.return_value = (np.r_[q, 45.], {"gripper": 1900})
+        arm.soft_guide_release_gripper.side_effect = lambda _bounds, **kw: kw["on_gripper_write"](1915)
+        live = SimpleNamespace(arm=arm, bounds=self.kin.bounds, poll=lambda: False)
+        with self.assertRaisesRegex(RuntimeError, "full opening unconfirmed"):
+            runner._execute_stack_move(live, machine, SimpleNamespace(released=False), action)
+        self.assertEqual(arm.move_smooth_to.call_args.kwargs["label"], "M2.2 open_gripper")
 
     def test_plan_transit_prefers_away_from_camera_f5_branch(self):
         cfg = load_config()

@@ -627,8 +627,7 @@
       "torque_limit": 95,
       "guide_delta_ticks": 15,
       "guide_dwell_s": 0.18,
-      "retreat_fixed_jaw_offset_mm": 4.0,
-      "retreat_offset_lift_mm": 6.0
+      "retreat_fixed_jaw_offset_mm": 4.0
     }
   }
 }

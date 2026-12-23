@@ -4,6 +4,8 @@
 > **编写原则**：与即将开展的真机调试、参数微调、异常排障强相关的内容**结合当前代码逐层讲透**；纯数学推导和外围理论**只讲工程直觉并附优质外部链接**。  
 > **适用代码基线**：独立目录 [task2_visual_servoing/](../task2_visual_servoing/)（不改动 Task 1 的 `src/` 与 `config/local.json`）及 2026-12-11 重固机位封板标定 [gemini305_calibration.json](../task2_visual_servoing/config/gemini305_calibration.json)。
 >
+> **12 月 23 日 [柔顺放置后直接抬升](#soft-direct-lift)**　全开后等高让位 4 mm，再上抬 12 mm 回家。让位结束后不再核验叠块净空。带响应模型出现让位拦截，待现场验证。
+>
 > **12 月 23 日 [M2.2 +8 mm 漏斗 PBVS 与两步柔顺 SOFT_PLACE](#m22-pbvs-soft-place)**　绿块 8 帧锁定后彻底写死（后续控制循环不再跑绿块检测），同步 6-DoF 一次校准持物倾角/吃深/偏航；PBVS 终修停稳 `+8 mm` 后执行两步柔顺放置（先降力矩 `95` 卸预紧下探至 `+1.5 mm`，到位增 `+15 tick` 导向驻留 `0.18 s` 再满力矩全开至 `2150`，空爪沿 `+X_tool` 让位 `4 mm` 撤离回 Home）。离线单测、8 组仿真、实录回放与 Codex QA 全过，待受监护实机验证。
 >
 > **12 月 23 日 [运行日志改存 E 盘](#task2-run-log-path)**　`task2-so101-save` 启动时打印本轮 E 盘路径。历史日志继续按仓库内原路径回放。
@@ -60,6 +62,7 @@
 ## 目录
 
 - [第 0 章：全局地图与四步渐进式真机开跑](#第-0-章全局地图与四步渐进式真机开跑)
+  - [柔顺放置后直接抬升](#soft-direct-lift)
   - [M2.2 +8 mm 漏斗 PBVS 与两步柔顺 SOFT_PLACE 复测](#m22-pbvs-soft-place)
   - [M2.2 固定绿块与等待原因](#m22-fixed-green)
   - [M2.2 转运停稳与全流程复测](#m22-transit-0134)
@@ -91,6 +94,12 @@
 
 ## 第 0 章：全局地图与四步渐进式真机开跑
 
+<a id="soft-direct-lift"></a>
+
+### 柔顺放置后直接抬升
+
+检查运动日志顺序为 `M2.2 open_gripper` → `M2.2 jaw_offset` → `M2.2 lift_12mm` → `M2.2 return_home`。全开反馈应在 2150 ±15 tick 内。让位沿固定指侧水平移动，目标高度不变。若让位时出现无合法 tick，保留现场并核对反馈和叠块包络，不强行回家。让位后上抬及回家不再检查叠块包络。受监护复测需侧拍确认让位无拉挂、抬起及回家未扫碰双块，结合 10 帧验收核对偏心和偏航。当前仅有[离线对照](Task2视觉伺服与深度感知规划.md#soft-direct-lift)。
+
 <a id="m22-pbvs-soft-place"></a>
 
 ### M2.2 +8 mm 漏斗 PBVS 与两步柔顺 SOFT_PLACE 复测
@@ -102,7 +111,7 @@
 - **关键观测点（对照 `motion.jsonl` 与终端输出）**：
   1. `LOCK_GREEN_TARGET` 满 8 帧后打印 `M2.2 持物 6-DoF 校准 / Held 6-DoF cal`（核对 `depth`、`tilt`、`yaw_off` 是否合理，如 `depth≈10–15 mm`、`tilt≤12°`），此后控制循环 `stack_sample.green_mm` 恒为 `null`（零绿块重拟合，周期降至 ~30 ms）。
   2. 开环转运直达 `+32 mm` 悬停入口进入 `TRACK_HOVER` → `GUARDED_DESCENT` 漏斗精修至 `+8 mm`（`≤12 mm` 自动锁偏航抑制 F5 振荡）。
-  3. 进入 `RELEASE_AND_RETREAT` 后依次记录 `stack_soft_place_unload`（`torque_limit=95`、`goal_tick=present-8`）、`M2.2 soft_plunge`（垂直柔顺下探至 `+1.5 mm`）、`stack_soft_place_guide`（`+15 tick` 导向窄槽驻留 `0.18 s`），随后恢复 `close_torque_limit=220` 全开至 `2150`，空爪沿 `+X_tool` 让位 `4 mm` / 上升 `6 mm` 后垂直抽离并回 `home_deg` 执行 10 帧叠放验收。
+  3. 进入 `RELEASE_AND_RETREAT` 后依次记录 `stack_soft_place_unload`（`torque_limit=95`、`goal_tick=present-8`）、`M2.2 soft_plunge`（垂直柔顺下探至 `+1.5 mm`）、`stack_soft_place_guide`（`+15 tick` 导向窄槽驻留 `0.18 s`），随后恢复 `close_torque_limit=220` 全开至 `2150`，空爪沿 `+X_tool` 水平让位 `4 mm`，停稳后竖直抬高 `12 mm` 并回 `home_deg` 执行 10 帧叠放验收。
   4. 若柔顺下探途中因流断开/急停中断，程序会原地冻结中止并自动恢复夹爪力矩至 `220`，不带松弛夹持上抬；现场先用手托住蓝块再处理。
 
 <a id="m22-fixed-green"></a>
