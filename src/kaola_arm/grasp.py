@@ -63,7 +63,7 @@ def _grasp_directions(cfg, xy, rotation, seed, *, clutter_dirs=()):
                 max_align = max(abs(float(n_unit @ cv)) for cv in clutter_vecs)
                 if max_align > 0.55:
                     clutter_penalty = 25.0 * (max_align - 0.55)
-        for tilt in dict.fromkeys([nominal, float(np.clip(exact, 0., 55.)), 12., 38.]):
+        for tilt in dict.fromkeys([nominal, float(np.clip(exact, 0., 55.)), 12., 18., 32., 38.]):
             z = _approach_axis(radial, tilt)
             dot = normal @ z
             misalignment = _misalignment_deg(dot)
