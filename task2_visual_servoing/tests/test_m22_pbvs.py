@@ -2951,6 +2951,55 @@ class TestM22(unittest.TestCase):
         self.assertIn("Initial green/blue calibration timed out", action.reason)
         self.assertFalse(ctrl.calibrated)
 
+    def test_initial_lock_ignores_compute_age_and_preserves_window_on_dropped_green(self):
+        cfg = load_config()
+        ctrl = StackedPBVSController(cfg, self.kin)
+        machine = M22StateMachine(cfg, self.kin, ctrl)
+        clock = self._clock(start=1.0)
+        cam = GeminiRenderer(cfg)
+        vision = runner._StackVision(cfg, self.kin, cam, machine, clock=clock.monotonic)
+        q = self.q
+        blue_true = held_cube(self.kin, q, ctrl, np.zeros(3), 0., 40., clock.now)
+
+        def slow_detect_blue(*_args, timestamp_s=None, **_kwargs):
+            # 模拟 6-DoF 拟合耗时 0.40 s（大于 external_max_age_s=0.30 s）。
+            clock.sleep(0.40)
+            return replace(blue_true, timestamp_s=timestamp_s, tilt_measured=True,
+                           surface_residual_median_mm=0.6, edge_rmse_px=0.9)
+
+        def fake_fit_green(*_args, timestamp_s=None, **_kwargs):
+            return replace(self.green, timestamp_s=timestamp_s)
+
+        with (patch.object(runner, "detect_held_blue_cube_rgbd", side_effect=slow_detect_blue),
+              patch.object(runner, "fit_cube_pose_rgbd", side_effect=fake_fit_green),
+              patch.object(machine, "_plan_transit", return_value=None)):
+            for i in range(4):
+                cam.render(self.green, blue_true, stamp=clock.now, noise=False)
+                frame = vision.observe(clock.now, q)
+                self.assertIsNotNone(frame)
+                self.assertIsNotNone(frame.green)
+                action = machine.step(clock.now, q, np.zeros(5), frame.green, frame.blue, True,
+                                      frame.hand, frame_timestamp_s=frame.stamp, blue_q_deg=frame.blue_q_image)
+                self.assertEqual(action.kind, ActionType.HOLD)
+            self.assertEqual(len(machine._initial_frames), 4)
+            # 中途缺绿或坏帧应只跳过当前帧，不得清空已累计样本。
+            action = machine.step(clock.now, q, np.zeros(5), None, None, True, frame_timestamp_s=None)
+            self.assertIn("fresh green", action.reason)
+            self.assertEqual(len(machine._initial_frames), 4)
+            for _ in range(4):
+                cam.render(self.green, blue_true, stamp=clock.now, noise=False)
+                frame = vision.observe(clock.now, q)
+                self.assertIsNotNone(frame)
+                machine.step(clock.now, q, np.zeros(5), frame.green, frame.blue, True,
+                             frame.hand, frame_timestamp_s=frame.stamp, blue_q_deg=frame.blue_q_image)
+            # 跨度约 3.2 s（> 旧 2 s 窗口），仍应在 5 s 窗口内一次性完成锁定。
+            self.assertEqual(machine.state, State.TRACK_HOVER)
+            self.assertIsNotNone(machine.locked_green)
+            self.assertTrue(ctrl.calibrated)
+            # 锁定完成后恢复运动阶段 0.3 s 帧龄门限：同一 0.40 s 慢帧必须被丢弃。
+            cam.render(self.green, blue_true, stamp=clock.now, noise=False)
+            self.assertIsNone(vision.observe(clock.now, q))
+
     def test_m22_locked_green_skips_green_detection_and_uses_6dof_only_for_initial_calibration(self):
         cfg = load_config()
         ctrl = StackedPBVSController(cfg, self.kin)

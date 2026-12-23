@@ -16,7 +16,7 @@ from .pbvs_controller import BlueBottomPose, LookAtBothPBVSController, PBVSComma
 
 PLACE_TILT_MAX_DEG = 8.
 INITIAL_LOCK_TIMEOUT_S = 10.
-INITIAL_LOCK_WINDOW_S = 2.
+INITIAL_LOCK_WINDOW_S = 5.
 INITIAL_LOCK_JOINT_SPAN_DEG = .5
 
 
@@ -170,14 +170,19 @@ class M22StateMachine:
         else:
             self._transition(State.TRACK_HOVER, "Transit complete")
 
-    def _fresh(self, now: float, obs: CubePoseEstimate | None, confidence: float) -> bool:
-        return (obs is not None and obs.confidence >= confidence
-                and obs.timestamp_s is not None and 0 <= now - obs.timestamp_s <= self.cfg["external_max_age_s"]
-                and self.kin.point_in_workspace(obs.center_xyz_base_mm[:2]))
+    def _fresh(self, now: float, obs: CubePoseEstimate | None, confidence: float,
+               *, check_age: bool = True) -> bool:
+        if obs is None or obs.confidence < confidence or obs.timestamp_s is None:
+            return False
+        age = now - obs.timestamp_s
+        if age < 0 or (check_age and age > self.cfg["external_max_age_s"]):
+            return False
+        return self.kin.point_in_workspace(obs.center_xyz_base_mm[:2])
 
-    def fresh_green(self, now: float, obs: CubePoseEstimate | None) -> CubePoseEstimate | None:
+    def fresh_green(self, now: float, obs: CubePoseEstimate | None,
+                    *, check_age: bool = True) -> CubePoseEstimate | None:
         height = self.table_z_mm + self.stack["green_expected_height_mm"]
-        if (self._fresh(now, obs, self.cfg["min_green_confidence"])
+        if (self._fresh(now, obs, self.cfg["min_green_confidence"], check_age=check_age)
                 and abs(obs.top_z_mm - height) <= self.stack["green_height_tol_mm"]
                 and (self.locked_green is None or not self._height_invalid(obs, self.locked_green))):
             return obs
@@ -733,15 +738,18 @@ class M22StateMachine:
         dt = self.nominal_dt if self._last is None else float(
             np.clip(now_s-self._last, self.nominal_dt*.5, self.nominal_dt*2.))
         self._last = now_s
+        initial_lock = self.state == State.LOCK_GREEN_TARGET and self.locked_green is None
         # 绿块在 8 帧锁定后写死，不再依赖或消费实时绿块观测。
-        green = None if self.locked_green is not None else self.fresh_green(now_s, green_obs)
+        # 初始静止校准不因单帧拟合耗时超龄丢弃样本，只保留质量与时间戳单调校验。
+        green = None if self.locked_green is not None else self.fresh_green(
+            now_s, green_obs, check_age=not initial_lock)
         hand_stamp = frame_timestamp_s
         if hand_stamp is None and blue_obs is not None:
             hand_stamp = blue_obs.timestamp_s
         if hand_stamp is None and green_obs is not None:
             hand_stamp = green_obs.timestamp_s
         self.update_hand(now_s, hand_intrusion, hand_stamp)
-        if not self._fresh(now_s, blue_obs, self.cfg["min_blue_confidence"]):
+        if not self._fresh(now_s, blue_obs, self.cfg["min_blue_confidence"], check_age=not initial_lock):
             blue_obs = None
         q_blue = q_deg if blue_q_deg is None else blue_q_deg
         # 在 observe_blue 之前即按当前净空更新低位锁偏航标志，避免越过阈值首帧仍污染偏航偏置。
@@ -775,7 +783,6 @@ class M22StateMachine:
             frames.clear()
             return self._hold_initial_lock("Waiting for arm to settle before initial calibration")
         if green is None or (frame_stamp is not None and green.timestamp_s != frame_stamp):
-            frames.clear()
             return self._hold_initial_lock("Waiting for fresh green observation")
         stamp = green.timestamp_s
         while frames and stamp - frames[0].green.timestamp_s > INITIAL_LOCK_WINDOW_S:

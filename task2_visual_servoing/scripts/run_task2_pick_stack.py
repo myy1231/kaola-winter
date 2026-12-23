@@ -1444,11 +1444,12 @@ class _StackVision:
         rgb, depth, stamp = data
         if self._transit_end_s is not None and stamp <= self._transit_end_s:
             return None
-        if not self.machine.frame_is_fresh(self._now(), stamp):
+        initial_lock = self.machine.state == State.LOCK_GREEN_TARGET and self.machine.locked_green is None
+        if not initial_lock and not self.machine.frame_is_fresh(self._now(), stamp):
             return None
         previous = self.latest
         if previous is not None and previous.stamp == stamp:
-            if not self.machine.frame_is_fresh(self._now(), previous.stamp):
+            if not initial_lock and not self.machine.frame_is_fresh(self._now(), previous.stamp):
                 return None
             if self.machine.locked_green is not None and previous.green is not None:
                 self.latest = replace(previous, green=None)
@@ -1534,7 +1535,7 @@ class _StackVision:
             if stamp-self.blue_hint.timestamp_s <= min(.10, self.machine.cfg["external_max_age_s"]):
                 blue, blue_q_image = self.blue_hint, self.blue_hint_q
         self.latest = _StackFrame(rgb, stamp, green, blue, hand, q_image, robot, blue_q_image, depth)
-        return self.latest if self.machine.frame_is_fresh(self._now(), stamp) else None
+        return self.latest if (initial_lock or self.machine.frame_is_fresh(self._now(), stamp)) else None
 
     def overlay(self, frame: _StackFrame) -> np.ndarray:
         canvas = frame.rgb.copy()
