@@ -11,6 +11,9 @@ from ..core.servo_bus import ARM_STEP_CEILING_DEG, STREAM_FEEDBACK_LIMIT_DEG
 from ..perception.wrist_tracker import WristObservation
 
 IBVS_REF_LEAD_LIMIT_DEG = 2.2
+IBVS_ROLL_BRANCH_ENTER_MARGIN_DEG = 1.5
+IBVS_ROLL_BRANCH_EXIT_MARGIN_DEG = 4.5
+IBVS_ROLL_BRANCH_GAIN_MARGIN_DEG = 5.0
 
 
 @dataclass(frozen=True)
@@ -38,17 +41,29 @@ class StackedIBVSController:
         """清零上一帧速度和累积命令参考，避免跨状态或重新获取目标后沿用旧指令。"""
         self.previous = np.zeros(5)
         self._cmd_ref_q: np.ndarray | None = None
+        self._roll_branch_latched = False
 
     @staticmethod
-    def _yaw_edge(rotation: np.ndarray, base_yaw_deg: float) -> tuple[float, np.ndarray, np.ndarray]:
-        # 把两条正交边投到 tool 的 XY 平面，选最接近夹爪对齐轴的一条。
-        # 在两边等价的位置会切换分支，雅可比只对当前选中的边求导。
+    def _yaw_edges(rotation: np.ndarray, base_yaw_deg: float) -> list[tuple[float, np.ndarray, np.ndarray]]:
+        # 把两条正交边投到 tool 的 XY 平面；误差均落在 [-90, 90) deg。
         angles = np.deg2rad(base_yaw_deg + np.array([0.0, 90.0]))
         edges = np.column_stack((np.cos(angles), np.sin(angles), [0.0, 0.0]))
         projected = edges @ rotation[:, :2]
         errors = (np.rad2deg(np.arctan2(projected[:, 1], projected[:, 0])) + 90.0) % 180.0 - 90.0
-        index = int(np.argmin(abs(errors)))
-        return float(errors[index]), edges[index], projected[index]
+        return [(float(errors[i]), edges[i], projected[i]) for i in range(2)]
+
+    @classmethod
+    def _yaw_edge(cls, rotation: np.ndarray, base_yaw_deg: float) -> tuple[float, np.ndarray, np.ndarray]:
+        # 默认选最接近夹爪对齐轴的一条边，雅可比只对当前选中的边求导。
+        return min(cls._yaw_edges(rotation, base_yaw_deg), key=lambda item: abs(item[0]))
+
+    @staticmethod
+    def _edge_yaw_jacobian(rotation: np.ndarray, axes: np.ndarray,
+                           edge: np.ndarray, projected: np.ndarray) -> np.ndarray:
+        x, y = projected
+        dx = np.cross(axes, rotation[:, 0]) @ edge
+        dy = np.cross(axes, rotation[:, 1]) @ edge
+        return (x * dy - y * dx) / max(x * x + y * y, 1e-12)
 
     def roll_error(self, q_deg: np.ndarray, obs: WristObservation) -> float:
         """用已校正透视的顶面边求偏航误差（deg），供抓取门限判断。"""
@@ -61,11 +76,41 @@ class StackedIBVSController:
     def yaw_error_and_jacobian(self, q_deg: np.ndarray, obs: WristObservation) -> tuple[float, np.ndarray]:
         """返回偏航误差（deg）和五轴导数（误差 rad / 电机 rad）。"""
         rotation, axes = self.kin.tool_rotation_and_axes(q_deg)
-        error, edge, (x, y) = self._yaw_edge(rotation, obs.base_yaw_deg)
-        dx = np.cross(axes, rotation[:, 0]) @ edge
-        dy = np.cross(axes, rotation[:, 1]) @ edge
-        J_yaw = (x * dy - y * dx) / max(x * x + y * y, 1e-12)
-        return error, J_yaw
+        error, edge, projected = self._yaw_edge(rotation, obs.base_yaw_deg)
+        return error, self._edge_yaw_jacobian(rotation, axes, edge, projected)
+
+    def _yaw_task(self, q_deg: np.ndarray, obs: WristObservation, *,
+                  allow_branch_switch: bool) -> tuple[float, np.ndarray]:
+        """求偏航任务误差与雅可比；悬停跟踪时若最短边将触/越 F5 限位则切到安全的正交等价边。"""
+        rotation, axes = self.kin.tool_rotation_and_axes(q_deg)
+        candidates = self._yaw_edges(rotation, obs.base_yaw_deg)
+        short_item, alt_item = sorted(candidates, key=lambda item: abs(item[0]))
+        short_err, short_edge, short_proj = short_item
+        short_jac = self._edge_yaw_jacobian(rotation, axes, short_edge, short_proj)
+        if not allow_branch_switch:
+            self._roll_branch_latched = False
+            return short_err, short_jac
+
+        alt_err, alt_edge, alt_proj = alt_item
+        alt_jac = self._edge_yaw_jacobian(rotation, axes, alt_edge, alt_proj)
+        if abs(short_jac[4]) <= 0.3 or abs(alt_jac[4]) <= 0.3:
+            self._roll_branch_latched = False
+            return short_err, short_jac
+
+        low, high = float(self.bounds[0][4]), float(self.bounds[1][4])
+        short_target = float(q_deg[4]) - short_err / float(short_jac[4])
+        alt_target = float(q_deg[4]) - alt_err / float(alt_jac[4])
+        short_margin = min(short_target - low, high - short_target)
+        alt_margin = min(alt_target - low, high - alt_target)
+        threshold = (IBVS_ROLL_BRANCH_EXIT_MARGIN_DEG
+                     if self._roll_branch_latched else IBVS_ROLL_BRANCH_ENTER_MARGIN_DEG)
+        if (short_margin < threshold
+                and alt_margin >= max(IBVS_ROLL_BRANCH_EXIT_MARGIN_DEG,
+                                      short_margin + IBVS_ROLL_BRANCH_GAIN_MARGIN_DEG)):
+            self._roll_branch_latched = True
+            return alt_err, alt_jac
+        self._roll_branch_latched = False
+        return short_err, short_jac
 
     def _brake(self, q_deg: np.ndarray, velocity: np.ndarray, tcp: np.ndarray,
                Jtcp: np.ndarray) -> tuple[np.ndarray, bool]:
@@ -135,7 +180,10 @@ class StackedIBVSController:
         # 期望绿十字也随斜装相机和 TCP 移动。误差是观测减期望，故 J_err = J_img - J_star。
         J_err = J_img - J_star
 
-        yaw_error, J_yaw = self.yaw_error_and_jacobian(q_deg, wrist_obs)
+        yaw_error, J_yaw = self._yaw_task(
+            q_deg, wrist_obs,
+            allow_branch_switch=xy_enabled and not descent and wrist_obs.orientation_valid,
+        )
         yaw_dot = 0.0
         if xy_enabled and wrist_obs.orientation_valid:
             if abs(yaw_error) > cfg["yaw_deadband_deg"]:

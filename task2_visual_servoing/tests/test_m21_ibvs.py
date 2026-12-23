@@ -2815,6 +2815,65 @@ class M21Test(unittest.TestCase):
                     self.assertTrue(real_res.passed, real_res)
                     self.assertLessEqual(real_res.shift_px, 4.0)
 
+    def test_ibvs_switches_orthogonal_yaw_branch_near_roll_limits(self):
+        # 复现 020534-KK4xla：F5 顶死 -150° 下限且最短边目标在 -153.4° 不可达时，切到正交安全分支（~-68°）。
+        controller = StackedIBVSController(self.cfg, self.kin)
+        stuck_q = np.array([-37.41, -9.45, 8.79, 73.63, -149.32])
+        cube_xy = np.array([249.56, 121.27, 37.96])
+        obs_stuck = replace(self.observe(stuck_q, cube_xy), base_yaw_deg=54.17, orientation_valid=True)
+        cmd = controller.solve(stuck_q, obs_stuck, 37.96, 102.96, 25.0, 1 / 30)
+        self.assertGreater(cmd.q_next_deg[4], stuck_q[4])
+        self.assertLess(cmd.yaw_error_deg, -45.0)
+        self.assertTrue(controller._roll_branch_latched)
+
+        # 闭环收敛验证：F5 从 -149.32° 平滑回转至 ~-68°，偏航误差收敛且远离上下限。
+        q = stuck_q.copy()
+        for _ in range(150):
+            obs = replace(self.observe(q, cube_xy), base_yaw_deg=54.17, orientation_valid=True)
+            step = controller.solve(q, obs, 37.96, 102.96, 25.0, 1 / 30)
+            q = step.q_next_deg
+        self.assertGreater(q[4], -100.0)
+        self.assertLess(q[4], -40.0)
+        self.assertLess(abs(controller.roll_error(q, replace(self.observe(q, cube_xy), base_yaw_deg=54.17, orientation_valid=True))), 1.0)
+        self.assertFalse(controller._roll_branch_latched)
+
+        # 刚跨过 ±45° 边界（t=23.40）：应直接朝安全分支转向，不再往 -150° 下探。
+        controller.reset()
+        early_q = np.array([-36.0, -8.5, 7.5, 73.8, -117.85])
+        obs_early = replace(self.observe(early_q, cube_xy), base_yaw_deg=53.8, orientation_valid=True)
+        early_cmd = controller.solve(early_q, obs_early, 37.96, 102.96, 25.0, 1 / 30)
+        self.assertGreater(early_cmd.q_next_deg[4], early_q[4])
+
+        # 缓降模式下不切换正交分支，避免贴近方块时突然大角回转。
+        controller.reset()
+        descent_cmd = controller.solve(stuck_q, obs_stuck, 37.96, 102.96, 25.0, 1 / 30, descent=True)
+        self.assertGreater(descent_cmd.yaw_error_deg, 0.0)
+        self.assertLess(abs(descent_cmd.yaw_error_deg), 10.0)
+        self.assertFalse(controller._roll_branch_latched)
+
+        # 对称验证接近 -25° 上限且最短边目标越界时，向负方向切到安全分支。
+        controller.reset()
+        q_high = self.pose(roll=-26.0, tilt=25.0)
+        tool_yaw = self.kin.tool_yaw_deg(q_high)
+        obs_high = replace(self.observe(q_high, [230, -20, 60]), base_yaw_deg=tool_yaw + 5.0, orientation_valid=True)
+        high_cmd = controller.solve(q_high, obs_high, 60.0, 125.0, 25.0, 1 / 30)
+        self.assertLess(high_cmd.q_next_deg[4], q_high[4])
+        self.assertGreater(high_cmd.yaw_error_deg, 45.0)
+        self.assertTrue(controller._roll_branch_latched)
+
+        # 目标本来就在安全区中央时保持最短边，不触发切换。
+        controller.reset()
+        q_mid = self.pose(roll=-90.0, tilt=25.0)
+        obs_mid = replace(self.observe(q_mid, [230, -20, 60]), base_yaw_deg=self.kin.tool_yaw_deg(q_mid) + 12.0, orientation_valid=True)
+        mid_cmd = controller.solve(q_mid, obs_mid, 60.0, 125.0, 25.0, 1 / 30)
+        self.assertLess(abs(mid_cmd.yaw_error_deg), 20.0)
+        self.assertFalse(controller._roll_branch_latched)
+
+        # reset() 清空分支锁存。
+        controller._roll_branch_latched = True
+        controller.reset()
+        self.assertFalse(controller._roll_branch_latched)
+
 
 if __name__ == "__main__":
     unittest.main()
