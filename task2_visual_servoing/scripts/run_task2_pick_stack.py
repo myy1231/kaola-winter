@@ -1915,6 +1915,7 @@ def _run_stack(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini30
     prev_time = None
     prev_state = None
     hold = False
+    initial_hold_s: float | None = None
     last_hold_reason: str | None = None
     shown_warning = False
     logged_blue_cal = False
@@ -1928,7 +1929,10 @@ def _run_stack(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini30
         q = actual[:5]
         qdot = np.zeros(5) if prev_pose is None else np.deg2rad(q-prev_pose)/max(.001, stamp-prev_time)
         prev_pose, prev_time = q.copy(), stamp
-        frame = vision.observe(stamp, q)
+        initial_lock = machine.state == State.LOCK_GREEN_TARGET and machine.locked_green is None
+        frame = None if initial_lock and initial_hold_s is None else vision.observe(stamp, q)
+        if initial_lock and frame is not None and frame.stamp <= initial_hold_s:
+            frame = None
         holding = live.holding_ok(ticks["gripper"]) if machine.state != State.DONE else True
         action = machine.step(
             time.monotonic(), q, qdot, None if frame is None else frame.green,
@@ -1981,7 +1985,9 @@ def _run_stack(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini30
             print(
                 f"M2.2 持物 6-DoF 校准 / Held 6-DoF cal  depth={cal['grasp_depth_mm']} mm "
                 f"tilt={cal['tilt_deg']}° yaw_off={cal['yaw_offset_deg']}° "
-                f"delta={cal['offset_delta_mm']} mm (n={cal['samples']})",
+                f"delta={cal['offset_delta_mm']} mm "
+                f"(n={cal['samples']}/{cal['window_frames']}, "
+                f"spread={cal['position_spread_mm']} mm / {cal['rotation_spread_deg']}°)",
                 flush=True,
             )
             if log is not None:
@@ -2040,6 +2046,8 @@ def _run_stack(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini30
             if not hold:
                 live.arm.hold_current_pose(live.bounds, preserve_gripper_goal=True)
                 hold = True
+                if initial_lock:
+                    initial_hold_s = time.monotonic()
             if action.reason and action.reason != last_hold_reason:
                 _report_hold(live, "M2.2", machine.state.name, action.reason)
                 last_hold_reason = action.reason

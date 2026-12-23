@@ -2843,6 +2843,114 @@ class TestM22(unittest.TestCase):
         self.assertIn("Extra operator action required.", output)
         self.assertEqual(output.count("Already included note."), 1)
 
+    def test_stack_counts_only_frames_exposed_after_initial_hold(self):
+        cfg = load_config()
+        ctrl = StackedPBVSController(cfg, self.kin)
+        machine = M22StateMachine(cfg, self.kin, ctrl)
+        arm = Mock()
+        q = self.q
+        arm.motor_snapshot.return_value = np.r_[q, 45.], {"gripper": 1818}
+        clock = self._clock(start=1.)
+        live = SimpleNamespace(arm=arm, bounds=self.kin.bounds, args=runner._arguments([]),
+                               poll=lambda: False, holding_ok=lambda _: True)
+        seen = []
+
+        def observe(*_args):
+            arm.hold_current_pose.assert_called_once_with(self.kin.bounds, preserve_gripper_goal=True)
+            stamp = .99 if not seen else clock.now
+            seen.append(stamp)
+            blue = held_cube(self.kin, q, ctrl, np.zeros(3), 0., 40., stamp)
+            return runner._StackFrame(None, stamp, replace(self.green, timestamp_s=stamp),
+                                      blue, "clear", q, None, q)
+
+        with (patch.object(runner, "time", clock),
+              patch.object(runner, "M22StateMachine", return_value=machine),
+              patch.object(runner, "_StackVision", return_value=SimpleNamespace(observe=observe)),
+              patch.object(machine, "_plan_transit", side_effect=RuntimeError("stop at planning")),
+              redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "stop at planning")):
+            runner._run_stack(cfg, self.kin, live, None, None)
+        self.assertEqual(len(seen), 9)
+        self.assertEqual(machine.blue_calibration["samples"], 8)
+
+    def test_initial_lock_counts_only_synchronized_blue_fits(self):
+        cfg = load_config()
+        ctrl = StackedPBVSController(cfg, self.kin)
+        machine = M22StateMachine(cfg, self.kin, ctrl)
+        q = self.q
+        previous_blue = None
+        with patch.object(machine, "_plan_transit", return_value=None) as plan:
+            for i in range(8):
+                stamp = i / 30.
+                green = replace(self.green, timestamp_s=stamp)
+                blue = held_cube(self.kin, q, ctrl, np.zeros(3), 0., 40., stamp)
+                if i == 1:
+                    blue = previous_blue
+                elif i in (0, 2, 3, 4):
+                    blue = replace(blue, tilt_measured=False)
+                previous_blue = blue
+                for _ in range(2):
+                    action = machine.step(stamp, q, np.zeros(5), green, blue, True, frame_timestamp_s=stamp)
+                    self.assertEqual(action.kind, ActionType.HOLD)
+            self.assertFalse(ctrl.calibrated)
+            self.assertIsNone(machine.locked_green)
+            plan.assert_not_called()
+
+            for i in (8, 9):
+                stamp = i / 30.
+                blue = held_cube(self.kin, q, ctrl, np.zeros(3), 0., 40., stamp)
+                machine.step(stamp, q, np.zeros(5), replace(self.green, timestamp_s=stamp),
+                             blue, True, frame_timestamp_s=stamp)
+            plan.assert_called_once()
+            self.assertEqual(machine.state, State.TRACK_HOVER)
+            self.assertEqual(machine.blue_calibration["samples"], 5)
+            self.assertEqual(machine.blue_calibration["window_frames"], 8)
+
+    def test_initial_lock_resamples_after_motion_and_rejects_inconsistent_latest_fit(self):
+        cfg = load_config()
+        ctrl = StackedPBVSController(cfg, self.kin)
+        machine = M22StateMachine(cfg, self.kin, ctrl)
+        stamp = 0.
+        q = self.q.copy()
+
+        def sample(*, slip=0., twist=0.):
+            nonlocal stamp
+            stamp += .04
+            blue = held_cube(self.kin, q, ctrl, np.array([0., 0., slip]), twist, 40., stamp)
+            return machine.step(stamp, q, np.zeros(5), replace(self.green, timestamp_s=stamp),
+                                blue, True, frame_timestamp_s=stamp)
+
+        with patch.object(machine, "_plan_transit", return_value=None) as plan:
+            for _ in range(7):
+                sample()
+            q[0] += .7
+            self.assertIn("Arm moved", sample().reason)
+            for _ in range(7):
+                sample()
+            self.assertIn("five consistent", sample(slip=5., twist=12.).reason)
+            self.assertFalse(ctrl.calibrated)
+            self.assertIsNone(machine.locked_green)
+            plan.assert_not_called()
+            sample()
+            self.assertEqual(machine.blue_calibration["samples"], 7)
+            plan.assert_called_once()
+
+    def test_initial_lock_times_out_when_no_consistent_window_becomes_available(self):
+        cfg = load_config()
+        q = self.q
+        ctrl = StackedPBVSController(cfg, self.kin)
+        machine = M22StateMachine(cfg, self.kin, ctrl, track_only=True)
+        for i in range(8):
+            stamp = i / 30.
+            blue = held_cube(self.kin, q, ctrl, np.zeros(3), (-1)**i * 12., 40., stamp)
+            action = machine.step(stamp, q, np.zeros(5), replace(self.green, timestamp_s=stamp),
+                                  blue, True, frame_timestamp_s=stamp)
+            self.assertEqual(action.kind, ActionType.HOLD)
+        self.assertIn("five consistent", action.reason)
+        action = machine.step(10., q, np.zeros(5), None, None, True)
+        self.assertEqual(action.kind, ActionType.ABORT)
+        self.assertIn("Initial green/blue calibration timed out", action.reason)
+        self.assertFalse(ctrl.calibrated)
+
     def test_m22_locked_green_skips_green_detection_and_uses_6dof_only_for_initial_calibration(self):
         cfg = load_config()
         ctrl = StackedPBVSController(cfg, self.kin)

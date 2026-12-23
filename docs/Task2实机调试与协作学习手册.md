@@ -4,6 +4,8 @@
 > **编写原则**：与即将开展的真机调试、参数微调、异常排障强相关的内容**结合当前代码逐层讲透**；纯数学推导和外围理论**只讲工程直觉并附优质外部链接**。  
 > **适用代码基线**：独立目录 [task2_visual_servoing/](../task2_visual_servoing/)（不改动 Task 1 的 `src/` 与 `config/local.json`）及 2026-12-11 重固机位封板标定 [gemini305_calibration.json](../task2_visual_servoing/config/gemini305_calibration.json)。
 >
+> **12 月 23 日 [转运前静止校准](#m22-fixed-green)**　五轴原位保持，夹爪维持夹持。8 帧窗口内至少 5 帧蓝块拟合一致才转运，10 s 内未通过会报告校准超时。
+>
 > **12 月 23 日 [柔顺放置后直接抬升](#soft-direct-lift)**　全开后等高让位 4 mm，再上抬 12 mm 回家。全开确认后即停止核验叠块净空。响应模型已回家，待现场验证。
 >
 > **12 月 23 日 [M2.2 +8 mm 漏斗 PBVS 与两步柔顺 SOFT_PLACE](#m22-pbvs-soft-place)**　绿块 8 帧锁定后彻底写死（后续控制循环不再跑绿块检测），同步 6-DoF 一次校准持物倾角/吃深/偏航；PBVS 终修停稳 `+8 mm` 后执行两步柔顺放置（先降力矩 `95` 卸预紧下探至 `+1.5 mm`，到位增 `+15 tick` 导向驻留 `0.18 s` 再满力矩全开至 `2150`，空爪沿 `+X_tool` 让位 `4 mm` 撤离回 Home）。离线单测、8 组仿真、实录回放与 Codex QA 全过，待受监护实机验证。
@@ -64,7 +66,7 @@
 - [第 0 章：全局地图与四步渐进式真机开跑](#第-0-章全局地图与四步渐进式真机开跑)
   - [全开确认、水平让位与直接抬升](#soft-direct-lift)
   - [M2.2 +8 mm 漏斗 PBVS 与两步柔顺 SOFT_PLACE 复测](#m22-pbvs-soft-place)
-  - [M2.2 固定绿块与等待原因](#m22-fixed-green)
+  - [M2.2 静止校准、固定绿块与等待原因](#m22-fixed-green)
   - [M2.2 转运停稳与全流程复测](#m22-transit-0134)
   - [持物保护与抬升视觉复核排查](#post-lift-check)
   - [初始悬停默认预对准与回退](#hover-prealign)
@@ -109,18 +111,18 @@
   - 已持物单测 M2.2：`scripts/task2-so101-save stack --show --save-frames`
   - 完整 M2.1→M2.2 联动：`scripts/task2-so101-save full --save-frames`
 - **关键观测点（对照 `motion.jsonl` 与终端输出）**：
-  1. `LOCK_GREEN_TARGET` 满 8 帧后打印 `M2.2 持物 6-DoF 校准 / Held 6-DoF cal`（核对 `depth`、`tilt`、`yaw_off` 是否合理，如 `depth≈10–15 mm`、`tilt≤12°`），此后控制循环 `stack_sample.green_mm` 恒为 `null`（零绿块重拟合，周期降至 ~30 ms）。
+  1. `LOCK_GREEN_TARGET` 通过同帧静止校准后打印 `M2.2 持物 6-DoF 校准 / Held 6-DoF cal`。查 `n`、`spread` 和估计吃深、倾角、偏航，此后的控制循环不再拟合绿块。
   2. 开环转运直达 `+32 mm` 悬停入口进入 `TRACK_HOVER` → `GUARDED_DESCENT` 漏斗精修至 `+8 mm`（`≤12 mm` 自动锁偏航抑制 F5 振荡）。
   3. 进入 `RELEASE_AND_RETREAT` 后依次记录 `stack_soft_place_unload`（`torque_limit=95`、`goal_tick=present-8`）、`M2.2 soft_plunge`（垂直柔顺下探至 `+1.5 mm`）、`stack_soft_place_guide`（`+15 tick` 导向窄槽驻留 `0.18 s`），随后恢复 `close_torque_limit=220` 全开至 `2150`，空爪沿 `+X_tool` 水平让位 `4 mm`，停稳后竖直抬高 `12 mm` 并回 `home_deg` 执行 10 帧叠放验收。
   4. 若柔顺下探途中因流断开/急停中断，程序会原地冻结中止并自动恢复夹爪力矩至 `220`，不带松弛夹持上抬；现场先用手托住蓝块再处理。
 
 <a id="m22-fixed-green"></a>
 
-### M2.2 固定绿块与等待原因
+### M2.2 静止校准、固定绿块与等待原因
 
-先放好绿块，全程保持静止。执行 [转运复测](#m22-transit-0134) 时，首次看到 `Collecting initial green observations` 表示正在收集 8 个不同时间戳的有效观测。锁定后，单帧绿块 XY 和偏航波动不再触发重锁。即使保护回抬后短暂进入 `LOCK_GREEN_TARGET`，也会继续使用首次位置。若绿块被碰动，立即停止，重新摆放并核对持物状态。
+先放好绿块并全程保持静止。初次进入 `LOCK_GREEN_TARGET` 时机械臂保持五轴当前位置，夹爪维持原夹持目标。看到 `Collecting initial green and blue observations` 时正在收集默认 8 帧。蓝块必须与绿块来自同一张同步 RGB-D，至少 5 帧 6-DoF 拟合一致才能开始转运。锁定后即使保护回抬重新进入 `LOCK_GREEN_TARGET`，也继续使用原目标和持物校准。若绿块被碰动，立即停止，重新摆放并核对持物状态。
 
-若仍等待，查 `motion.jsonl` 的 `stack_sample.reason`、双块置信度与时间戳。缺帧、顶高不可信或蓝块不可见仍可能停等。只看 `STREAM_JOINTS` 周期的 `dxy_mm`、`dyaw_deg`、`dz_mm` 判断收敛，HOLD 行可能保留前一条命令的误差。触地与开爪仍核对实测蓝绿相对位姿。参见[01:48 日志与深度对照](Task2视觉伺服与深度感知规划.md#m22-fixed-green)。
+若仍等待，查看 `stack_sample.reason`。关节移动会清空窗口，蓝块缺测或拟合差异过大时会在原位补采，满 10 s 会报告校准超时。优先核对高位是否停稳、夹持是否滑移、蓝块是否遮挡或缺深度，再查日志中的双块置信度和帧时间。成功时 `stack_blue_calibration` 记录入选帧数、窗口帧数和拟合离散程度。只用 `STREAM_JOINTS` 周期的 `dxy_mm`、`dyaw_deg`、`dz_mm` 判断闭环收敛。参见[校准判据与实录对照](Task2视觉伺服与深度感知规划.md#stack-static-calibration)。
 
 <a id="m22-transit-0134"></a>
 

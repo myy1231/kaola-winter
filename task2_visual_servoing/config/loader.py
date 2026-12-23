@@ -206,7 +206,8 @@ def _validate_stack(cfg: dict, table_z_mm: float, close_torque_limit: int = 220)
                 if key != "weights" and value != sorted(set(value)):
                     raise ValueError(f"{key} must be strictly increasing")
             elif key.endswith("_frames") or key == "hand_min_area_px":
-                if type(value) is not int or not 1 <= value <= count_limits.get(key, math.inf):
+                minimum = 5 if key == "green_lock_frames" else 1
+                if type(value) is not int or not minimum <= value <= count_limits.get(key, math.inf):
                     raise ValueError(f"Invalid m22_stack.{key}")
             elif key == "hand_intrusion_enabled":
                 if type(value) is not bool:

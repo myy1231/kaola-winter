@@ -90,95 +90,77 @@ class LookAtBothPBVSController:
             self._live_yaw_offset = None
 
     def calibrate_held_pose(self, samples: list[tuple[np.ndarray, CubePoseEstimate]]) -> dict[str, object] | None:
-        """用静止高位 6-DoF 样本一次性校准持物在 tool 系下的倾角、实际吃深和偏航。"""
-        if not samples:
-            return None
+        """静止窗口内至少五个一致的 6-DoF 拟合才能更新持物几何。"""
         max_surf = float(self.cfg.get("max_surface_residual_mm", 2.2))
         max_off = float(self.cfg["max_visual_offset_mm"])
         base_off = self._uncalibrated_bottom_offset_tool_mm
         base_rot = self._uncalibrated_rotation_tool
+        offsets, rotations, accepted_indices = [], [], []
+        for index, (q_deg, obs) in enumerate(samples):
+            if (not obs.tilt_measured or obs.rotation_base_cube is None
+                    or not np.isfinite(obs.rotation_base_cube).all()
+                    or not np.isfinite(obs.edge_rmse_px) or obs.edge_rmse_px > 2.5
+                    or (obs.surface_residual_median_mm is not None
+                        and not 0.0 <= obs.surface_residual_median_mm <= max_surf)
+                    or not obs.confidence >= self.min_confidence):
+                continue
+            tcp = self.kin.forward_tcp(q_deg, self.kin.tcp_offset_mm)
+            offset = tcp[:3, :3].T @ (obs.bottom_center(self.edge_mm) - tcp[:3, 3])
+            if not np.linalg.norm(offset - base_off) <= max_off * 1.5:
+                continue
+            raw = tcp[:3, :3].T @ obs.rotation_base_cube
+            rotation = max((raw @ rotation_z(k) for k in (0., 90., 180., 270.)),
+                           key=lambda candidate: float(np.trace(candidate.T @ base_rot)))
+            if rotation[:, 2] @ base_rot[:, 2] < np.cos(np.deg2rad(20.)):
+                continue
+            accepted_indices.append(index)
+            offsets.append(offset)
+            rotations.append(rotation)
 
-        def collect(require_measured_tilt: bool, tight_quality: bool):
-            out = []
-            for q_deg, obs in samples:
-                if obs is None or obs.confidence < self.min_confidence:
-                    continue
-                if require_measured_tilt and not obs.tilt_measured:
-                    continue
-                if tight_quality:
-                    if obs.edge_rmse_px > 2.5:
-                        continue
-                    if obs.surface_residual_median_mm is not None and obs.surface_residual_median_mm > max_surf:
-                        continue
-                tcp = self.kin.forward_tcp(q_deg, self.kin.tcp_offset_mm)
-                off_tool = tcp[:3, :3].T @ (obs.bottom_center(self.edge_mm) - tcp[:3, 3])
-                if float(np.linalg.norm(off_tool - base_off)) > max_off * 1.5:
-                    continue
-                rot_tool = None
-                if obs.rotation_base_cube is not None:
-                    R_raw = tcp[:3, :3].T @ obs.rotation_base_cube
-                    best_R = max((R_raw @ rotation_z(k) for k in (0., 90., 180., 270.)),
-                                 key=lambda mat: float(np.trace(mat.T @ base_rot)))
-                    normal_cos = float(np.clip(best_R[:, 2] @ base_rot[:, 2], -1., 1.))
-                    if float(np.rad2deg(np.arccos(normal_cos))) > 20.0:
-                        continue
-                    rot_tool = best_R
-                yaw_off = float(wrap_angle_90(obs.yaw_deg - self._tool_yaw(q_deg)))
-                out.append((q_deg, off_tool, rot_tool, yaw_off))
-            return out
-
-        valid = collect(True, True)
-        if len(valid) < 3:
-            valid = collect(True, False)
-        if not valid:
-            valid = collect(False, False)
-        if not valid:
+        if len(offsets) < 5 or accepted_indices[-1] != len(samples) - 1:
             return None
 
-        offsets = np.stack([item[1] for item in valid])
-        off_med = np.median(offsets, axis=0)
+        offsets = np.stack(offsets)
+        rotations = Rotation.from_matrix(np.stack(rotations))
+        ref_rotation = Rotation.from_matrix(base_rot)
+        rotvecs = (ref_rotation.inv() * rotations).as_rotvec()
+        median_rotation = ref_rotation * Rotation.from_rotvec(np.median(rotvecs, axis=0))
+        pos_error = np.linalg.norm(offsets - np.median(offsets, axis=0), axis=1)
+        rot_error_deg = np.rad2deg((median_rotation.inv() * rotations).magnitude())
+        inliers = (pos_error <= 3.0) & (rot_error_deg <= 5.0)
+        count = int(np.count_nonzero(inliers))
+        if count < 5 or not inliers[-1]:
+            return None
+
+        off_med = np.median(offsets[inliers], axis=0)
         delta = off_med - base_off
         norm = float(np.linalg.norm(delta))
         if norm > max_off:
             off_med = base_off + delta * (max_off / norm)
+        R_tool_cube = (ref_rotation * Rotation.from_rotvec(np.median(rotvecs[inliers], axis=0))).as_matrix()
+        q_ref = samples[-1][0]
+        R_base_cal = self.kin.forward_tool(q_ref)[:3, :3] @ R_tool_cube
+        yaw_base_cal = float(np.rad2deg(np.arctan2(R_base_cal[1, 0], R_base_cal[0, 0])))
+        yaw_report = wrap_angle_90(yaw_base_cal - self._tool_yaw(q_ref))
+        tilt_cos = float(np.clip(R_tool_cube[:, 2] @ base_rot[:, 2], -1., 1.))
 
-        # 用四倍角圆周均值融合相对偏航，避免在 ±45° 接缝处跳变。
-        ang4 = np.deg2rad([4.0 * item[3] for item in valid])
-        yaw_med = float(wrap_angle_90(np.rad2deg(np.arctan2(np.sin(ang4).mean(), np.cos(ang4).mean())) / 4.0))
-
-        rot_items = [(item[0], item[2]) for item in valid if item[2] is not None]
-        tilt_deg = 0.0
-        if rot_items:
-            rvs = np.stack([Rotation.from_matrix(base_rot.T @ mat).as_rotvec() for _, mat in rot_items])
-            rv_med = np.median(rvs, axis=0)
-            R_tool_cube = base_rot @ Rotation.from_rotvec(rv_med).as_matrix()
-            # 直接将校准后的刚体旋转写入 nominal_rotation_tool，任意俯角/肩角下均可由 3D 旋转精确投影偏航。
-            self.nominal_rotation_tool = R_tool_cube
-            q_ref = rot_items[-1][0]
-            R_base_cal = self.kin.forward_tool(q_ref)[:3, :3] @ R_tool_cube
-            yaw_base_cal = float(np.rad2deg(np.arctan2(R_base_cal[1, 0], R_base_cal[0, 0])))
-            yaw_report = float(wrap_angle_90(yaw_base_cal - self._tool_yaw(q_ref)))
-            tilt_cos = float(np.clip(R_tool_cube[:, 2] @ base_rot[:, 2], -1., 1.))
-            tilt_deg = float(np.rad2deg(np.arccos(tilt_cos)))
-            self._grasp_yaw_offset_deg = 0.0
-        else:
-            yaw_report = yaw_med
-            self._grasp_yaw_offset_deg = yaw_med
-
-        self.nominal_bottom_offset_tool_mm = off_med.copy()
+        self.nominal_rotation_tool = R_tool_cube
+        self.nominal_bottom_offset_tool_mm = off_med
         self._grasp_offset_tool_mm = np.zeros(3)
+        self._grasp_yaw_offset_deg = 0.
         self._yaw_initialized = True
         self._live_offset = None
         self._live_yaw_offset = None
         self._calibrated = True
-        est_grasp_depth_mm = float(self.edge_mm - off_med[2])
         return {
-            "samples": len(valid),
-            "tilt_samples": len(rot_items),
-            "grasp_depth_mm": round(est_grasp_depth_mm, 2),
-            "tilt_deg": round(tilt_deg, 2),
-            "yaw_offset_deg": round(yaw_report, 2),
+            "samples": count,
+            "tilt_samples": count,
+            "grasp_depth_mm": round(float(self.edge_mm - off_med[2]), 2),
+            "tilt_deg": round(float(np.rad2deg(np.arccos(tilt_cos))), 2),
+            "yaw_offset_deg": round(float(yaw_report), 2),
             "offset_delta_mm": (off_med - base_off).round(2).tolist(),
+            "position_spread_mm": round(float(pos_error[inliers].max()), 2),
+            "rotation_spread_deg": round(float(rot_error_deg[inliers].max()), 2),
         }
 
     def _tool_yaw(self, q_deg: np.ndarray) -> float:

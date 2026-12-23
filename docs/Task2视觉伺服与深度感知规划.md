@@ -2,6 +2,8 @@
 
 ## 共享进度 · 实机与 P0（2026-12-23）
 
+- **12 月 23 日 [转运前静止校准](#stack-static-calibration)**　保持五轴和夹持后，同窗收集 8 帧绿块并要求至少 5 帧一致的蓝块 6-DoF。01:59 实录 5/8 入选，仍能规划转运。缺测或漂移先停等重采，10 s 未通过则明确中止。待受监护实测。
+
 - **12 月 23 日 [完整路径择优](#stack-complete-path)**　保留 F5 安全范围和蓝块 8° 上限，按完整可行路径回溯。01:59 起姿离线规划 93→95/108，原通过组均保留。带响应回放中实录与第一反例回家，第二反例仍在柔顺下探时量化拒绝。待查低位反馈与实机耗时，未动仿真平台。
 
 - **12 月 23 日 [柔顺放置后直接抬升](#soft-direct-lift)**　确认全开后水平让位 4 mm，再上抬 12 mm 回 Home。全开确认后即取消叠块包络检查。8 组静止回归通过，01:59 摆位带响应模型已回家，待实机验证。
@@ -92,6 +94,7 @@
 | [五、独立代码基线与 Task 1 迁移规范](#五独立代码基线与-task-1-迁移规范) | `task2_visual_servoing/` 隔离边界与只读复用资产 |
 | [Task 2 运行日志路径](#task2-run-log-path) | E 盘写入、原路径回放与离线验证 |
 | [六、前置依赖与已封板标定基线](#六前置依赖与已封板标定基线) | 2026-12-11 封板指标、2026-12-19 实机事故排查（掉高/误锁/自检/自臂遮挡） |
+| [转运前静止校准](#stack-static-calibration) | 五轴与夹爪保持、同帧采样、蓝块一致性、实录缺帧回放 |
 | [完整路径择优](#stack-complete-path) | 偏航分支回溯、关节余量、撤离预检及两组反例的执行边界 |
 | [柔顺放置后直接抬升](#soft-direct-lift) | 全开后的检查边界、水平让位、直接抬升与响应回放 |
 | [联动中断排查](#m22-stop-review) | 01:59 残尾、MuJoCo 浅抓、转运拒绝、悬停超时及柔顺释放对照 |
@@ -298,6 +301,18 @@ Task 2 旨在将系统从 Task 1 的 **“静态开环规划 + 悬停精修（Lo
       2. **线程安全位姿反馈、防缓存复活与 3D/遮挡守卫**：[servo_bus.py](../task2_visual_servoing/core/servo_bus.py) 新增 `set_pose_listener` 在每次 `motor_snapshot()` 上报读写中点时刻与 5 轴实测角；[task2.json](../task2_visual_servoing/config/task2.json) / [loader.py](../task2_visual_servoing/config/loader.py) 新增 `gemini305.{max_cube_top_z_mm=115.0, max_cube_footprint_mm=85.0, robot_mask_dilate_px=4, robot_pose_max_age_s=0.5}`；[gemini305_rgbd.py](../task2_visual_servoing/perception/gemini305_rgbd.py) 实现 `enable_robot_exclusion` / `disable_robot_exclusion` / `update_robot_pose`、以 `q_now` 为基并在 `max|q_now - q_lat| > 0.8°` 时并集 `q_lat` 的按分辨率缩放遮罩、位姿过期/断档时清空 `_latest` 并推进 `_exclusion_generation` 与 `_pose_epoch_s`（采集前采样代数并拦截旧纪元帧回写）；`detect_blue_cube_from_rgbd` 增加 `ignore_mask`、`max_top_z_mm`、实测 XY `ptp` `max_footprint_mm`、周长比例单侧遮挡边锚定，以及对四周包围、双侧夹逼、旋转/斜向遮挡（含 `minAreaRect` 旋转不变短边校验）与遮挡边界缺深度的模糊候选拒绝。
       3. **状态机 Z 边界、写前实时缓存复核与叠加图防溢出**：[m21_state_machine.py](../task2_visual_servoing/control/m21_state_machine.py) `_external()` 过滤非有限值与越界顶高；[run_task2_pick_stack.py](../task2_visual_servoing/scripts/run_task2_pick_stack.py) `_run_live()` 用独立 `ExitStack` 挂接/清理 M2.1 位姿监听与张爪自臂遮挡（切入 M2.2 或异常时立即解除），并在 `_run_pick` 的 `STREAM_JOINTS (IBVS_DESCENT)`、`SMOOTH_MOVE (external，含 3D XYZ 锚点)`、`EXECUTE_GRASP` 下探与首次闭爪 `before_write_cancel` 中加入零串口 I/O 的实时 `gemini.get_latest_cube()` 复核；[run_m21_ibvs_pick.py](../task2_visual_servoing/scripts/run_m21_ibvs_pick.py) `_draw_marker_safe()` 拦截非有限值及越界畸变投影并显式转 Python `int`。
     - **离线与真实录像回放验证**：Task 2 全量单测 `185/185`（覆盖张爪包络、位姿断档采集/检测竞态、四侧/旋转斜切/缺深度对抗遮挡、4 阶段含 Z 偏移写前缓存复核与 `drawMarker` 溢出）、`--dry-run`、`--dry-run --pick-only` 与 IBVS 4 场景仿真全过；配对真实录像 `rec-20261219-014300` + `run-20261219-014443-X7TMnQ/motion.jsonl` 生产链路回放结果：`1280×800` 与 `848×530` 在 `f=1100..1310` 均为 **`211/211`** 连续命中、`0` 机械臂误锁、下探段 `f=1296..1310` 最大漂移 **`5.309 mm`（`vsRef 4.755 mm`）/ `5.429 mm`（`vsRef 4.519 mm`）`< 7.5 mm`**，腕部相机物理遮埋蓝块顶面的 `f=1315..1330` 均安全拒绝 **`0/16`**。**待验证项**：受监护实机依次复测 `task2-so101-save check` → `task2-so101-save pick --track-only --show`（确认 `Initial hover` 一次到位切入 `IBVS_TRACK` 且无反复取消/崩溃）→ `task2-so101-save pick` → 全流程叠放。
+
+<a id="stack-static-calibration"></a>
+
+### 2026-12-23 转运前静止校准
+
+M2.1 抬升或持物单跑进入 M2.2 后，先在原位保持五轴并保留夹爪闭合目标。只接收保持写入确认后收到的同步 RGB-D，使用流的主机接收时间。同一帧绿块和持物蓝块通过相同时间戳配对，重复帧和蓝块缓存不计入校准。实时编码器仍有小幅回弹或漂移。窗口内关节角跨度超过 0.5° 或五轴速度范数达到 0.12 rad/s 时清窗重采。
+
+默认用最近 2 s 内 8 帧有效绿块观测融合目标。蓝块使用同窗合格的 6-DoF 样本，底心偏移与旋转都转换到夹爪坐标系。选取相对初始中值底心偏差不超过 3 mm、旋转偏差不超过 5° 的样本，至少 5 帧且末帧有效并一致才写入校准。其余情况保持采样，10 s 到期明确返回校准超时及最后等待原因。固定绿块恢复分支沿用首次校准。放置法向上限保持 8°。
+
+复用 `run-20261223-015927-PYWO45` 的前 8 张初始 RGB-D、日志关节角和交接偏航，按 `_StackVision` 与状态机重放。肩轴反馈跨度约 0.35°。满窗得到 5/8 蓝块样本，底心与旋转相对初始中值的最大偏差为 1.61 mm / 4.72°，估计吃深 14.98 mm、相对倾角 5.93°，生成转运计划。分别只保留末 1 / 2 / 3 / 5 帧蓝块均继续等待，真实吃深仍需独立测量。历史回放用于复核校准判据。另重放 `run-20261223-014839-jceYrD` 初始 8 帧，新版保持并等待一致拟合。实录随后开始转运，缺少补采所需的后续静止帧。保持确认前的旧帧排除由入口单测复核。下次受监护复测关注 `stack_blue_calibration` 中入选帧数及离散程度。
+
+相关 7 项回归通过。两种 `--dry-run` 和静止目标 PBVS 8/8 通过。移绿块负例在基线与修改后均未通过几何验收。全量用例以发现测试加包路径补跑汇总，11 个失败和 1 个错误均与 `dbdf180` 基线一致，涉及 M2.1 抓取。未做实机复测。
 
 <a id="stack-complete-path"></a>
 

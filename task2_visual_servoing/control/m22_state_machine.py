@@ -15,6 +15,16 @@ from ..perception.cube_model_rgbd import CubePoseEstimate, HandStatus, fuse_stat
 from .pbvs_controller import BlueBottomPose, LookAtBothPBVSController, PBVSCommand
 
 PLACE_TILT_MAX_DEG = 8.
+INITIAL_LOCK_TIMEOUT_S = 10.
+INITIAL_LOCK_WINDOW_S = 2.
+INITIAL_LOCK_JOINT_SPAN_DEG = .5
+
+
+@dataclass(frozen=True)
+class _InitialLockSample:
+    green: CubePoseEstimate
+    q_deg: np.ndarray
+    blue: CubePoseEstimate | None
 
 
 def normalize_hand_status(value: HandStatus | bool | None) -> HandStatus:
@@ -92,10 +102,10 @@ class M22StateMachine:
         self.place_tilt_warning = False
         self.last_transition_reason = "startup"
         self.last_command: PBVSCommand | None = None
-        self._green_frames = deque(maxlen=self.stack["green_lock_frames"])
-        self._blue_cal_frames: deque[tuple[np.ndarray, CubePoseEstimate]] = deque(
-            maxlen=self.stack["green_lock_frames"])
-        self._last_green_stamp = self._last_blue_cal_stamp = self._last_hand_stamp = None
+        self._initial_frames: deque[_InitialLockSample] = deque(maxlen=self.stack["green_lock_frames"])
+        self._initial_lock_started: float | None = None
+        self._initial_lock_reason = "waiting for first observation"
+        self._last_hand_stamp = None
         self._target_yaw_deg: float | None = None
         self._start = self._last = self._stable_since = None
         self._blue_lost_since: float | None = None
@@ -734,21 +744,67 @@ class M22StateMachine:
         if not self._fresh(now_s, blue_obs, self.cfg["min_blue_confidence"]):
             blue_obs = None
         q_blue = q_deg if blue_q_deg is None else blue_q_deg
-        if (self.state == State.LOCK_GREEN_TARGET and self.locked_green is None
-                and blue_obs is not None and blue_obs.timestamp_s != self._last_blue_cal_stamp):
-            self._blue_cal_frames.append((q_blue.copy(), blue_obs))
-            self._last_blue_cal_stamp = blue_obs.timestamp_s
         # 在 observe_blue 之前即按当前净空更新低位锁偏航标志，避免越过阈值首帧仍污染偏航偏置。
         yaw_lock_clear = float(self.stack["pbvs"].get("yaw_lock_clearance_mm", 12.0))
         if self.state == State.GUARDED_DESCENT and self._clearance <= yaw_lock_clear:
             self.controller.set_yaw_locked(True)
-        self.controller.observe_blue(q_blue, blue_obs, dt)
-        blue = self.controller.blue_pose(q_deg)
         try:
             self.kin.check_step_safety(q_deg, q_deg, bounds=self.bounds)
-            return self._advance(now_s, q_deg, q_dot_rad_s, green, blue, dt)
+            if self.state == State.LOCK_GREEN_TARGET and self.locked_green is None:
+                return self._initial_lock(now_s, q_deg, q_dot_rad_s, green, blue_obs, q_blue, frame_timestamp_s)
+            self.controller.observe_blue(q_blue, blue_obs, dt)
+            return self._advance(now_s, q_deg, q_dot_rad_s, green, self.controller.blue_pose(q_deg), dt)
         except (ValueError, np.linalg.LinAlgError) as error:
             return self._abort(str(error))
+
+    def _hold_initial_lock(self, reason: str) -> StateAction:
+        self._initial_lock_reason = reason
+        return StateAction(ActionType.HOLD, reason=reason)
+
+    def _initial_lock(self, now: float, q: np.ndarray, velocity: np.ndarray, green: CubePoseEstimate | None,
+                      blue: CubePoseEstimate | None, q_blue: np.ndarray, frame_stamp: float | None) -> StateAction:
+        if self._initial_lock_started is None:
+            self._initial_lock_started = now
+        if now - self._initial_lock_started >= INITIAL_LOCK_TIMEOUT_S:
+            return self._abort(f"Initial green/blue calibration timed out: {self._initial_lock_reason}")
+        frames = self._initial_frames
+        if not self._clear(now):
+            frames.clear()
+            return self._hold_initial_lock("Waiting for clear workspace before initial calibration")
+        if np.linalg.norm(velocity) >= .12:
+            frames.clear()
+            return self._hold_initial_lock("Waiting for arm to settle before initial calibration")
+        if green is None or (frame_stamp is not None and green.timestamp_s != frame_stamp):
+            frames.clear()
+            return self._hold_initial_lock("Waiting for fresh green observation")
+        stamp = green.timestamp_s
+        while frames and stamp - frames[0].green.timestamp_s > INITIAL_LOCK_WINDOW_S:
+            frames.popleft()
+        if frames and stamp <= frames[-1].green.timestamp_s:
+            return self._hold_initial_lock(self._initial_lock_reason)
+        paired_blue = blue if blue is not None and blue.timestamp_s == stamp else None
+        sample_q = q_blue if paired_blue is not None else q
+        if np.max(np.ptp([f.q_deg for f in frames] + [sample_q, q], axis=0)) > INITIAL_LOCK_JOINT_SPAN_DEG:
+            frames.clear()
+            return self._hold_initial_lock("Arm moved across the initial calibration window")
+        frames.append(_InitialLockSample(green, sample_q.copy(), paired_blue))
+        if len(frames) < self.stack["green_lock_frames"]:
+            return self._hold_initial_lock("Collecting initial green and blue observations")
+        if paired_blue is None:
+            return self._hold_initial_lock("Waiting for a paired held blue observation")
+        samples = [(f.q_deg, f.blue) for f in frames if f.blue is not None]
+        cal = self.controller.calibrate_held_pose(samples)
+        if cal is None:
+            return self._hold_initial_lock("Waiting for five consistent paired blue 6-DoF observations")
+
+        self.locked_green = fuse_static_cube_poses([f.green for f in frames])
+        self.blue_calibration = {**cal, "window_frames": len(frames)}
+        frames.clear()
+        action = self._plan_transit(q, self.locked_green, self.controller.blue_pose(q))
+        if action is not None:
+            return self._issue(action)
+        self._transition(State.TRACK_HOVER, "Tracking fixed green target")
+        return StateAction(ActionType.HOLD)
 
     def _advance(self, now: float, q: np.ndarray, velocity: np.ndarray,
                  green: CubePoseEstimate | None, blue: BlueBottomPose, dt: float) -> StateAction:
@@ -759,27 +815,9 @@ class M22StateMachine:
         if self.state == State.RETREAT_HOVER:
             return self._retreat(now, q, green, blue, dt)
         if self.state == State.LOCK_GREEN_TARGET:
-            # 绿块在本轮固定：只在首次搬运前 8 帧融合锁定，并同步用静止 6-DoF 一次校准持物蓝块。
-            recovering = self.locked_green is not None
-            if not recovering:
-                if green is None:
-                    self._green_frames.clear()
-                    return StateAction(ActionType.HOLD, reason="Waiting for fresh green observation")
-                if green.timestamp_s != self._last_green_stamp:
-                    self._green_frames.append(green)
-                    self._last_green_stamp = green.timestamp_s
-                if len(self._green_frames) < stack["green_lock_frames"]:
-                    return StateAction(ActionType.HOLD, reason="Collecting initial green observations")
             if not clear or not visual_blue:
                 return StateAction(ActionType.HOLD, reason="Waiting for held blue and clear workspace")
-            if not recovering:
-                self.locked_green = fuse_static_cube_poses(list(self._green_frames))
-                if self._blue_cal_frames:
-                    cal = self.controller.calibrate_held_pose(list(self._blue_cal_frames))
-                    if cal is not None:
-                        self.blue_calibration = cal
-                        blue = self.controller.blue_pose(q)
-            action = self._plan_transit(q, self.locked_green, blue, skip_transit=recovering)
+            action = self._plan_transit(q, self.locked_green, blue, skip_transit=True)
             if action is not None:
                 return self._issue(action)
             self._transition(State.TRACK_HOVER, "Tracking fixed green target")
