@@ -2,6 +2,8 @@
 
 ## 共享进度 · 实机与 P0（2026-12-23）
 
+- **12 月 23 日 [联动中断排查](#m22-stop-review)**　01:59 实录在悬停截断，无法确认最终停因。`a62ab2a` 离线近中区 48 组单抓控制完成，42 组转运可规划。加入五轴响应后暴露释放净空和悬停停滞，保留门限的候选修正仅部分有效。先补离线验证，未改实机与仿真。
+
 - **12 月 23 日 [M2.2 +8 mm 漏斗 PBVS 精修、写死绿块与两步柔顺 SOFT_PLACE（离线与 QA 全过，待受监护复测）](#m22-pbvs-soft-place)**　按组长定版落地整套 M2.2 精修与柔顺放块方案：① **FK 遮罩补全**：`core/kinematics.py` 修复浅抓固定指 `Z∈[-22.1,-9.6]` 中段遮罩缺口并给腕部 PCB 视觉遮罩增加 `+1.5 mm` 余量（桌面物理净空包络 `_envelope_tool_mm` 不变）；② **初始 8 帧静态 6-DoF 一次校准 + 绿块彻底写死**：`LOCK_GREEN_TARGET` 8 帧锁定绿块后全程跳过绿块分割/拟合（撤臂回 Home 后仍保留独立验收），同步用静止 8 帧 6-DoF 校准持物 `R_tool_cube`/吃深/偏航（3D 一致投影 `_nominal_cube_yaw`），后续全程跑快速 4-DoF 蓝块追踪；③ **+8 mm 漏斗 PBVS 与抗振荡**：`_plan_transit` 择优背离相机的 F5 90° 分支并直落 `+32 mm` 悬停入口，`GUARDED_DESCENT` 按漏斗暂缓降 Z（`funnel_pause_xy/yaw=3.0`）、短丢蓝 `0.25 s` 缓冲、`≤12 mm` 锁偏航（先锁后 `observe_blue`）、深度残差 `≤2.2 mm` 门控并修复静摩擦下 F4 顶限 `90°` 的限位抖动，终修停稳 `+8 mm`；④ **两步柔顺 `SOFT_PLACE` 与固定指让位撤离**：到位后先降力矩（`Torque_Limit=95`）并卸除 `8 tick` 预紧垂直下探至 `+1.5 mm`（豁免持物负载锁但保留外置流在线、臂轴健康与异常/中断全路径自动恢复 `close_torque_limit=220`），到位后增 `+15 tick` 形成窄槽导向驻留 `0.18 s`（校验未卡死）再恢复满力矩张开至 `2150`；空爪撤离先锁偏航沿 `+X_tool` 让位 `4 mm` / 上升 `6 mm` 再垂直抽离回 `home_deg`。经 1 轮 Codex（`gpt-6.2-sol xhigh`）独立只读对抗审查并修复全部 5 项安全/边界缺陷（异常全路径恢复夹爪力矩、写前帧龄二次校验、默认 `SOFT_PLACE` 流在线检查与导向卡死保护、首帧低位锁偏航时序、`loader.py` 参数上界与未知键校验）。离线验证：`015927` 实录 `TRACK_HOVER` 帧回放 `rmse_med 3.31→0.73 px`、`iou_med 0.851→0.958`、单帧视觉耗时 `95.1→29.9 ms`（>30 Hz）；单测 `test_m22_pbvs`（93/93含 7 项 `SOFT_PLACE` 故障注入）+ `test_task2_hardening`（8/8）+ `test_pick_stack_handoff`（9/9）全过；两种 `--dry-run` 全过；8 组静止绿块离线 PBVS 仿真场景 `8/8` 全过（`dXY 0.04–0.15 mm`、`dYaw 0.01–0.47°`、零安全违规）。未连接真机，下一步受监护实机跑 `scripts/task2-so101-save stack --show --save-frames`（或 `full --save-frames`）验收。
 
 - **12 月 23 日 [运行日志改存 E 盘](#task2-run-log-path)**　`task2-so101-save` 将新日志和双路录帧写入 `/mnt/e/kaola-winter/task2-so101-runs/`，旧日志沿原路径读取。
@@ -86,6 +88,7 @@
 | [五、独立代码基线与 Task 1 迁移规范](#五独立代码基线与-task-1-迁移规范) | `task2_visual_servoing/` 隔离边界与只读复用资产 |
 | [Task 2 运行日志路径](#task2-run-log-path) | E 盘写入、原路径回放与离线验证 |
 | [六、前置依赖与已封板标定基线](#六前置依赖与已封板标定基线) | 2026-12-11 封板指标、2026-12-19 实机事故排查（掉高/误锁/自检/自臂遮挡） |
+| [联动中断排查](#m22-stop-review) | 01:59 残尾、MuJoCo 浅抓、转运拒绝、悬停超时及柔顺释放对照 |
 | [M2.2 +8 mm 漏斗 PBVS 与两步 SOFT_PLACE](#m22-pbvs-soft-place) | 遮罩补全、8 帧静态 6-DoF 校准与写死绿块、+8 mm 漏斗精修、两步柔顺放块与 Codex QA 修复 |
 | [M2.2 固定绿块](#m22-fixed-green) | 01:48 悬停 24 次重锁、295 帧深度对照、静止假设与回归 |
 | [M2.2 连续搬运与停稳](#m22-transit-0134) | 01:34 末段误停、转运和回抬前馈、量化重放及偏航遗留 |
@@ -289,6 +292,26 @@ Task 2 旨在将系统从 Task 1 的 **“静态开环规划 + 悬停精修（Lo
       2. **线程安全位姿反馈、防缓存复活与 3D/遮挡守卫**：[servo_bus.py](../task2_visual_servoing/core/servo_bus.py) 新增 `set_pose_listener` 在每次 `motor_snapshot()` 上报读写中点时刻与 5 轴实测角；[task2.json](../task2_visual_servoing/config/task2.json) / [loader.py](../task2_visual_servoing/config/loader.py) 新增 `gemini305.{max_cube_top_z_mm=115.0, max_cube_footprint_mm=85.0, robot_mask_dilate_px=4, robot_pose_max_age_s=0.5}`；[gemini305_rgbd.py](../task2_visual_servoing/perception/gemini305_rgbd.py) 实现 `enable_robot_exclusion` / `disable_robot_exclusion` / `update_robot_pose`、以 `q_now` 为基并在 `max|q_now - q_lat| > 0.8°` 时并集 `q_lat` 的按分辨率缩放遮罩、位姿过期/断档时清空 `_latest` 并推进 `_exclusion_generation` 与 `_pose_epoch_s`（采集前采样代数并拦截旧纪元帧回写）；`detect_blue_cube_from_rgbd` 增加 `ignore_mask`、`max_top_z_mm`、实测 XY `ptp` `max_footprint_mm`、周长比例单侧遮挡边锚定，以及对四周包围、双侧夹逼、旋转/斜向遮挡（含 `minAreaRect` 旋转不变短边校验）与遮挡边界缺深度的模糊候选拒绝。
       3. **状态机 Z 边界、写前实时缓存复核与叠加图防溢出**：[m21_state_machine.py](../task2_visual_servoing/control/m21_state_machine.py) `_external()` 过滤非有限值与越界顶高；[run_task2_pick_stack.py](../task2_visual_servoing/scripts/run_task2_pick_stack.py) `_run_live()` 用独立 `ExitStack` 挂接/清理 M2.1 位姿监听与张爪自臂遮挡（切入 M2.2 或异常时立即解除），并在 `_run_pick` 的 `STREAM_JOINTS (IBVS_DESCENT)`、`SMOOTH_MOVE (external，含 3D XYZ 锚点)`、`EXECUTE_GRASP` 下探与首次闭爪 `before_write_cancel` 中加入零串口 I/O 的实时 `gemini.get_latest_cube()` 复核；[run_m21_ibvs_pick.py](../task2_visual_servoing/scripts/run_m21_ibvs_pick.py) `_draw_marker_safe()` 拦截非有限值及越界畸变投影并显式转 Python `int`。
     - **离线与真实录像回放验证**：Task 2 全量单测 `185/185`（覆盖张爪包络、位姿断档采集/检测竞态、四侧/旋转斜切/缺深度对抗遮挡、4 阶段含 Z 偏移写前缓存复核与 `drawMarker` 溢出）、`--dry-run`、`--dry-run --pick-only` 与 IBVS 4 场景仿真全过；配对真实录像 `rec-20261219-014300` + `run-20261219-014443-X7TMnQ/motion.jsonl` 生产链路回放结果：`1280×800` 与 `848×530` 在 `f=1100..1310` 均为 **`211/211`** 连续命中、`0` 机械臂误锁、下探段 `f=1296..1310` 最大漂移 **`5.309 mm`（`vsRef 4.755 mm`）/ `5.429 mm`（`vsRef 4.519 mm`）`< 7.5 mm`**，腕部相机物理遮埋蓝块顶面的 `f=1315..1330` 均安全拒绝 **`0/16`**。**待验证项**：受监护实机依次复测 `task2-so101-save check` → `task2-so101-save pick --track-only --show`（确认 `Initial hover` 一次到位切入 `IBVS_TRACK` 且无反复取消/崩溃）→ `task2-so101-save pick` → 全流程叠放。
+
+<a id="m22-stop-review"></a>
+
+### 2026-12-23 联动中断排查与方案对照
+
+**实录边界。** `run-20261223-015927-PYWO45` 开始于 `b01d444` 提交之后、`a62ab2a` 之前，运行时是否另有未提交差异未知。E 盘 `104824` 只有离线预检。01:59 这轮闭爪 1813 tick、负载 96，双机差 2.228 mm，已持物转运。末条完整记录在 61.017 s 的 `stack_sample 86`，78 条悬停均为流式指令，尾随 2,920 个 NUL，未见中止、释放或验收事件。547 份 Gemini 文件中 278 份为空，悬停仅前 31 份有数据。不能判定断电、人工停止或软件异常。建议每次换态和异常时刷新日志，识别并报告残尾及空帧，保留原件。按相邻采样时间近似关节速度，用旧版 XY / 偏航 / Z / 速度判据复算，最长连续 0.195 s，未满 0.7 s。新版目标高度和控制已变，不能把旧轨迹直接当新版结果。
+
+**当前入口重放。** 用 `pick_grip.post_close_deg`、交接偏航 65.642°、已校正 NPZ、对应 `joint_deg` 近似曝光姿态，按 `_StackVision` 和 `step` 重放锁定 8 帧。绿块 (257.036, −20.589, 37.948) mm、33.743°，蓝块估计吃深 15.60 mm、相对倾角 7.09°，后续 31 帧蓝块均可用。下节 11.68 mm 来自悬停前 8 帧，取窗不同。两者均无独立吃深真值。仅保留锁定窗最后 1 / 2 / 3 / 8 帧蓝块，绿块保持 8 帧，得到转运 / 倾角超限 / 倾角超限 / 转运。蓝块校准可只用 1 帧，且绿块缺测清窗时未同步清蓝窗。建议只累计同窗独立有效帧，样本不足或倾角离散时先保持高位补采，有限重试后明确报错。保留 8° 硬上限。
+
+**M2.1 与转运。** `task2@a62ab2a` 只读加载 `codex/task2-sim@0a271f7` 的五轴响应和 MuJoCo 3.3.7 P2，未使用仿真树有改动的两份遮挡脚本。根目录用 `.venv-arm/bin/python -B -m task2_visual_servoing.scripts.replay_static_pick --sim-root ../kaola-winter-task2-sim --near-grid --linked --green-pose 257 -21 37.95 33 --jobs 8 --close-s 0.85 0.9 0.925 0.95`，本次两批各跑两档。48 组控制均完成。独立自由块严格接触分别通过 18 / 34 / 41 / 48 组。0.85 s 有 30 组超模型标定范围，28 组起升双指接触不连续，最长间断 3 ms，6 组越出持物 tick 窗，原因重叠。各档不等同实机失败率。实录闭爪末拍 0.906 s，四拍确认跨度约 75 ms。将清除尾部 NUL 的日志副本替换 `--near-grid`，加 `--from-plunge --response-sweep`，10 组控制和转运几何均通过，0.85 / 0.95 s 接触为 4 / 10 与 10 / 10。建议比较稳定负载连续驻留与当前从目标发出计时的区别。P2 仅回放到起升，F6 控制反馈为桩值，网格接触绿块另置远处。
+
+- 48 组只对指定绿块查转运几何，通过 42 组。X=190、Y=−40 / 20 mm、偏航 0 / 38 / 78° 均在原地抬高的 IK 失败。仅为转运补 30°、35° 选项可恢复 3+2 组，(190,20,38°) 仍拒绝。建议独立配置抬升候选并在抓前预检，保持放置倾角和净空不变，另验持物滑移与完整路径。
+- 固定第 8 帧起姿，绿块 X=220 / 257 / 280、Y=−70 / −21 / 35 mm，偏航 0 / 15 / 33.74 / 45 / 60 / 75°，分别用交接标称和初始 8 帧估计。转运及名义 +8 mm 起步释放规划通过 51/54、42/54。共 13 组触发 8° 上限。另 2 组标称姿态报 `No reachable hover tilt`，(257,−21,60°) 和 (280,35,75°) 放宽候选搜索至全部合规解，采用 5° 工具俯角、−30° / −15° 分支，放置倾角 7.37° / 7.13° 均可规划。建议将最优 +0.5° 分组作为排序，失败回溯其他合规完整路径。
+
+**M2.2 执行器压力对照。** 本地诊断调用 `_run_stack`，从第 8 帧关节角与起升末指令出发，沿用上述两种刚性夹持，X 三档、Y=−21 / −70、偏航 0 / 33.74 / 60°。理想 30 Hz 位姿、整数 tick、模拟持物，检查至 DONE 回家，跳过回家后验收。即时反馈完成 19/36。用仿真树空臂 `EncoderPlant` 标称响应外推带载，完成 8/36，7 组规划拒绝、1 组转运量化失败、3 组悬停超时、17 组在释放与撤离阶段被拦（11 组无合法 tick、6 组持物底角净空）。该组不含自由块接触，不代表真机成功率。
+
+1. 另按实录精确绿块坐标与 8 帧夹持模型，12.62 s 撤爪时 `check_empty_retreat_step` 算得起点 56.408 mm，低于规划底线 56.413 mm。检查包含起点，全部候选被拒，外层只报 `No adjacent tick goal satisfies pose and step limits`。差值小于模型可确证的物理精度。建议先记录阶段、首个拒因、实测和计划净空。在 +8 mm 仍持紧时预演量化、下垂和撤离余量，不足则高位重规划。已越界时保持冻结。仅给 `M2.2 soft_plunge` 试用 `blend_preload=True, z_dir="keep"` 平滑保留五轴预紧，精确摆位 21.29 s 回家，36 组完成 8→13，原通过组无退化，仍有 12 组释放与撤离量化拒绝。不可据此直接上机。
+2. 三组悬停超时位于 (257,−70,33.74°)、(220,−70,33.74°) 的实录夹持模型和 (280,−21,60°) 标称模型。末帧 XY 2.887 / 2.741 / 3.079 mm，超过 2.5 mm，F5 进入距上限 10° 制动区，前 320 拍中末 100 拍五轴反馈不动。仅在工作区余量充分、腕轴制动时保留 F1–F4 累积参考，F5 仍按反馈限速，三组分别 29 / 27 / 79 拍悬停后进入缓降，320 拍内均未完成。建议优先选择 F5 余量更大的分支，增加停滞诊断和有限次高位重规划，暂不改稳定窗和总超时。
+
+**独立回归与后续。** `test_m22_pbvs`、`test_pick_stack_handoff`、`test_task2_hardening` 共 110 项通过。当前树 `test_task2_pbvs_sim_offline` 静止目标 8/8，移绿块负例回家但偏心 8.56 mm、偏航 7.06°，整套退出 1。绿块固定假设须在现场保证。仿真树单独运行 `replay_mujoco_stack --suite --jobs 5 --output <临时路径>` 退出 0，旧路径 0/36 全项通过，35 组几何不合格，默认触地至落稳偏心 1.91→5.76 mm。此项没有运行新两步柔顺释放。当前抬升视觉复核和人手守卫配置均关闭。下一步先验证同窗校准、候选回溯、释放前净空和停滞恢复，再做受监护的分段实机验证，采集松爪、底块移动和回家后独立验收。未修改控制、配置或仿真树。本机对照数据保存在 `outputs/task2-so101-runs/review-015927-a62ab2a/`，不纳入 Git。
 
 <a id="m22-pbvs-soft-place"></a>
 
