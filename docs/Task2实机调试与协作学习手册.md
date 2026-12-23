@@ -4,6 +4,8 @@
 > **编写原则**：与即将开展的真机调试、参数微调、异常排障强相关的内容**结合当前代码逐层讲透**；纯数学推导和外围理论**只讲工程直觉并附优质外部链接**。  
 > **适用代码基线**：独立目录 [task2_visual_servoing/](../task2_visual_servoing/)（不改动 Task 1 的 `src/` 与 `config/local.json`）及 2026-12-11 重固机位封板标定 [gemini305_calibration.json](../task2_visual_servoing/config/gemini305_calibration.json)。
 >
+> **12 月 24 日 [M2.2 放置法向上限改为 12°](#m22-placement-tilt)**　01:10 摆位的三组近似持物姿态均可离线规划，待受监护复测松爪、撤离与落稳。
+>
 > **12 月 23 日晚 [零 FK 固定指自检、去高斯重标与 M2.2 转运预紧保压](#zero-fk-fixed-jaw-check)**　M2.1 启动及预抓前新增零 FK 固定指像素自检（`≤ 4.0 px`，直接监控腕部相机支架是否松动，与运动学/Gemini 解耦），双视角门限放宽至 `5.0 mm` 粗异常护栏；移除窄 `F5=-80°` 高斯补丁并完成全腕角多源运动学重标（晚间 11 组盲测中位 `1.69 mm` / 最大 `2.82 mm`）；修复 `221348` M2.2 初始 `HOLD` 卸预紧导致的转运起升净空死锁（保预紧 + 冷启动前置向上前馈 + 受硬物理底线约束的向上恢复）。离线 446/446 单测与两轮 Codex QA 闭环全过，待受监护复测。
 >
 > **12 月 23 日 [M2.1 默认按夹取成功抬升](#m21-assume-grasp)**　闭爪目标发出后驻留并回读，`mode=assumed` 表示按成功继续。现场观察是否抓到，转入 M2.2 仍核验持物。
@@ -68,6 +70,7 @@
 ## 目录
 
 - [第 0 章：全局地图与四步渐进式真机开跑](#第-0-章全局地图与四步渐进式真机开跑)
+  - [M2.2 放置法向超限与复测](#m22-placement-tilt)
   - [零 FK 固定指自检、5 mm 粗异常门卫与 M2.2 转运预紧复测](#zero-fk-fixed-jaw-check)
   - [全开确认、水平让位与直接抬升](#soft-direct-lift)
   - [M2.2 +8 mm 漏斗 PBVS 与两步柔顺 SOFT_PLACE 复测](#m22-pbvs-soft-place)
@@ -101,6 +104,12 @@
 ---
 
 ## 第 0 章：全局地图与四步渐进式真机开跑
+
+<a id="m22-placement-tilt"></a>
+
+### M2.2 放置法向超限与复测
+
+`Reachable placement exceeds 12° cube normal tilt` 表示已有触地 IK 解，但蓝块的预测触地法向都超过上限。默认柔顺放置沿用规划法向。受监护复测用 `scripts/task2-so101-save full --save-frames` 保存原图和运动日志，观察蓝块首次接触、松爪时绿块是否被带动、撤离后两块是否落稳，并核对 `Stack verification`。[01:10 实录和离线对照](Task2视觉伺服与深度感知规划.md#m22-placement-tilt-011030)
 
 <a id="zero-fk-fixed-jaw-check"></a>
 
@@ -809,7 +818,7 @@ STS3215 是位置控制舵机，没有力矩前馈环，靠自身 PID 扛重力�
 | 10 | **抓起后报 `holding False` 或抬升中途停下** | 终端 `Gripper tick ..., load ...` | `tick` 掉出 `[1804, 1830]`（滑脱/偏夹咬边角）或 `load < 35` | 核对实测读数：若抓稳了但 tick 略偏，微调 `holding_tick_range` |
 | 11 | **M2.2 一直卡在 `LOCK_GREEN_TARGET` 或绿块线框飘** | 跑 `check_green_cube_rgbd` 看掩膜与高度 | 绿块反光/曝光偏暗、`green_hsv` 边缘偏青或无铅笔纹理导致深度空洞 | 先复查表面铅笔涂痕与室内冷光；根据 `check_green_cube_rgbd` 实测 HSV 微调 `green_hsv` / `green_min_saturation` |
 | 12 | **M2.2 画面无人却频繁报 `HAND` 或 `DEPTH UNKNOWN` 暂停/回抬** | M2.2 Overlay 灰色 FK 掩膜与 HUD 文字 | ① `DEPTH UNKNOWN`：工作区某处桌面/反光造成大片 0 深度空洞；② `HAND`：夹爪/手臂投影略超出 FK 掩膜边缘 | 核对工作区是否清洁无反光物、检查裸桌机位有无平移；使用 `check_green_cube_rgbd --save ...` 检查深度有效率与 ROI（实机所有 M2.2 运动模式均强制开启深度防侵入守卫，禁止关闭） |
-| 13 | **M2.2 触地前反复回抬 `Touchdown guard interrupted`** | 终端状态日志与 Overlay 青色蓝块线框 | 实测持物法向倾角 `> 8°`、蓝块滑移超限或远端低位深度残差超标 | 确认 M2.1 确实以竖直 `0°–5°` 抓正蓝块，检查蓝块是否未夹紧发生歪斜 |
+| 13 | **M2.2 触地前反复回抬 `Touchdown guard interrupted`** | 终端状态日志与 Overlay 青色蓝块线框 | 非柔顺模式下蓝块滑移、低位深度残差超标，或最终开爪复核的实测法向倾角 `> 12°` | 检查蓝块夹持是否歪斜、低位深度拟合是否可靠 |
 | 14 | **叠放肉眼对齐但 `stack_report.json` 报 `passed: false`** | 查看 `stack_report.json` 的 `xy_error_mm / yaw_error_deg / height_delta_mm / paired_frames` | 绿块被蹭移超过容差、撤臂后绿块侧面深度不足、或叠放后层高偏差超限 | 对比 `locked_green` 与验收输出，确认放块瞬间未蹭歪绿块且撤臂已完全回到 `home_deg` 视野外 |
 
 ### 6.2 给我的“高质量调试反馈模板”（建议直接复制填空）

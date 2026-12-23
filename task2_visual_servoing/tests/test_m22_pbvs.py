@@ -1086,7 +1086,7 @@ class TestM22(unittest.TestCase):
             c, s = np.cos(a), np.sin(a)
             return np.array([[1., 0, 0], [0, c, -s], [0, s, c]])
 
-        for roll, should_reject in ((7., False), (12., True)):
+        for roll, should_reject in ((7., False), (11.9, False), (12.1, True)):
             with self.subTest(roll=roll):
                 ctl = StackedPBVSController(self.cfg, self.kin)
                 machine = M22StateMachine(self.cfg, self.kin, ctl)
@@ -1107,7 +1107,7 @@ class TestM22(unittest.TestCase):
                         patch.object(machine, "_plan_step"), \
                         patch.object(ctl, "signed_tilt_and_jacobian", return_value=(np.deg2rad(15.), np.zeros(5))):
                     if should_reject:
-                        with self.assertRaisesRegex(ValueError, "8° cube normal"):
+                        with self.assertRaisesRegex(ValueError, "12° cube normal"):
                             machine._plan_transit(q_vertical, self.green, blue, skip_transit=True)
                         release.assert_not_called()
                         self.assertIsNone(machine.place_tilt_deg)
@@ -1468,7 +1468,7 @@ class TestM22(unittest.TestCase):
                     self.assertEqual(machine.state, State.RETREAT_HOVER)
                     self.assertEqual(machine.last_transition_reason, "Observation expired before Goal_Position write")
 
-    def test_rgbd_measured_10_2_degree_held_cube_is_rejected(self):
+    def test_rgbd_measured_14_2_degree_held_cube_is_rejected(self):
         machine, ctrl, _ = self._release_machine()
         q = self.kin.topdown_ik(np.array([239., -27., 43.]), 0., self.green.yaw_deg,
                                 tcp_mm=self.kin.tcp_offset_mm+ctrl.nominal_bottom_offset_tool_mm, exact_yaw=True)
@@ -1505,7 +1505,7 @@ class TestM22(unittest.TestCase):
                           rotation_base_cube=level.rotation_base_cube @ Rotation.from_euler(
                               "z", 90., degrees=True).as_matrix())
         for azimuth in range(0, 360, 30):
-            rgb, depth = render(10.2, azimuth)
+            rgb, depth = render(14.2, azimuth)
             for hint_mode, hint in ((None, None), (0, level), (90, wrapped)):
                 with self.subTest(azimuth=azimuth, hint=hint_mode):
                     self.assertFalse(machine.release_pose_ok(self.green, estimate_pose(rgb, depth, hint)))
@@ -1514,7 +1514,7 @@ class TestM22(unittest.TestCase):
             for seed in range(20):
                 with self.subTest(azimuth=azimuth, seed=seed):
                     camera.rng = np.random.default_rng(seed)
-                    estimate = estimate_pose(*render(10.2, azimuth))
+                    estimate = estimate_pose(*render(14.2, azimuth))
                     self.assertFalse(machine.release_pose_ok(self.green, estimate))
 
     def test_disabled_hand_guard_is_permitted_for_live_m22(self):

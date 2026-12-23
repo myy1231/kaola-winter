@@ -14,7 +14,7 @@ from ..core.kinematics import SO101Kinematics, wrap_angle_90
 from ..perception.cube_model_rgbd import CubePoseEstimate, HandStatus, fuse_static_cube_poses
 from .pbvs_controller import BlueBottomPose, LookAtBothPBVSController, PBVSCommand
 
-PLACE_TILT_MAX_DEG = 8.
+PLACE_TILT_MAX_DEG = 12.
 INITIAL_LOCK_TIMEOUT_S = 10.
 INITIAL_LOCK_WINDOW_S = 5.
 INITIAL_LOCK_JOINT_SPAN_DEG = .5
