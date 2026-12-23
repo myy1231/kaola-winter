@@ -49,7 +49,9 @@ python -m task2_visual_servoing.scripts.check_pick_recording <run_dir>
 
 ### 2. 实机只读诊断与受控运行（推荐通过 `scripts/task2-so101-save` 自动存日志）
 
-`scripts/task2-so101-save` 会为每次运行自动创建独立目录 `outputs/task2-so101-runs/run-YYYYMMDD-HHMMSS-XXXXXX/`，保存终端日志、启动裸桌采样 `startup_plane.npz`、运动日志 `motion.jsonl` 与视觉叠加图：
+`scripts/task2-so101-save` 将新一轮的终端日志、启动裸桌采样、运动日志、叠加图、JSON 报告及按需录制的双相机原帧保存到 E 盘 `E:\kaola-winter\task2-so101-runs`，WSL 路径为 `/mnt/e/kaola-winter/task2-so101-runs/`。脚本启动时会打印本轮独立目录。E 盘未挂载时，脚本会在运行前报错。
+
+旧日志继续从仓库的 `outputs/task2-so101-runs/` 读取。回放新日志时，将终端打印的本轮目录传给回放脚本。
 
 ```bash
 # 配置与流水线离线干跑检查

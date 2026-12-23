@@ -4,6 +4,8 @@
 > **编写原则**：与即将开展的真机调试、参数微调、异常排障强相关的内容**结合当前代码逐层讲透**；纯数学推导和外围理论**只讲工程直觉并附优质外部链接**。  
 > **适用代码基线**：独立目录 [task2_visual_servoing/](../task2_visual_servoing/)（不改动 Task 1 的 `src/` 与 `config/local.json`）及 2026-12-11 重固机位封板标定 [gemini305_calibration.json](../task2_visual_servoing/config/gemini305_calibration.json)。
 >
+> **12 月 23 日 [运行日志改存 E 盘](#task2-run-log-path)**　`task2-so101-save` 启动时打印本轮 E 盘路径。历史日志继续按仓库内原路径回放。
+>
 > **12 月 23 日 [固定绿块](#m22-fixed-green)**　绿块首次融合后保持固定。01:48 的反复重锁已在离线回放消除，实际叠放仍需复测。运行期间禁止移动绿块。
 >
 > **12 月 23 日 [M2.2 转运复测](#m22-transit-0134)**　01:34 误停已用实录目标离线复测。关注起升、横移两次停稳和后续开爪验收。当前完整流程跳过抬升视觉复核，深度人手守卫关闭，需现场监护。
@@ -78,6 +80,7 @@
   - [薄框附近的法向偏差与同窗对照](Task2视觉伺服与深度感知规划.md#table-edges)
 - [第 4 章（详讲）：SO-ARM101 机械特性、舵机总线与 6 道安全护栏](#第-4-章详讲so-arm101-机械特性舵机总线与-6-道安全护栏)
 - [第 5 章（详讲）：M2.2 绿块 40×40 四边对齐叠放（PBVS）与全流程联调](#第-5-章详讲m22-绿块-4040-四边对齐叠放pbvs与全流程联调)
+  - [新日志写入与旧日志回放](#task2-run-log-path)
 - [第 6 章（工具箱）：真机排障速查表与高效反馈模板](#第-6-章工具箱真机排障速查表与高效反馈模板)
 - [第 7 章（略写）：底层延伸理论与精选外部学习资料](#第-7-章略写底层延伸理论与精选外部学习资料)
 
@@ -585,7 +588,7 @@ scripts/task2-so101-save observe 360 --compare-frames
 **离线重放**　用实际文件路径替换下方第一条命令的目录。第二条按采样时间对照 12 月 20 日两批历史数据，追加 `--stride 1` 可做滑窗检查。每个来源输出一行 JSON，任何窗口不通过或输入无效时退出码非零。
 
 ```bash
-.venv-arm/bin/python -m task2_visual_servoing.scripts.replay_bare_table outputs/task2-so101-runs/run-YYYYMMDD-HHMMSS-XXXXXX/startup_plane.npz
+.venv-arm/bin/python -m task2_visual_servoing.scripts.replay_bare_table /mnt/e/kaola-winter/task2-so101-runs/run-YYYYMMDD-HHMMSS-XXXXXX/startup_plane.npz
 .venv-arm/bin/python -m task2_visual_servoing.scripts.replay_bare_table outputs/task2-so101-runs/run-20261220-03{1653,2023}*/gemini
 ```
 
@@ -715,7 +718,11 @@ STS3215 是位置控制舵机，没有力矩前馈环，靠自身 PID 扛重力�
 
 ### 5.3 M2.2 与全流程分阶段实机开跑顺序
 
-> **快捷命令**：已配置全局命令 `task2-so101` 与自动保存日志（`run.log`）、逐帧运动遥测（`motion.jsonl`，含 M2.1→M2.2 交接 `stack_start`、逐周期 `stack_sample`、10 帧 `stack_verify_frame` 与 `stack_verify`）、叠加图（`overlay.png`）与 JSON 报告（`report.json`，全流程额外附带 `m21_post_lift`）到 `outputs/task2-so101-runs/` 的 `task2-so101-save`。常用入口：`task2-so101-save dry-run` / `check` / `pick --track-only --show` / `pick` / `stack [--save-frames]` / `full [--show] [--save-frames]`（等价 `pick-stack` 或无参 `task2-so101-save`）。
+<a id="task2-run-log-path"></a>
+
+`task2-so101-save` 启动时会打印本轮目录，默认保存到 `/mnt/e/kaola-winter/task2-so101-runs/`（Windows `E:\kaola-winter\task2-so101-runs`）。目录包含运行日志 `run.log`、运动遥测 `motion.jsonl`、启动桌面样本、叠加图、验收报告和按需保存的原帧。旧记录仍从仓库内的 `outputs/task2-so101-runs/` 访问，原有回放命令可继续使用。
+
+常用入口为 `task2-so101-save dry-run`、`check`、`pick --track-only --show`、`pick`、`stack [--save-frames]` 和 `full [--show] [--save-frames]`。`full` 也可写成 `pick-stack` 或省略。
 
 | 阶段 | 推荐命令（手边随时准备 `Ctrl+C`） | 本步只验证什么？ | 过关标准 |
 | :--- | :--- | :--- | :--- |

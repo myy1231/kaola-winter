@@ -13,7 +13,8 @@ task2-so101-save [子命令] [选项] — 运行 Task 2 并自动保存本轮日
 再平滑回第一观察位 home_deg），再启动 Gemini 自检。
 init 为独立初始化命令；check 与 observe 保持只读；持物 stack 跳过初始化。
 
-每次运行自动创建独立目录：outputs/task2-so101-runs/run-YYYYMMDD-HHMMSS-XXXXXX/
+每次运行自动创建独立目录：/mnt/e/kaola-winter/task2-so101-runs/run-YYYYMMDD-HHMMSS-XXXXXX/
+旧日志仍可从仓库内的 outputs/task2-so101-runs/ 读取。
   - run.log         完整终端输出
   - startup_plane.npz  自检稀疏点云、校正深度与纹理统计（完成采样时保存，含拟合失败）
   - motion.jsonl    运动指令、反馈、状态切换与错误（仅实机运行）
@@ -42,7 +43,12 @@ EOF
   exec "$runner" --help
 fi
 
-log_root="$project_dir/outputs/task2-so101-runs"
+log_drive=/mnt/e
+if ! mountpoint -q -- "$log_drive"; then
+  printf 'E 盘未挂载到 %s，无法保存本轮 Task 2 日志。\n' "$log_drive" >&2
+  exit 1
+fi
+log_root="$log_drive/kaola-winter/task2-so101-runs"
 mkdir -p -- "$log_root"
 run_dir=$(mktemp -d -- "$log_root/run-$(date +%Y%m%d-%H%M%S)-XXXXXX")
 printf '本轮日志目录 %s\n' "$run_dir"
