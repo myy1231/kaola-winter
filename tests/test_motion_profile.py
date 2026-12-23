@@ -72,12 +72,17 @@ def test_waypoint_segmentation_and_config_validation() -> None:
     cfg = json.loads((ROOT / "config" / "local.json").read_text(encoding="utf-8"))
 
     fast = resolve_motion_settings(cfg, waypoint="place_hover")
+    lift = resolve_motion_settings(cfg, waypoint="pick_lift")
     fine = resolve_motion_settings(cfg, waypoint="pick_work")
     home = resolve_motion_settings(cfg, waypoint="")
 
     assert fast.joint_step_deg == pytest.approx(0.85)
     assert fast.settle_frames == 2
-    assert fast.acceleration == 45
+    assert fast.acceleration == 30
+
+    assert lift.joint_step_deg == pytest.approx(0.55)
+    assert lift.settle_frames == 2
+    assert lift.acceleration == 30
 
     assert fine.joint_step_deg == pytest.approx(0.55)
     assert fine.settle_frames == 4

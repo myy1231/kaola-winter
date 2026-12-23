@@ -57,7 +57,7 @@
     "fast_step_deg": 0.85,
     "fine_step_deg": 0.55,
     "gripper_step": 2.0,
-    "acceleration": 45,
+    "acceleration": 30,
     "transit_settle_frames": 2,
     "precise_settle_frames": 4
   },
