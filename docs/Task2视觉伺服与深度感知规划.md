@@ -2,6 +2,8 @@
 
 ## 共享进度 · 实机与 P0（2026-12-23）
 
+- **12 月 23 日 [M2.1 默认按夹取成功抬升](#m21-assume-grasp)**　正式入口闭爪完成后按成功继续，F6 负载、位置窗口和速度停稳仅供闭爪诊断。保留照常轮询、闭爪目标回读、抬升路径保护及 M2.2 交接后的持物检查。待受监护复测。
+
 - **12 月 23 日 [转运前静止校准](#stack-static-calibration)**　保持五轴和夹持后，同窗收集 8 帧绿块并要求至少 5 帧一致的蓝块 6-DoF。01:59 实录 5/8 入选，仍能规划转运。两组首窗敏感性对照后暂保留 3 mm / 5°。缺测或漂移先停等重采，10 s 未通过则明确中止。待受监护实测。
 
 - **12 月 23 日 [完整路径择优](#stack-complete-path)**　保留 F5 安全范围和蓝块 8° 上限，按完整可行路径回溯。01:59 起姿离线规划 93→95/108，原通过组均保留。带响应回放中实录与第一反例回家，第二反例仍在柔顺下探时量化拒绝。待查低位反馈与实机耗时，未动仿真平台。
@@ -94,6 +96,7 @@
 | [五、独立代码基线与 Task 1 迁移规范](#五独立代码基线与-task-1-迁移规范) | `task2_visual_servoing/` 隔离边界与只读复用资产 |
 | [Task 2 运行日志路径](#task2-run-log-path) | E 盘写入、原路径回放与离线验证 |
 | [六、前置依赖与已封板标定基线](#六前置依赖与已封板标定基线) | 2026-12-11 封板指标、2026-12-19 实机事故排查（掉高/误锁/自检/自臂遮挡） |
+| [M2.1 默认按夹取成功抬升](#m21-assume-grasp) | 闭爪驻留、抬升判据、M2.2 交接及恢复核验配置 |
 | [转运前静止校准](#stack-static-calibration) | 五轴与夹爪保持、同帧采样、蓝块一致性、实录缺帧与容差对照 |
 | [完整路径择优](#stack-complete-path) | 偏航分支回溯、关节余量、撤离预检及两组反例的执行边界 |
 | [柔顺放置后直接抬升](#soft-direct-lift) | 全开后的检查边界、水平让位、直接抬升与响应回放 |
@@ -301,6 +304,18 @@ Task 2 旨在将系统从 Task 1 的 **“静态开环规划 + 悬停精修（Lo
       2. **线程安全位姿反馈、防缓存复活与 3D/遮挡守卫**：[servo_bus.py](../task2_visual_servoing/core/servo_bus.py) 新增 `set_pose_listener` 在每次 `motor_snapshot()` 上报读写中点时刻与 5 轴实测角；[task2.json](../task2_visual_servoing/config/task2.json) / [loader.py](../task2_visual_servoing/config/loader.py) 新增 `gemini305.{max_cube_top_z_mm=115.0, max_cube_footprint_mm=85.0, robot_mask_dilate_px=4, robot_pose_max_age_s=0.5}`；[gemini305_rgbd.py](../task2_visual_servoing/perception/gemini305_rgbd.py) 实现 `enable_robot_exclusion` / `disable_robot_exclusion` / `update_robot_pose`、以 `q_now` 为基并在 `max|q_now - q_lat| > 0.8°` 时并集 `q_lat` 的按分辨率缩放遮罩、位姿过期/断档时清空 `_latest` 并推进 `_exclusion_generation` 与 `_pose_epoch_s`（采集前采样代数并拦截旧纪元帧回写）；`detect_blue_cube_from_rgbd` 增加 `ignore_mask`、`max_top_z_mm`、实测 XY `ptp` `max_footprint_mm`、周长比例单侧遮挡边锚定，以及对四周包围、双侧夹逼、旋转/斜向遮挡（含 `minAreaRect` 旋转不变短边校验）与遮挡边界缺深度的模糊候选拒绝。
       3. **状态机 Z 边界、写前实时缓存复核与叠加图防溢出**：[m21_state_machine.py](../task2_visual_servoing/control/m21_state_machine.py) `_external()` 过滤非有限值与越界顶高；[run_task2_pick_stack.py](../task2_visual_servoing/scripts/run_task2_pick_stack.py) `_run_live()` 用独立 `ExitStack` 挂接/清理 M2.1 位姿监听与张爪自臂遮挡（切入 M2.2 或异常时立即解除），并在 `_run_pick` 的 `STREAM_JOINTS (IBVS_DESCENT)`、`SMOOTH_MOVE (external，含 3D XYZ 锚点)`、`EXECUTE_GRASP` 下探与首次闭爪 `before_write_cancel` 中加入零串口 I/O 的实时 `gemini.get_latest_cube()` 复核；[run_m21_ibvs_pick.py](../task2_visual_servoing/scripts/run_m21_ibvs_pick.py) `_draw_marker_safe()` 拦截非有限值及越界畸变投影并显式转 Python `int`。
     - **离线与真实录像回放验证**：Task 2 全量单测 `185/185`（覆盖张爪包络、位姿断档采集/检测竞态、四侧/旋转斜切/缺深度对抗遮挡、4 阶段含 Z 偏移写前缓存复核与 `drawMarker` 溢出）、`--dry-run`、`--dry-run --pick-only` 与 IBVS 4 场景仿真全过；配对真实录像 `rec-20261219-014300` + `run-20261219-014443-X7TMnQ/motion.jsonl` 生产链路回放结果：`1280×800` 与 `848×530` 在 `f=1100..1310` 均为 **`211/211`** 连续命中、`0` 机械臂误锁、下探段 `f=1296..1310` 最大漂移 **`5.309 mm`（`vsRef 4.755 mm`）/ `5.429 mm`（`vsRef 4.519 mm`）`< 7.5 mm`**，腕部相机物理遮埋蓝块顶面的 `f=1315..1330` 均安全拒绝 **`0/16`**。**待验证项**：受监护实机依次复测 `task2-so101-save check` → `task2-so101-save pick --track-only --show`（确认 `Initial hover` 一次到位切入 `IBVS_TRACK` 且无反复取消/崩溃）→ `task2-so101-save pick` → 全流程叠放。
+
+<a id="m21-assume-grasp"></a>
+
+### 2026-12-23 M2.1 默认按夹取成功抬升
+
+按组长要求，正式 `run_task2_pick_stack.py` 的单抓和完整入口默认使用 `gripper_ticks.verify_m21_holding=false`。闭爪目标、力矩和逐步闭合保持原值。末条闭爪目标发出后等待 0.40 s 并回读目标，随后按夹取成功继续 M2.1 抬升。实录末条目标在闭爪开始约 0.55 s 发出，取 0.40 s 对应上一轮 P2 验证中的约 0.95 s 合成闭爪档。真实行程和时间以反馈及日志为准。
+
+默认 M2.1 不依据 F6 负载、持物位置窗口和速度停稳决定闭爪成功或取消抬升。保留用户中断、舵机健康、校准位置范围、闭爪后五轴位置复核和路径净空。日志 `pick_grip.holding_mode` 为 `assumed` 时，`holding=true` 表示执行分支按成功处理。M2.2 恢复同步 RGB-D 和叠放仍核验持物，可选的单抓抬升视觉复核也沿用原逻辑。设 `verify_m21_holding=true` 可恢复原判据，旧配置缺键时兼容原行为。舵机接口新增可选关键字 `verify_holding`，缺省仍核验，冻结的旧入口无需修改。未改变仿真树和接口单位。
+
+**离线复现**　从仓库根目录运行 `.venv-arm/bin/python -B -m task2_visual_servoing.scripts.replay_static_pick --sim-root ../kaola-winter-task2-sim --near-grid --linked --jobs 10 --close-s 0.95`。48 组控制均完成抬升，独立 MuJoCo 3.3.7 的 0.95 s 固定闭爪接触评分也通过 48/48，仿真平台版本 `0a271f7`。固定时间接触评分独立于实机驻留。空夹爪零负载回归验证实际闭爪函数完成后抬升，切回核验时负载检查仍能取消抬升。两种预检通过，待受监护实机复测。
+
+全量 441 项中有 11 项失败和 1 项报错，均在修改前的 `cf904f7` 归档对照中复现。归档缺少部分本地录帧，另有 1 项手眼验收失败与 3 项跳过。闭爪相关 4 项定向回归通过。
 
 <a id="stack-static-calibration"></a>
 

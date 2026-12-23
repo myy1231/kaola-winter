@@ -76,6 +76,8 @@ def _validate_gripper(gripper: dict) -> None:
         raise ValueError(f"Invalid gripper_ticks.holding_max_tick_delta: {max_delta!r}")
     settle_s = gripper.setdefault("holding_settle_s", 0.15)
     _number(settle_s, "gripper_ticks.holding_settle_s", 0.0, 0.8)
+    if type(gripper.get("verify_m21_holding", True)) is not bool:
+        raise ValueError("Invalid gripper_ticks.verify_m21_holding")
 
 
 def _validate_hsv(ranges: list, name: str) -> None:

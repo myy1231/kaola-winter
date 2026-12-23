@@ -194,7 +194,7 @@ class M21StateMachine:
                     self._transition(State.IBVS_TRACK, now_s, reason or "Final plunge interrupted")
             elif success:
                 self._plunge_interrupts = 0
-                self._transition(State.DONE, now_s, "Grasp verified and lifted")
+                self._transition(State.DONE, now_s, reason or "Grasp verified and lifted")
             elif self._grasp_tries < self.cfg["max_grasp_retries"]:
                 self._grasp_tries += 1
                 self._last_recovery_xyz = None

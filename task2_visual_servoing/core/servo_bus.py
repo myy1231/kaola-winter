@@ -2000,11 +2000,12 @@ class SO101ServoBus:
 
     def close_gripper_and_verify(self, q_hold_deg: np.ndarray, bounds: Bounds, *,
                                  check_cancel: Callable[[], bool] | None = None,
-                                 before_write_cancel: Callable[[], bool] | None = None) -> tuple[bool, int, int]:
-        """保持前五轴在抓取姿态（deg），逐步闭爪并核验持物。
+                                 before_write_cancel: Callable[[], bool] | None = None,
+                                 verify_holding: bool = True) -> tuple[bool, int, int]:
+        """保持前五轴在抓取姿态（deg），逐步闭爪并按所选模式确认完成。
 
-        夹爪使用原始 tick 目标和舵机负载幅值。返回持物成功标志、末次位置
-        （tick）及负载幅值，守卫触发或通信出错时尝试冻结六轴。
+        默认用位置、负载和停稳核验持物。关闭核验时，末条目标发出后定时等待，
+        反馈仅用于记录和硬件范围检查。返回完成标志、末次位置（tick）和负载幅值。
         """
         cfg = self.cfg["gripper_ticks"]
         goal_tick = int(cfg["close_goal_tick"])
@@ -2026,6 +2027,9 @@ class SO101ServoBus:
             self.bus.write("Torque_Limit", "gripper", int(cfg["close_torque_limit"]))
             max_tick_delta = int(cfg.get("holding_max_tick_delta", 1))
             settle_s = float(cfg.get("holding_settle_s", 0.15))
+            # 实录从开始闭爪到末条目标约 0.55 s。盲闭爪再等 0.40 s，
+            # 对应近中区 P2 接触对照的 0.95 s 档。
+            unverified_dwell_s = 0.40
             count = 0
             start = time.monotonic()
             deadline = start + 2.0
@@ -2045,7 +2049,7 @@ class SO101ServoBus:
                     self._write_goals({"gripper": command})
                     closing_started = True
                 if command == goal_tick and goal_reached_s is None:
-                    goal_reached_s = stamp
+                    goal_reached_s = stamp if verify_holding else time.monotonic()
                 tick = int(self.bus.read("Present_Position", "gripper", normalize=False))
                 load = load_magnitude(self.bus.read("Present_Load", "gripper", normalize=False))
                 self._check_ticks({"gripper": tick})
@@ -2055,18 +2059,28 @@ class SO101ServoBus:
                 # 排除空抓闭合途中阻尼 PWM 引起的假阳性，并在目标到位后驻留 settle_s 确保压紧。
                 settled = (command == goal_tick
                            and tick_delta is not None and tick_delta <= max_tick_delta)
-                loaded = settled and low <= tick <= high and load >= cfg["min_holding_load"]
+                loaded = (verify_holding and settled
+                          and low <= tick <= high and load >= cfg["min_holding_load"])
                 count = count + 1 if loaded else 0
-                post_goal_s = None if goal_reached_s is None else round(stamp - goal_reached_s, 6)
+                now = stamp if verify_holding else time.monotonic()
+                post_goal_s = None if goal_reached_s is None else now - goal_reached_s
                 self._log_motion("grip_sample", command_tick=command, tick=tick, load=load,
-                                 tick_delta=tick_delta, settled=settled, post_goal_s=post_goal_s,
-                                 loaded_frames=count, elapsed_s=round(stamp - start, 6))
-                if command == goal_tick:
-                    if tick < low:
+                                 tick_delta=tick_delta, settled=settled,
+                                 post_goal_s=None if post_goal_s is None else round(post_goal_s, 6),
+                                 loaded_frames=count, elapsed_s=round(stamp - start, 6),
+                                 holding_verification=verify_holding)
+                if post_goal_s is not None:
+                    if not verify_holding and post_goal_s >= unverified_dwell_s:
+                        goal = int(self.bus.read("Goal_Position", "gripper", normalize=False))
+                        self._check_goal_readback({"gripper": goal_tick}, {"gripper": goal}, "Gripper closure")
+                        return True, tick, load
+                    if verify_holding and tick < low:
                         return False, tick, load
-                    if count >= confirm and goal_reached_s is not None and stamp - goal_reached_s >= settle_s:
+                    if verify_holding and count >= confirm and post_goal_s >= settle_s:
                         return True, tick, load
                 time.sleep(max(0.0, 0.025 - (time.monotonic() - stamp)))
+            if not verify_holding:
+                raise RuntimeError("Gripper closure command or dwell did not complete before timeout")
             return False, tick, load
         except BaseException as error:
             self._freeze_after_error(bounds, error)

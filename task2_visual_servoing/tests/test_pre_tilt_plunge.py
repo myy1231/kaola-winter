@@ -55,7 +55,7 @@ class PreTiltPlungeTest(unittest.TestCase):
         clock.sleep = lambda dt: setattr(clock, "now", clock.now + max(0.0, float(dt)))
         return clock
 
-    def test_default_config_enables_variant2_settled_holding_and_post_lift_verify(self):
+    def test_default_config_enables_variant2_and_assumes_holding(self):
         sm = self.base_cfg["state_machine"]
         self.assertEqual(sm["plunge_mode"], "pre_tilt_guarded")
         self.assertEqual(sm["pre_tilt_clearance_mm"], 25.0)
@@ -63,6 +63,7 @@ class PreTiltPlungeTest(unittest.TestCase):
         self.assertFalse(sm["pre_tilt_wrist_recheck"])
         self.assertEqual(sm["preferred_fixed_gap_mm"], 5.5)
         self.assertFalse(sm["post_lift_verify"]["enabled"])
+        self.assertFalse(self.base_cfg["gripper_ticks"]["verify_m21_holding"])
         self.assertEqual(self.base_cfg["gripper_ticks"]["holding_max_tick_delta"], 1)
         self.assertAlmostEqual(self.base_cfg["gripper_ticks"]["holding_settle_s"], 0.15)
 
@@ -96,6 +97,7 @@ class PreTiltPlungeTest(unittest.TestCase):
                 (lambda r: r["state_machine"].__setitem__("plunge_mode", "invalid_mode"), "plunge_mode"),
                 (lambda r: r["gripper_ticks"].__setitem__("holding_max_tick_delta", -1), "holding_max_tick_delta"),
                 (lambda r: r["gripper_ticks"].__setitem__("holding_settle_s", 1.5), "holding_settle_s"),
+                (lambda r: r["gripper_ticks"].__setitem__("verify_m21_holding", "false"), "verify_m21_holding"),
                 (lambda r: r["state_machine"]["post_lift_verify"].__setitem__("min_valid_frames", 5),
                  "min_valid_frames"),
             ):

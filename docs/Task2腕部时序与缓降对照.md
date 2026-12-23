@@ -2,6 +2,8 @@
 
 ## 当前摘要与记录导航
 
+- **12 月 23 日 [闭爪成功口径](#assumed-grasp-log)**　正式入口默认按夹取成功抬升。读 `pick_grip.holding_mode` 区分默认假定与反馈核验。
+
 - **12 月 22 日 [抬升复核记录](#post-lift-check)**　新增持物读数与逐帧索引，双路保存时校验抬升 RGB-D。历史记录无触发读数或复核原图，待近中区实测。
 
 - **12 月 22 日 [初始悬停对照](#hover-prealign)**　新增 `pick_decision.hover_prealign` 与配对回放。8 个起点六档对照均更早进入缓降，闭爪前 XY 误差有增加，待同摆位实测。
@@ -35,6 +37,7 @@
 | [下探微调](#plunge-trim) | 停调标志、微调次数和停稳耗时 |
 | [Gemini 遮挡定位](#partial-edges) | 原图时间、常规与遮挡坐标、移动目标回放 |
 | [两段预调角、F6 停稳与抬升复核日志](#pre-tilt-plunge-v2) | `pick_pre_tilt_done`、`grip_sample` 停稳字段与 `pick_post_lift_verify` 报告字段 |
+| [闭爪成功口径](#assumed-grasp-log) | `holding_mode`、`holding_verification` 与原日志兼容 |
 | [3D 拟合与双机一致日志](#wrist-calib-3dfit) | 腕部 3D 轮廓拟合耗时、H1 回归与 `dual_camera_*` 新增日志字段 |
 | [静止入爪日志](#static-entry) | 估算指尖余量、实测俯角、横移与持物起升对照 |
 | [现场实录](#field-1221) | 12 月 21 日双路采样、预抓俯角、固定指碰块、回抬时序与停止事件 |
@@ -196,6 +199,12 @@ OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 .venv-arm/bin/python -B -m task2_visual
 
 **12 月 21 日夹指遮角复查**　上述 938 帧的 `wrist_touches_gripper` 均为假。另取 12 月 20 日所有 `pick_sample` 中该字段为真且有配对原图的 35 帧，以 CPU YOLO 逐帧独立处理，不使用补检与历史。28 帧取得完整检测，7 帧未取得完整检测。用[两边跨度检查](Task2视觉伺服与深度感知规划.md#wrist-corner)后，21:39 样本 3、23:13 样本 3 的位置变化分别为 0.343、0.260 mm，其他完整帧不变。这是算法间变化量，实录没有独立真值。
 
+<a id="assumed-grasp-log"></a>
+
+## 2026-12-23 闭爪成功口径
+
+`pick_grip.holding_mode` 为 `assumed` 时，`holding=true` 表示定时闭爪完成后按成功处理，`tick`、`load` 仍是实测值。`verified` 表示启用了反馈核验。旧日志可缺该字段。`grip_sample.holding_verification=false` 时，`loaded_frames` 始终为 0，`post_goal_s` 从末条闭爪目标发出后开始计时，确认条件是至少 0.40 s 且目标寄存器回读一致。结合 `M2.1 lift` 和 `holding_sample.stage=restore_rgbd` 区分已抬升和联动交接通过。见[配置与离线对照](Task2视觉伺服与深度感知规划.md#m21-assume-grasp)。
+
 <a id="static-lift"></a>
 
 ## 2026-12-21 远伸和持物日志
@@ -204,9 +213,9 @@ OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1 .venv-arm/bin/python -B -m task2_visual
 
 `smooth_start` 在持物抬升提前预紧时额外记 `lift_preload`。肩、肘、肩肘同时提前补偿分别记为 `shoulder`、`elbow`、`shoulder_elbow`，未提前预紧及旧日志可无此字段。按[首段方向](Task2视觉伺服与深度感知规划.md#lift-response)选中的轴，其 `smooth_moving.intended` 已包含预紧，不能再叠加一次 `ff`。其余轴仍渐增补偿，量化后看 `sent`。终点 `target` 始终为物理到位目标。
 
-`pick_grip.pre_close_deg` 是闭爪前最后通过观测检查的五轴反馈，`post_close_deg` 是位置与负载核验通过后再读到的五轴反馈，未夹持时为 null。两者都是 F1–F5 顺序，单位 °，旧日志可缺。它们与五轴发送值分开。若 `holding=true` 后立即停止，先查[闭爪后读位](Task2视觉伺服与深度感知规划.md#grip-pose)，再查 `smooth_start.actual` 和第一拍。
+`pick_grip.pre_close_deg` 是闭爪前最后通过观测检查的五轴反馈，`post_close_deg` 是按所选模式确认闭爪后重新读取的五轴反馈，`holding=false` 时为 null。两者都是 F1–F5 顺序，单位 °，旧日志可缺。它们与五轴发送值分开。若 `holding=true` 后立即停止，先查[闭爪后读位](Task2视觉伺服与深度感知规划.md#grip-pose)，再查 `smooth_start.actual` 和第一拍。
 
-按 `sample_id` 对齐 `pick_plunge` 和 `pick_grip`。前者的 `tilt_deg` 是下探规划终点俯角，`lift_inset_mm` 是闭爪后计划朝肩轴回收的距离，单位 mm。后者只在闭爪验证返回后写入，`tick` 为夹爪最后一次位置读数，`load` 为负载幅值，`holding` 为连续核验结果。提前取消时不会生成成功记录。再看 `label=M2.1 lift` 的 `smooth_start`、`smooth_moving` 和 `smooth_done` 区分已计划、已起升和已到位。旧日志缺字段时不能当作 0。仿真中的负载占位值不能用作实物证据。[路径与接触对照](Task2视觉伺服与深度感知规划.md#static-lift)。
+按 `sample_id` 对齐 `pick_plunge` 和 `pick_grip`。前者的 `tilt_deg` 是下探规划终点俯角，`lift_inset_mm` 是闭爪后计划朝肩轴回收的距离，单位 mm。后者只在闭爪函数返回后写入，`tick` 为夹爪最后一次位置读数，`load` 为负载幅值，`holding` 按[闭爪成功口径](#assumed-grasp-log)解释。提前取消时不会生成成功记录。再看 `label=M2.1 lift` 的 `smooth_start`、`smooth_moving` 和 `smooth_done` 区分已计划、已起升和已到位。旧日志缺字段时不能当作 0。仿真中的负载占位值不能用作实物证据。[路径与接触对照](Task2视觉伺服与深度感知规划.md#static-lift)。
 
 <a id="static-descent"></a>
 

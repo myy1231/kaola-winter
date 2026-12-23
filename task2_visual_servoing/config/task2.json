@@ -58,6 +58,7 @@
     "min_holding_load": 35,
     "holding_max_tick_delta": 1,
     "holding_settle_s": 0.15,
+    "verify_m21_holding": false,
     "open_tcp_offset_delta_mm": [
       -3.75,
       0.0,

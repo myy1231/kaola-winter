@@ -1302,8 +1302,10 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                 if cancel_plunge():
                     raise MotionCanceled("Fresh blue target or alignment lost before grasp")
                 pre_close_q = observation_q
+                verify_holding = cfg["gripper_ticks"].get("verify_m21_holding", True)
                 grasped, tick, load = live.arm.close_gripper_and_verify(
-                    pre_close_q, live.bounds, check_cancel=live.poll, before_write_cancel=closure_expired)
+                    pre_close_q, live.bounds, check_cancel=live.poll, before_write_cancel=closure_expired,
+                    verify_holding=verify_holding)
             except PlungeSafetyStop as error:
                 # 实测越界与观测超时分流。不得重入 TRACK 触发低位自动回抬。
                 if log is not None:
@@ -1315,13 +1317,15 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                     detail = f"{detail} ({plunge_fault})"
                 machine.complete_action(time.monotonic(), action, False, detail, interrupted=True)
             else:
-                print(f"M2.1 grip tick={tick} load={load} holding={grasped}", flush=True)
-                # 闭爪期间肩肘可能继续沉降。用持物确认后的实测姿态建立块底几何，
+                mode = "verified" if verify_holding else "assumed"
+                print(f"M2.1 grip tick={tick} load={load} holding={grasped} mode={mode}", flush=True)
+                # 闭爪期间肩肘可能继续沉降。用闭爪后的实测姿态建立块底几何，
                 # 避免把闭爪前的旧姿态当成抬升起点，误判第一步已经压低块底。
                 grasp_q = live.arm.motor_snapshot()[0][:5].copy() if grasped else None
                 if log is not None:
                     log({"event": "pick_grip", "sample_id": sample_id, "tick": tick,
-                         "load": load, "holding": grasped, "pre_close_deg": pre_close_q.tolist(),
+                         "load": load, "holding": grasped, "holding_mode": mode,
+                         "pre_close_deg": pre_close_q.tolist(),
                          "post_close_deg": None if grasp_q is None else grasp_q.tolist()})
                 if grasp_q is not None:
                     if active_target_xy is not None:
@@ -1350,16 +1354,19 @@ def _run_pick(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini305
                         live.poll()
                         live.arm.move_smooth_to(lift_goal, None, live.bounds, fine=True,
                                                 label="M2.1 lift",
-                                                check_cancel=lambda: live.poll() or not live.holding_ok(),
+                                                check_cancel=lambda: live.poll() or (
+                                                    verify_holding and not live.holding_ok()),
                                                 z_dir="up", via_deg=lift_via, step_guard=lift_guard,
                                                 lift_preload=static_descent and bool(lift_via),
                                                 preserve_gripper_goal=True)
                     except MotionCanceled as error:
                         machine.last_grasp_q_deg = None
-                        machine.complete_action(time.monotonic(), action, False, f"Lift holding lost: {error}",
+                        reason = "Lift holding lost" if verify_holding else "Lift interrupted"
+                        machine.complete_action(time.monotonic(), action, False, f"{reason}: {error}",
                                                 interrupted=False)
                     else:
-                        machine.complete_action(time.monotonic(), action, True)
+                        reason = "" if verify_holding else "Grasp assumed after closure and lifted"
+                        machine.complete_action(time.monotonic(), action, True, reason)
                 else:
                     machine.complete_action(time.monotonic(), action, False)
             tracker.reset()

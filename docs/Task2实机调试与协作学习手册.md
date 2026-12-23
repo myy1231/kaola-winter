@@ -4,6 +4,8 @@
 > **编写原则**：与即将开展的真机调试、参数微调、异常排障强相关的内容**结合当前代码逐层讲透**；纯数学推导和外围理论**只讲工程直觉并附优质外部链接**。  
 > **适用代码基线**：独立目录 [task2_visual_servoing/](../task2_visual_servoing/)（不改动 Task 1 的 `src/` 与 `config/local.json`）及 2026-12-11 重固机位封板标定 [gemini305_calibration.json](../task2_visual_servoing/config/gemini305_calibration.json)。
 >
+> **12 月 23 日 [M2.1 默认按夹取成功抬升](#m21-assume-grasp)**　闭爪目标发出后驻留并回读，`mode=assumed` 表示按成功继续。现场观察是否抓到，转入 M2.2 仍核验持物。
+>
 > **12 月 23 日 [转运前静止校准](#m22-fixed-green)**　五轴原位保持，夹爪维持夹持。8 帧窗口内至少 5 帧蓝块拟合一致才转运，10 s 内未通过会报告校准超时。
 >
 > **12 月 23 日 [柔顺放置后直接抬升](#soft-direct-lift)**　全开后等高让位 4 mm，再上抬 12 mm 回家。全开确认后即停止核验叠块净空。响应模型已回家，待现场验证。
@@ -71,6 +73,7 @@
   - [持物保护与抬升视觉复核排查](#post-lift-check)
   - [初始悬停默认预对准与回退](#hover-prealign)
   - [闭爪前微调与停稳复测](#plunge-trim)
+  - [M2.1 默认按夹取成功抬升](#m21-assume-grasp)
   - [斜放蓝块与同中心复测](#local-pan-check)
   - [初始悬停、遮挡定位与连续缺测复测](#acquire-wait)
   - [两段式预调角直插（变体 2）、F6 停稳防空抓与抬升视觉复核](#pre-tilt-plunge-v2)
@@ -209,12 +212,18 @@ flowchart TD
 
 画面出现 `Gemini partial XY` 时仅表示根据剩余可见边估出了位置。[遮挡定位](Task2腕部时序与缓降对照.md#partial-edges)不会重置初始悬停等待。先在只读 `observe` 用遮片核对局部缺口、撤走遮片后的常规定位及全遮挡无定位。凹口检测不能用作人手保护，尤其静止缓降和下探允许外置只检查取流。不得用手在运动路径中测试。
 
+<a id="m21-assume-grasp"></a>
+
+**M2.1 默认按夹取成功抬升（2026-12-23）**　当前 `pick` 和 `full` 在闭爪目标发出后等待 0.40 s 并确认目标寄存器，再进入抬升。闭爪和抬升不再用 F6 负载与持物窗口判定成功。看到 `mode=assumed` 时，请直接观察蓝块是否离桌。完整流程若报 `Lost grasp while restoring Gemini RGB-D`，查交接阶段的 `holding_sample`。
+
+在 `task2_visual_servoing/config/task2.json` 将 `gripper_ticks.verify_m21_holding` 设为 `true` 可恢复下文的停稳和持物判据。单抓抬升视觉复核仍由 `state_machine.post_lift_verify.enabled` 单独控制。详见[规划记录](Task2视觉伺服与深度感知规划.md#m21-assume-grasp)。
+
 <a id="pre-tilt-plunge-v2"></a>
 
 **两段式高空预调角直插（变体 2）、F6 停稳防空抓与抬升后视觉复核（2026-12-22，仅离线通过）**　详见[规划记录](Task2视觉伺服与深度感知规划.md#pre-tilt-plunge-v2)与[日志字段](Task2腕部时序与缓降对照.md#pre-tilt-plunge-v2)：
 
 - **两段式入爪（`plunge_mode="pre_tilt_guarded"`）**：缓降到位后不再带大俯角边下探边拐弯，而是先在 `z_top + 25 mm` 高空（`M2.1 pre_tilt`）完成最小可行俯角（`0°–15°`）切换与固定指让位（`preferred_fixed_gap_mm=5.5 mm`），停稳后再恒定俯角垂直直插（`M2.1 plunge`，保留 `_PlungeFeedback` 轻守卫与全部硬护栏）。`pre_tilt_wrist_recheck` 在 `T_tool_cam` 彻底修复前默认关闭（`false`）。
-- **F6 速度停稳防空抓**：`close_gripper_and_verify` 仅在指令抵达 `close_goal_tick=1792` 且指爪速度停稳（`|Δtick| ≤ 1`）后才累计持物帧，并强制目标到位后驻留 `holding_settle_s=0.15 s`，彻底杜绝空抓闭合途中阻尼 PWM 引起的假阳性与小角度起升瞬间接触抖动。
+- **启用核验时的 F6 停稳判据**　若 `verify_m21_holding=true`，`close_gripper_and_verify` 在指令抵达 `close_goal_tick=1792` 且指爪速度停稳（`|Δtick| ≤ 1`）后累计持物帧，并检查目标发出后至少驻留 `holding_settle_s=0.15 s`，降低闭合途中 PWM 造成的误判。
 - **抬升后视觉复核（`post_lift_verify`）**：`M2.1 lift` 完成后（**无论全流程还是 `--pick-only`**，只要非 `--track-only`），自动切回 Gemini 同步 RGB-D 并采 3 帧做 3D 离桌与持物位姿复核（要求至少 2 帧有效、桌面无残留蓝块、底面离桌 `≥ 20 mm`、相对 FK 偏移 `≤ 15 mm`、倾角/偏航差 `≤ 15°`）。若复核不通过，立即报错中止并由 `live.cleanup()` 保夹爪目标冻结原地（不松爪防掉落）。
 - **手眼标定恢复专项排查**　保留 `max_dual_camera_xy_diff_mm=2.5`，继续暂停实机抓取。
 

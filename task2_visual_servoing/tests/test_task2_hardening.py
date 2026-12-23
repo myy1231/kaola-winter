@@ -207,11 +207,19 @@ class Task2HardeningTest(unittest.TestCase):
                 self.assertEqual(output.getvalue().count("Wrist speed resumed"), 0 if veto else 1)
                 self.assertEqual(arm.send_stream_goal.call_count, 2)
 
-    def test_m21_lift_slip_cancellation_completes_action_for_retry_instead_of_crashing(self):
-        """P1-2: MotionCanceled during M2.1 lift feeds machine.complete_action(..., interrupted=False)."""
+    def test_m21_assumes_empty_grasp_by_default_and_can_restore_holding_guard(self):
+        for verify_holding in (False, True):
+            with self.subTest(verify_holding=verify_holding):
+                self._check_m21_holding_mode(verify_holding)
+
+    def _check_m21_holding_mode(self, verify_holding):
+        cfg = self.cfg
+        if verify_holding:
+            cfg = {**cfg, "gripper_ticks": {**cfg["gripper_ticks"], "verify_m21_holding": True}}
         clock = self._clock()
-        bus = EncoderBus(self.q, gripper_tick=self.cfg["gripper_ticks"]["open_tick"])
-        arm = bus.arm(self.cfg, self.kin)
+        bus = EncoderBus(self.q, gripper_tick=1860)
+        bus.load = 0
+        arm = bus.arm(cfg, self.kin)
         pose, _ = arm.motor_snapshot()
         action = PickStateAction(PickAction.EXECUTE_GRASP, pose[:5], lift_deg=pose[:5] + [0., -2., 0., 0., 0.])
         machine = Mock(state=PickState.FINAL_GRASP, z_top_mm=self.green.top_z_mm, require_external=True,
@@ -220,26 +228,41 @@ class Task2HardeningTest(unittest.TestCase):
         machine.final_grasp_observation_ok.return_value = True
         wrist, gemini = Mock(), Mock()
         wrist.read_latest.side_effect = TimeoutError()
-        gemini.get_latest_cube.return_value = SimpleNamespace(timestamp_s=clock.now)
+        gemini.get_latest_cube.side_effect = lambda: replace(self.green, timestamp_s=clock.now)
+        records = []
+        arm._motion_logger = records.append
         live = SimpleNamespace(arm=arm, bounds=self.kin.bounds, args=runner._arguments(["--pick-only"]),
-                               poll=lambda: False, holding_ok=lambda *_a: False)
+                               poll=lambda: False, holding_ok=Mock(return_value=False), motion_log=records.append)
 
-        def move_side_effect(*_args, label="", **_kwargs):
-            if label == "M2.1 lift":
+        def move_side_effect(*_args, label="", check_cancel=None, **_kwargs):
+            if label == "M2.1 lift" and check_cancel():
                 raise MotionCanceled("Guard canceled smooth motion")
 
+        close = (Mock(return_value=(True, 1816, 65)) if verify_holding
+                 else arm.close_gripper_and_verify)
         with (patch.object(runner, "time", clock), patch.object(servo_module, "time", clock),
               patch.object(runner, "_pick_machine", return_value=machine),
-              patch.object(arm, "move_smooth_to", side_effect=move_side_effect),
-              patch.object(arm, "close_gripper_and_verify", return_value=(True, 1816, 65)),
+              patch.object(arm, "move_smooth_to", side_effect=move_side_effect) as move,
+              patch.object(arm, "close_gripper_and_verify", wraps=close),
               redirect_stdout(io.StringIO())):
-            self.assertIs(runner._run_pick(self.cfg, self.kin, live, gemini, wrist), machine)
-        self.assertIsNone(machine.last_grasp_q_deg)
+            self.assertIs(runner._run_pick(cfg, self.kin, live, gemini, wrist), machine)
+        self.assertTrue(any(call.kwargs.get("label") == "M2.1 lift" for call in move.call_args_list))
         machine.complete_action.assert_called_once()
         args_c, kwargs_c = machine.complete_action.call_args
-        self.assertFalse(args_c[2])
-        self.assertIn("Lift holding lost", args_c[3])
-        self.assertFalse(kwargs_c["interrupted"])
+        if verify_holding:
+            live.holding_ok.assert_called_once()
+            self.assertIsNone(machine.last_grasp_q_deg)
+            self.assertFalse(args_c[2])
+            self.assertIn("Lift holding lost", args_c[3])
+            self.assertFalse(kwargs_c["interrupted"])
+        else:
+            live.holding_ok.assert_not_called()
+            self.assertTrue(args_c[2])
+            grip = next(record for record in records if record["event"] == "pick_grip")
+            self.assertEqual((grip["holding_mode"], grip["tick"], grip["load"]),
+                             ("assumed", cfg["gripper_ticks"]["close_goal_tick"], 0))
+            last_sample = [record for record in records if record["event"] == "grip_sample"][-1]
+            self.assertGreaterEqual(last_sample["post_goal_s"], .40)
 
     def test_pre_grasp_health_refresh_runs_before_observation_deadline_lock(self):
         """P1-2: Nearly-due 0.75 s health check runs before cancel_plunge locks observation_deadline."""
