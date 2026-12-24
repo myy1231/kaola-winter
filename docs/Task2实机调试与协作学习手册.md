@@ -4,15 +4,17 @@
 > **编写原则**：与即将开展的真机调试、参数微调、异常排障强相关的内容**结合当前代码逐层讲透**；纯数学推导和外围理论**只讲工程直觉并附优质外部链接**。  
 > **适用代码基线**：独立目录 [task2_visual_servoing/](../task2_visual_servoing/)（不改动 Task 1 的 `src/` 与 `config/local.json`）及 2026-12-11 重固机位封板标定 [gemini305_calibration.json](../task2_visual_servoing/config/gemini305_calibration.json)。
 >
+> **12 月 24 日 [M2.2 偏航与放置法向复测](#m22-placement-tilt)**　偏航门限按悬停、暂停与续降、回抬、放置入口依次为 4.5°、5.5°、7.5°、3.5°。放置法向上限 18°，待带原帧复测。
+>
 > **12 月 24 日 [回抬承重和肩肘停滞复测](#m22-support-stall)**　流式回抬按通道保留可用前馈。暂停双轴触限且无响应时尝试小幅纠偏，持续 1.2 s 则回抬。离线验证，仍需观察带载实际高度。
 >
 > **12 月 24 日 [缓降暂停与续降](#m22-descent-pause)**　暂停时收回超前参考，连续对中并确认底心停稳后续降。与回抬同步改动一起待受监护复测。
 >
 > **12 月 24 日 [持物回抬 2 mm 或持续纠偏](#m22-retreat-feedback)**　距轴线 2 mm 内可上抬，超出后只允许向绿块持续纠偏，离轴上限暂取 6 mm。流式与分段均核验两组关节先行。离线已验证，待受监护复测。
 >
-> **12 月 24 日 [回退 M2.2 悬停后保护增量](#soft-direct-lift)**　悬停后的持物净空采样和柔顺放置守卫恢复 `110c243` 父提交的执行口径。转运保预紧及 12° 放置法向继续生效，待受监护实机复测。
+> **12 月 24 日 [回退 M2.2 悬停后保护增量](#soft-direct-lift)**　悬停后的持物净空采样和柔顺放置守卫恢复 `110c243` 父提交的执行口径。当时保留转运预紧及 12° 放置法向上限，待受监护实机复测。
 >
-> **12 月 24 日 [M2.2 放置法向上限改为 12°](#m22-placement-tilt)**　01:10 摆位的三组近似持物姿态均可离线规划，待受监护复测松爪、撤离与落稳。
+> **12 月 24 日 [M2.2 早期 12° 放置法向对照](Task2视觉伺服与深度感知规划.md#m22-placement-tilt-011030)**　01:10 摆位的三组近似持物姿态均可离线规划，待受监护复测松爪、撤离与落稳。
 >
 > **12 月 23 日晚 [零 FK 固定指自检、去高斯重标与 M2.2 转运预紧保压](#zero-fk-fixed-jaw-check)**　M2.1 启动及预抓前新增零 FK 固定指像素自检（`≤ 4.0 px`，直接监控腕部相机支架是否松动，与运动学/Gemini 解耦），双视角门限放宽至 `5.0 mm` 粗异常护栏；移除窄 `F5=-80°` 高斯补丁并完成全腕角多源运动学重标（晚间 11 组盲测中位 `1.69 mm` / 最大 `2.82 mm`）；修复 `221348` M2.2 初始 `HOLD` 卸预紧导致的转运起升净空死锁（保预紧 + 冷启动前置向上前馈 + 受硬物理底线约束的向上恢复）。离线 446/446 单测与两轮 Codex QA 闭环全过，待受监护复测。
 >
@@ -81,7 +83,7 @@
   - [M2.2 回抬承重和肩肘停滞复测](#m22-support-stall)
   - [M2.2 缓降暂停与续降](#m22-descent-pause)
   - [M2.2 持物回抬通道、纠偏与反馈同步](#m22-retreat-feedback)
-  - [M2.2 放置法向超限与复测](#m22-placement-tilt)
+  - [M2.2 偏航与放置法向超限复测](#m22-placement-tilt)
   - [零 FK 固定指自检、5 mm 粗异常门卫与 M2.2 转运预紧复测](#zero-fk-fixed-jaw-check)
   - [悬停后保护回退、全开确认与直接抬升](#soft-direct-lift)
   - [M2.2 +8 mm 漏斗 PBVS 与两步柔顺 SOFT_PLACE 复测](#m22-pbvs-soft-place)
@@ -122,14 +124,14 @@
 
 沿用[清场与带原帧流程](#m22-retreat-feedback)。保持绿块固定，在正常叠放过程中观察，勿人为阻挡关节。对照 `motion.jsonl` 的 `stack_sample` 和紧随的 `stream`，用 F2/F3 的 `actual`、`target`、`sent` 区分反馈、规划和下发。
 
-- 暂停出现 `shoulder/elbow stall correction` 表示开始尝试配对纠偏。检查肩肘是否有反馈、横偏是否缩小，恢复时应重新满足 3 mm / 3° 和连续停稳要求。连续双轴停滞满 1.2 s 转回抬，状态切换原因含 `Shoulder/elbow stalled`。有响应后会重新计时，1.2 s 不限制整段暂停总时长。
+- 暂停出现 `shoulder/elbow stall correction` 表示开始尝试配对纠偏。检查肩肘是否有反馈、横偏是否缩小，恢复时应重新满足 3 mm / 5.5° 和连续停稳要求。连续双轴停滞满 1.2 s 转回抬，状态切换原因含 `Shoulder/elbow stalled`。有响应后会重新计时，1.2 s 不限制整段暂停总时长。
 - 回抬时核对肩肘下发角是否保留承重余量，结合反馈复算最低底角净空。仅在当拍有新回抬命令时，可用 `32 - dz_mm` 估算净空（mm）。验收看实际上升并回到悬停复核。通道仍可能限制补偿，本次未新增累计下沉保护。若持续下沉或接近碰撞，立即急停，保留日志及同步原帧。详见[离线对照](Task2视觉伺服与深度感知规划.md#m22-support-stall)。
 
 <a id="m22-descent-pause"></a>
 
 ### M2.2 缓降暂停与续降
 
-按下节清场和带原帧流程复测，固定绿块，保持人员远离运动区域。检查 `motion.jsonl` 的 `stack_sample.reason`。出现 `Descent paused for alignment and settling` 时仍会发送保持和对准指令。此时 `dz_mm` 表示向上恢复量，应 ≥0。结合 `stream.actual/target/sent` 核对关节参考收回，按固定持物偏移复算底心高度，确认实际未持续下降。回到 3 mm / 3° 内还需连续稳定才能恢复，超过 6 mm 或 6° 仍进入回抬。若继续下沉或接近碰撞，立即急停并保留原帧与日志。[门限与离线对照](Task2视觉伺服与深度感知规划.md#m22-descent-pause)。
+按下节清场和带原帧流程复测，固定绿块，保持人员远离运动区域。检查 `motion.jsonl` 的 `stack_sample.reason`。出现 `Descent paused for alignment and settling` 时仍会发送保持和对准指令。此时 `dz_mm` 表示向上恢复量，应 ≥0。结合 `stream.actual/target/sent` 核对关节参考收回，按固定持物偏移复算底心高度，确认实际未持续下降。回到 3 mm / 5.5° 内还需连续稳定才能恢复，超过 6 mm 或 7.5° 仍进入回抬。若继续下沉或接近碰撞，立即急停并保留原帧与日志。[门限与离线对照](Task2视觉伺服与深度感知规划.md#m22-descent-pause)。
 
 <a id="m22-retreat-feedback"></a>
 
@@ -143,9 +145,11 @@
 
 <a id="m22-placement-tilt"></a>
 
-### M2.2 放置法向超限与复测
+### M2.2 偏航与放置法向超限复测
 
-`Reachable placement exceeds 12° cube normal tilt` 表示已有触地 IK 解，但蓝块的预测触地法向都超过上限。默认柔顺放置沿用规划法向。受监护复测用 `scripts/task2-so101-save full --save-frames` 保存原图和运动日志，观察蓝块首次接触、松爪时绿块是否被带动、撤离后两块是否落稳，并核对 `Stack verification`。[01:10 实录和离线对照](Task2视觉伺服与深度感知规划.md#m22-placement-tilt-011030)
+悬停偏航 ≤4.5° 才可缓降，进入柔顺放置需 ≤3.5°，落稳验收需 ≤2°。[门限与实录](Task2视觉伺服与深度感知规划.md#m22-alignment-212251)
+
+`Reachable placement exceeds 18° cube normal tilt` 表示已有触地 IK 解，但蓝块的预测触地法向都超过上限。默认柔顺放置沿用规划法向。受监护复测用 `scripts/task2-so101-save full --save-frames` 保存原图和运动日志，观察蓝块首次接触、松爪时绿块是否被带动、撤离后两块是否落稳，并核对 `Stack verification`。[01:10 实录和离线对照](Task2视觉伺服与深度感知规划.md#m22-placement-tilt-011030)
 
 <a id="zero-fk-fixed-jaw-check"></a>
 
@@ -856,7 +860,7 @@ STS3215 是位置控制舵机，没有力矩前馈环，靠自身 PID 扛重力�
 | 10 | **抓起后报 `holding False` 或抬升中途停下** | 终端 `Gripper tick ..., load ...` | `tick` 掉出 `[1804, 1830]`（滑脱/偏夹咬边角）或 `load < 35` | 核对实测读数：若抓稳了但 tick 略偏，微调 `holding_tick_range` |
 | 11 | **M2.2 一直卡在 `LOCK_GREEN_TARGET` 或绿块线框飘** | 跑 `check_green_cube_rgbd` 看掩膜与高度 | 绿块反光/曝光偏暗、`green_hsv` 边缘偏青或无铅笔纹理导致深度空洞 | 先复查表面铅笔涂痕与室内冷光；根据 `check_green_cube_rgbd` 实测 HSV 微调 `green_hsv` / `green_min_saturation` |
 | 12 | **M2.2 画面无人却频繁报 `HAND` 或 `DEPTH UNKNOWN` 暂停/回抬** | M2.2 Overlay 灰色 FK 掩膜与 HUD 文字 | ① `DEPTH UNKNOWN`：工作区某处桌面/反光造成大片 0 深度空洞；② `HAND`：夹爪/手臂投影略超出 FK 掩膜边缘 | 核对工作区是否清洁无反光物、检查裸桌机位有无平移；使用 `check_green_cube_rgbd --save ...` 检查深度有效率与 ROI（实机所有 M2.2 运动模式均强制开启深度防侵入守卫，禁止关闭） |
-| 13 | **M2.2 触地前反复回抬 `Touchdown guard interrupted`** | 终端状态日志与 Overlay 青色蓝块线框 | 非柔顺模式下蓝块滑移、低位深度残差超标，或最终开爪复核的实测法向倾角 `> 12°` | 检查蓝块夹持是否歪斜、低位深度拟合是否可靠 |
+| 13 | **M2.2 触地前反复回抬 `Touchdown guard interrupted`** | 终端状态日志与 Overlay 青色蓝块线框 | 非柔顺模式下蓝块滑移、低位深度残差超标，或最终开爪复核的实测法向倾角 `> 18°` | 检查蓝块夹持是否歪斜、低位深度拟合是否可靠 |
 | 14 | **叠放肉眼对齐但 `stack_report.json` 报 `passed: false`** | 查看 `stack_report.json` 的 `xy_error_mm / yaw_error_deg / height_delta_mm / paired_frames` | 绿块被蹭移超过容差、撤臂后绿块侧面深度不足、或叠放后层高偏差超限 | 对比 `locked_green` 与验收输出，确认放块瞬间未蹭歪绿块且撤臂已完全回到 `home_deg` 视野外 |
 
 ### 6.2 给我的“高质量调试反馈模板”（建议直接复制填空）

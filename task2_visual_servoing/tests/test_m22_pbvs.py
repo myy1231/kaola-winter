@@ -934,7 +934,7 @@ class TestM22(unittest.TestCase):
                     elif moved and fault == "old_blue":
                         blue = replace(blue, timestamp_s=stamp-.03)
                     elif moved and fault == "normal":
-                        tilt = np.deg2rad(12.)
+                        tilt = np.deg2rad(18.1)
                         c, s = np.cos(tilt), np.sin(tilt)
                         R = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
                         center = blue.bottom_center(40.) + 40.*R[:, 2]
@@ -1098,7 +1098,7 @@ class TestM22(unittest.TestCase):
             c, s = np.cos(a), np.sin(a)
             return np.array([[1., 0, 0], [0, c, -s], [0, s, c]])
 
-        for roll, should_reject in ((7., False), (11.9, False), (12.1, True)):
+        for roll, should_reject in ((7., False), (12.1, False), (17.9, False), (18.1, True)):
             with self.subTest(roll=roll):
                 ctl = StackedPBVSController(self.cfg, self.kin)
                 machine = M22StateMachine(self.cfg, self.kin, ctl)
@@ -1119,7 +1119,7 @@ class TestM22(unittest.TestCase):
                         patch.object(machine, "_plan_step"), \
                         patch.object(ctl, "signed_tilt_and_jacobian", return_value=(np.deg2rad(15.), np.zeros(5))):
                     if should_reject:
-                        with self.assertRaisesRegex(ValueError, "12° cube normal"):
+                        with self.assertRaisesRegex(ValueError, "18° cube normal"):
                             machine._plan_transit(q_vertical, self.green, blue, skip_transit=True)
                         release.assert_not_called()
                         self.assertIsNone(machine.place_tilt_deg)
