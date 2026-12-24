@@ -1480,7 +1480,7 @@ class TestM22(unittest.TestCase):
                     self.assertEqual(machine.state, State.RETREAT_HOVER)
                     self.assertEqual(machine.last_transition_reason, "Observation expired before Goal_Position write")
 
-    def test_rgbd_measured_14_2_degree_held_cube_is_rejected(self):
+    def test_rgbd_measured_14_2_degree_held_cube_at_current_and_legacy_limits(self):
         machine, ctrl, _ = self._release_machine()
         q = self.kin.topdown_ik(np.array([239., -27., 43.]), 0., self.green.yaw_deg,
                                 tcp_mm=self.kin.tcp_offset_mm+ctrl.nominal_bottom_offset_tool_mm, exact_yaw=True)
@@ -1516,18 +1516,24 @@ class TestM22(unittest.TestCase):
         wrapped = replace(level, yaw_deg=level.yaw_deg+90.,
                           rotation_base_cube=level.rotation_base_cube @ Rotation.from_euler(
                               "z", 90., degrees=True).as_matrix())
+
+        def check_limits(estimate):
+            # 同一组有噪声的 14.2° 图像在现行 18° 内，仍须能分辨出超过历史 12° 上限。
+            self.assertTrue(machine.release_pose_ok(self.green, estimate))
+            with patch("task2_visual_servoing.control.m22_state_machine.PLACE_TILT_MAX_DEG", 12.):
+                self.assertFalse(machine.release_pose_ok(self.green, estimate))
+
         for azimuth in range(0, 360, 30):
             rgb, depth = render(14.2, azimuth)
             for hint_mode, hint in ((None, None), (0, level), (90, wrapped)):
                 with self.subTest(azimuth=azimuth, hint=hint_mode):
-                    self.assertFalse(machine.release_pose_ok(self.green, estimate_pose(rgb, depth, hint)))
+                    check_limits(estimate_pose(rgb, depth, hint))
 
         for azimuth in (30, 60, 90):
             for seed in range(20):
                 with self.subTest(azimuth=azimuth, seed=seed):
                     camera.rng = np.random.default_rng(seed)
-                    estimate = estimate_pose(*render(14.2, azimuth))
-                    self.assertFalse(machine.release_pose_ok(self.green, estimate))
+                    check_limits(estimate_pose(*render(14.2, azimuth)))
 
     def test_disabled_hand_guard_is_permitted_for_live_m22(self):
         cfg = load_config()
