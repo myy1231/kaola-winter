@@ -2255,6 +2255,12 @@ def _run_stack(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini30
             if log is not None:
                 log({"event": "stack_blue_calibration", "phase": "M2.2", **cal})
             logged_blue_cal = True
+            if machine.planned_roll_room_deg is not None:
+                room = machine.planned_roll_room_deg
+                brake = controller.cfg["roll_brake_deg"]
+                mode = "制动区外" if room >= brake else "制动区内，已选最大可用余量"
+                print(f"M2.2 腕滚规划 / F5 cube_yaw={machine._target_yaw_deg:.2f}° "
+                      f"min_room={room:.3f}° brake={brake:g}° ({mode})", flush=True)
         if machine.place_tilt_warning and not shown_warning:
             print(f"放置法向 / Cube normal tilt {machine.actual_place_cube_tilt_deg:g}° exceeds configured warning.")
             shown_warning = True

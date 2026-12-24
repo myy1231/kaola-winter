@@ -1150,6 +1150,79 @@ class TestM22(unittest.TestCase):
                 self.assertIsNone(machine._plan_transit(hover, green, ctrl.blue_pose(hover), skip_transit=True))
                 self.assertEqual(machine._target_yaw_deg, yaw - 90.)
 
+    def test_213222_prefers_equivalent_yaw_outside_roll_brake_before_normal_tilt(self):
+        # 21:32 的 8 帧绿块融合和第 12 拍反馈。持物旋转由标定摘要与蓝块顶心近似重建。
+        cfg = load_config()
+        ctrl = StackedPBVSController(cfg, self.kin)
+        ctrl.nominal_rotation_tool = Rotation.from_matrix([
+            [-.05130956, .99512915, .08417427],
+            [.99699861, .04614788, .06216222],
+            [.05797498, .08711115, -.99451021],
+        ]).as_matrix()
+        ctrl.nominal_bottom_offset_tool_mm = np.array([-1.57402522, -1.06733611, 27.6436])
+        machine = M22StateMachine(cfg, self.kin, ctrl)
+        q = np.array([-32.044, 18.505, -27.692, 86.725, -91.121])
+        green = observation([246.8875, -19.5395, 37.5675], 22.378525)
+        blue = ctrl.blue_pose(q)
+        action = machine._plan_transit(q, green, blue)
+        self.assertEqual(machine._target_yaw_deg, green.yaw_deg)
+        self.assertAlmostEqual(machine.planned_roll_room_deg, 33.46, delta=.1)
+        self.assertAlmostEqual(machine.actual_place_cube_tilt_deg, 7.30, delta=.1)
+        self.assertTrue(machine.place_tilt_warning)
+        self.assertAlmostEqual(action.q_deg[4], -59.77, delta=.1)
+
+    def test_roll_brake_fallback_maximizes_worst_waypoint_room_without_aborting(self):
+        cfg = load_config()
+        cfg["m22_stack"].update(place_tilt_candidates_deg=[5.], hover_tilt_candidates_deg=[15.])
+        ctrl = StackedPBVSController(cfg, self.kin)
+        machine = M22StateMachine(cfg, self.kin, ctrl)
+        lo, hi = (v[4] for v in ctrl.bounds)
+
+        def pose(roll):
+            return np.r_[self.q[:4], roll]
+
+        def ik(_point, _tilt, yaw, *_args, **_kwargs):
+            if yaw == self.green.yaw_deg:
+                return pose(lo + 12.)
+            if yaw == self.green.yaw_deg + 90.:
+                return pose(hi - 7.)
+            raise ValueError("unreachable")
+
+        def transit(_q, _green, _blue, hover, _tilt, yaw):
+            # 第一条路径预放位有 12°，转运途经点却只剩 3°。两条均在硬限位内。
+            via = pose(lo + 3.) if yaw == self.green.yaw_deg else hover
+            return StateAction(ActionType.SMOOTH_MOVE, hover, (via,))
+
+        with (patch.object(machine, "_ik_bottom", side_effect=ik),
+              patch.object(machine, "_cube_tilt", side_effect=lambda q, _: 1. if q[4] < -90. else 8.),
+              patch.object(machine, "_preview_release",
+                           side_effect=lambda q, *_: StateAction(ActionType.EXECUTE_RELEASE, q)),
+              patch.object(machine, "_preview_descent", side_effect=lambda h, p, *_: [h, p]),
+              patch.object(machine, "_transit_path", side_effect=transit),
+              patch.object(ctrl, "signed_tilt_and_jacobian", return_value=(np.deg2rad(15.), np.zeros(5)))):
+            action = machine._plan_transit(self.q, self.green, ctrl.blue_pose(self.q))
+        self.assertEqual(action.kind, ActionType.SMOOTH_MOVE)
+        self.assertEqual(machine._target_yaw_deg, self.green.yaw_deg + 90.)
+        self.assertAlmostEqual(machine.planned_roll_room_deg, 7.)
+
+    def test_roll_brake_checks_other_transit_tilts_for_same_hover(self):
+        cfg = load_config()
+        ctrl = StackedPBVSController(cfg, self.kin)
+        machine = M22StateMachine(cfg, self.kin, ctrl)
+        blue = ctrl.blue_pose(self.q)
+        hover = np.r_[self.q[:4], -80.]
+        tried = set()
+
+        def ik(_point, tilt, *_args, **_kwargs):
+            tried.add(tilt)
+            return np.r_[self.q[:4], {15.: -147., 20.: -120., 25.: -125.}[tilt]]
+
+        with patch.object(machine, "_ik_bottom", side_effect=ik), patch.object(machine, "_plan_step"):
+            action = machine._transit_path(self.q, self.green, blue, hover, 15., self.green.yaw_deg)
+        self.assertEqual(tried, {15., 20.})
+        self.assertTrue(all(q[4] == -120. for q in action.via_deg))
+        np.testing.assert_array_equal(action.q_deg, hover)
+
     def test_recorded_stack_prefers_shorter_transit_with_flex_room(self):
         # 01:59 初始 8 帧估计的持物变换。15° 与 20° 的 F4 余量都超过 0.1°。
         cfg = load_config()

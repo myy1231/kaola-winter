@@ -123,6 +123,7 @@ class M22StateMachine:
         self.hover_tilt_deg: float | None = None
         self.place_tilt_deg: float | None = None
         self.actual_place_cube_tilt_deg: float | None = None
+        self.planned_roll_room_deg: float | None = None
         self.place_tilt_warning = False
         self.last_transition_reason = "startup"
         self.last_command: PBVSCommand | None = None
@@ -402,12 +403,21 @@ class M22StateMachine:
             self._plan_step(raised, self.home_deg)
         return release
 
+    def _roll_room(self, poses: list[np.ndarray]) -> float:
+        """路径上 F5 距两侧有效限位的最小余量（度）。"""
+        low = max(self.bounds[0][4], self.kin.roll_safe_deg[0])
+        high = min(self.bounds[1][4], self.kin.roll_safe_deg[1])
+        angles = np.asarray(poses)[:, 4]
+        return float(min(angles.min() - low, high - angles.max()))
+
     def _plan_transit(self, q: np.ndarray, green: CubePoseEstimate, blue: BlueBottomPose,
                       *, skip_transit: bool = False) -> StateAction | None:
         """比较通过转运、缓降、释放和撤离检查的完整候选，选定后才更新执行状态。"""
         stack = self.stack
         xy, top = green.center_xyz_base_mm[:2], green.top_z_mm
         pre = np.r_[xy, top + stack["pre_release_clearance_mm"]]
+        low, high = self.bounds
+        brake = self.controller.cfg["roll_brake_deg"]
         options = []
         min_tilt = np.inf
         last_error = "No reachable placement tilt"
@@ -427,26 +437,28 @@ class M22StateMachine:
                 cube_tilt = self._cube_tilt(contact, blue)
                 min_tilt = min(min_tilt, cube_tilt)
                 if cube_tilt <= PLACE_TILT_MAX_DEG:
-                    options.append((cube_tilt, tilt, yaw, place))
+                    # 必经的预放位给出整条路径余量的上界。制动区外不再为余量牺牲落座姿态。
+                    upper = min(brake, self._roll_room([place]))
+                    options.append((upper, cube_tilt, tilt, yaw, place))
         if not options:
             if np.isfinite(min_tilt):
                 raise ValueError(f"Reachable placement exceeds {PLACE_TILT_MAX_DEG:g}° cube normal tilt")
             raise ValueError(last_error)
 
         candidates = []
-        low, high = self.bounds
-        roll_low = max(low[4], self.kin.roll_safe_deg[0])
-        roll_high = min(high[4], self.kin.roll_safe_deg[1])
-        best_free_tilt = np.inf
-        for _, tilt, yaw, place in sorted(options, key=lambda option: option[0]):
+        best_score = (-np.inf, -np.inf)
+        best_tilt = np.inf
+        for upper, _, tilt, yaw, place in sorted(options, key=lambda item: (-item[0], item[1])):
+            if upper < best_score[0]:
+                break
             try:
                 release = self._preview_release(place, green, blue, tilt, yaw)
             except ValueError as exc:
                 last_error = str(exc)
                 continue
             cube_tilt = self._cube_tilt(release.q_deg, blue)
-            # 只有已有完整路径且 F5 不贴限时，才可跳过不可能胜出的其余组合。
-            if cube_tilt > best_free_tilt + .5:
+            # 更安全的对称分支即使法向倾角较大也要检查完整路径。
+            if (upper, upper) == best_score and cube_tilt > best_tilt + .5:
                 continue
             for h_tilt in stack["hover_tilt_candidates_deg"]:
                 self._poll()
@@ -467,28 +479,31 @@ class M22StateMachine:
                 except ValueError as exc:
                     last_error = str(exc)
                     continue
-                servo = np.asarray([*descent, *release.via_deg, release.q_deg])
-                roll_room = min(servo[:, 4].min() - roll_low, roll_high - servo[:, 4].max())
-                flex_room = min(servo[:, 3].min() - low[3], high[3] - servo[:, 3].max())
+                servo = [*descent, *release.via_deg, release.q_deg]
+                # 初始实测角无法选择。若起升等共用路径决定瓶颈，再单独比较悬停至触地段。
+                servo_room = self._roll_room(servo)
+                room = min(servo_room, self._roll_room(path[1:]))
+                score = (min(room, brake), min(servo_room, brake))
+                if score < best_score:
+                    continue
+                if score > best_score:
+                    candidates.clear()
+                    best_score = score
+                    best_tilt = np.inf
+                best_tilt = min(best_tilt, cube_tilt)
+                flex = np.asarray(servo)[:, 3]
+                flex_room = min(flex.min() - low[3], high[3] - flex.max())
                 travel = np.abs(np.diff(path, axis=0)).sum()
                 pcb = self._pcb_camera_score(place, pre)
-                # 贴限位优先避开。其余在近似同倾角下优先避让相机，再比较制动余量和路程。
-                rank = (flex_room < .1, pcb, -min(roll_room, self.controller.cfg["roll_brake_deg"]),
-                        travel)
-                if roll_room >= .1:
-                    if not np.isfinite(best_free_tilt):
-                        candidates.clear()  # 找到首条 F5 有余量的完整路径，丢弃贴限备选。
-                    best_free_tilt = min(best_free_tilt, cube_tilt)
-                elif np.isfinite(best_free_tilt):
-                    continue
-                candidates.append((cube_tilt, rank, tilt, h_tilt, yaw, action))
+                # 同档近似同倾角时保留 F4 余量、相机视野与行程偏好。
+                rank = (flex_room < .1, pcb, travel)
+                candidates.append((cube_tilt, rank, tilt, h_tilt, yaw, action, room))
         if not candidates:
             raise ValueError(f"No safe complete stack path: {last_error}")
-        best = min(item[0] for item in candidates)
-        selected = min((item for item in candidates if item[0] <= best + .5),
+        selected = min((item for item in candidates if item[0] <= best_tilt + .5),
                        key=lambda item: (item[1], item[0]))
         (self.actual_place_cube_tilt_deg, _, self.place_tilt_deg, self.hover_tilt_deg,
-         self._target_yaw_deg, action) = selected
+         self._target_yaw_deg, action, self.planned_roll_room_deg) = selected
         self.place_tilt_warning = self.actual_place_cube_tilt_deg > stack["place_tilt_warn_deg"]
         return action
 
@@ -509,6 +524,10 @@ class M22StateMachine:
         hover_floor = max(physical_floor, top + stack["hover_clearance_mm"] - 2.0)
         start_yaw = blue.yaw_deg
         yaw_delta = (yaw - start_yaw + 180.0) % 360.0 - 180.0
+        # 同一悬停位也可能有多条高位路径。若途中先进入制动区，继续比较其他转运俯角。
+        target_room = min(self.controller.cfg["roll_brake_deg"], self._roll_room([hover]))
+        best_room = -np.inf
+        best_action = None
         for tilt in dict.fromkeys((hover_tilt, *stack["hover_tilt_candidates_deg"])):
             self._poll()
             try:
@@ -537,10 +556,17 @@ class M22StateMachine:
                 floors.append(hover_floor)
             except ValueError:
                 continue
-            return StateAction(ActionType.SMOOTH_MOVE, path[-1], tuple(path[:-1]),
-                               floor_z_mm=floor, carried=blue, reason="Carried cube transit",
-                               path_floors_mm=tuple(floors))
-        raise ValueError("No safe transit and hover path")
+            room = self._roll_room(path)
+            if room > best_room:
+                best_room = room
+                best_action = StateAction(ActionType.SMOOTH_MOVE, path[-1], tuple(path[:-1]),
+                                          floor_z_mm=floor, carried=blue, reason="Carried cube transit",
+                                          path_floors_mm=tuple(floors))
+            if room >= target_room:
+                break
+        if best_action is None:
+            raise ValueError("No safe transit and hover path")
+        return best_action
 
     def soft_open_goal(self, q: np.ndarray, *, offset: bool) -> np.ndarray:
         """按当前空爪 TCP 直接求下一条指令，先让位，再从实际让位终点抬高 12 mm。"""
