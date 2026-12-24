@@ -6,11 +6,14 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
+from itertools import product
 
 import numpy as np
 from scipy.optimize import least_squares
 
-from ..core.kinematics import SO101Kinematics, wrap_angle_90
+from ..core.kinematics import (
+    RETREAT_MAX_RADIUS_MM, RETREAT_RADIUS_MM, SO101Kinematics, retreat_xy_allowed, wrap_angle_90,
+)
 from ..perception.cube_model_rgbd import CubePoseEstimate, HandStatus, fuse_static_cube_poses
 from .pbvs_controller import BlueBottomPose, LookAtBothPBVSController, PBVSCommand
 
@@ -78,6 +81,7 @@ class StateAction:
     stack_top_z_mm: float | None = None
     retreat_xy_mm: np.ndarray | None = None
     retreat_start_deg: np.ndarray | None = None
+    retreat_green_xy_mm: np.ndarray | None = None
 
 
 class M22StateMachine:
@@ -131,6 +135,7 @@ class M22StateMachine:
         self._retreat_progress_since: float | None = None
         self._retreat_progress_z: float | None = None
         self._retreat_written = False
+        self._retreat_last_xy: np.ndarray | None = None
         self._retreat_stable: deque[tuple[float, np.ndarray, np.ndarray]] = deque()
 
     def _poll(self) -> None:
@@ -153,6 +158,7 @@ class M22StateMachine:
             self._retreat_carried = None
             self._retreat_progress_since = self._retreat_progress_z = None
             self._retreat_written = False
+            self._retreat_last_xy = None
             self._retreat_stable.clear()
 
     def _abort(self, reason: str) -> StateAction:
@@ -173,6 +179,8 @@ class M22StateMachine:
         self._last = now_s
         retreat_move = action.kind == ActionType.SMOOTH_MOVE and action.retreat_xy_mm is not None
         if retreat_move and (success or interrupted) and not released:
+            # 分段执行后同样沿用原轴线，防止后续回抬重复获得横移余量。
+            self._retreat_written = True
             self._retreat_progress_since = self._retreat_progress_z = None
             self._retreat_stable.clear()
             self.controller.reset()
@@ -679,11 +687,20 @@ class M22StateMachine:
         """分段规划后再核对实测。越出原通道必须停止，通道内漂移可冻结后重规划。"""
         xyz = self._bottom_at(actual, action.carried)
         radial = np.linalg.norm(xyz[:2] - action.retreat_xy_mm)
-        if radial > 1.:
-            raise RuntimeError(f"Retreat feedback outside vertical channel ({radial:.3f} mm)")
         start = action.retreat_start_deg
+        origin = self._bottom_at(start, action.carried)
+        if not retreat_xy_allowed(xyz[:2], action.retreat_xy_mm, action.retreat_green_xy_mm, origin[:2]):
+            raise RuntimeError(f"Retreat feedback outside vertical channel ({radial:.3f} mm)")
         return (np.max(abs(actual - start)) <= RETREAT_STABLE_DEG
-                and np.linalg.norm(xyz - self._bottom_at(start, action.carried)) <= RETREAT_STABLE_MM)
+                and np.linalg.norm(xyz - origin) <= RETREAT_STABLE_MM)
+
+    def check_retreat_feedback(self, action: StateAction, actual: np.ndarray) -> None:
+        """仅实测更新上一底心。预检、量化候选均不能改写反馈历史。"""
+        xy = self._bottom_at(actual, action.carried)[:2]
+        if not retreat_xy_allowed(xy, action.retreat_xy_mm, action.retreat_green_xy_mm, self._retreat_last_xy):
+            radial = np.linalg.norm(xy - action.retreat_xy_mm)
+            raise ValueError(f"Retreat feedback outside vertical channel ({radial:.3f} mm)")
+        self._retreat_last_xy = xy.copy()
 
     def _retreat(self, now: float, q: np.ndarray, green: CubePoseEstimate | None,
                  blue: BlueBottomPose, dt: float) -> StateAction:
@@ -708,8 +725,11 @@ class M22StateMachine:
                              self._retreat_carried.rotation_tool_cube)
         current_low = self.controller.lowest_bottom_z(q, blue)
         radial = np.linalg.norm(xyz[:2] - self._retreat_xy)
-        if self._retreat_written and radial > 1.:
+        green_xy = reference.center_xyz_base_mm[:2]
+        if self._retreat_written and not retreat_xy_allowed(
+                xyz[:2], self._retreat_xy, green_xy, self._retreat_last_xy):
             return self._abort(f"Retreat feedback outside vertical channel ({radial:.3f} mm)")
+        self._retreat_last_xy = xyz[:2].copy()
         if current_low >= physical_floor:
             relaxed_floor = max(physical_floor, current_low - 1.)
             if relaxed_floor < self._retreat_floor:
@@ -735,7 +755,7 @@ class M22StateMachine:
                 self.controller.reset()
                 return StateAction(ActionType.HOLD, reason="Waiting for stable feedback before segmented retreat")
             hover_floor = reference.top_z_mm+self.stack["hover_clearance_mm"]
-            return self._issue(self._plan_retreat_climb(q, blue, hover_floor))
+            return self._issue(self._plan_retreat_climb(q, blue, hover_floor, green_xy))
         progress = np.clip((blue.xyz_mm[2]-self._retreat_start_z) /
                            max(z_goal-self._retreat_start_z, 1.), 0., 1.)
         tilt = self._retreat_tilt + progress * (self.hover_tilt_deg-self._retreat_tilt)
@@ -744,35 +764,64 @@ class M22StateMachine:
         if action.kind == ActionType.HOLD:
             return action
         return StateAction(action.kind, action.q_deg, floor_z_mm=action.floor_z_mm, carried=action.carried,
-                           command=action.command, retreat_xy_mm=self._retreat_xy.copy())
+                           command=action.command, retreat_xy_mm=self._retreat_xy.copy(),
+                           retreat_green_xy_mm=green_xy.copy())
 
-    def _plan_retreat_climb(self, q: np.ndarray, blue: BlueBottomPose, goal_low_z: float) -> StateAction:
+    def _correcting_climb_ik(self, seed: np.ndarray, blue: BlueBottomPose,
+                             xy: np.ndarray, low_z: float) -> np.ndarray:
+        """通道外保持腕部角度，以前三轴同时求底心 XY 和最低底角 Z，避免腕部先行反向横移。"""
+        def residual(arm: np.ndarray) -> np.ndarray:
+            q = np.r_[arm, seed[3:]]
+            return np.r_[self._bottom_at(q, blue)[:2] - xy, self.controller.lowest_bottom_z(q, blue) - low_z]
+
+        fit = least_squares(residual, seed[:3], bounds=tuple(v[:3] for v in self.bounds), max_nfev=50)
+        if not fit.success or np.linalg.norm(fit.fun) > .05:
+            raise ValueError("No fixed-wrist correcting climb within joint limits")
+        return np.r_[fit.x, seed[3:]]
+
+    def _plan_retreat_climb(self, q: np.ndarray, blue: BlueBottomPose, goal_low_z: float,
+                            green_xy: np.ndarray) -> StateAction:
         """量化流式回抬停滞时，验证分段竖直上升再下发。"""
         start_z = self.controller.lowest_bottom_z(q, blue)
         tcp = self.kin.tcp_offset_mm + blue.offset_tool_mm
         tilt_start = np.rad2deg(self.controller.signed_tilt_and_jacobian(q)[0])
+        radius = np.linalg.norm(blue.xyz_mm[:2] - self._retreat_xy)
+        correcting = radius > RETREAT_RADIUS_MM
         stations = max(1, int(np.ceil((goal_low_z-start_z)/3.)))
-        for tilt_end in dict.fromkeys((self.hover_tilt_deg, *self.stack["hover_tilt_candidates_deg"])):
-            for ramp_mm in (20., 12., 30.):
-                path, prev = [], q
-                try:
-                    for z in np.linspace(start_z, goal_low_z+.25, stations+1)[1:]:
-                        self._poll()
+        if correcting:
+            # 只使用剩余径向余量，末段保留对中余量，避免经过最近点后又远离绿块。
+            delta = green_xy - blue.xyz_mm[:2]
+            remaining = max(0., RETREAT_MAX_RADIUS_MM - radius)
+            xy_step = delta * min(1., remaining / max(np.linalg.norm(delta), 1e-9)) / (stations + 1)
+            profiles = [(None, None)]
+        else:
+            tilts = dict.fromkeys((self.hover_tilt_deg, *self.stack["hover_tilt_candidates_deg"]))
+            profiles = product(tilts, (20., 12., 30.))
+        for tilt_end, ramp_mm in profiles:
+            path, prev = [], q
+            try:
+                for index, z in enumerate(np.linspace(start_z, goal_low_z+.25, stations+1)[1:], 1):
+                    self._poll()
+                    if correcting:
+                        xy = blue.xyz_mm[:2] + index * xy_step
+                        target = self._correcting_climb_ik(prev, blue, xy, z)
+                    else:
                         blend = np.clip((z-start_z)/ramp_mm, 0., 1.)
                         tilt = tilt_start + blend*(tilt_end-tilt_start)
                         target = self._ik_bottom(np.r_[self._retreat_xy, z], tilt, blue.yaw_deg,
                                                  prev, blue, lowest_z=True)
-                        self._plan_step(prev, target, blue, self._retreat_floor)
-                        self.kin.check_retreat_channel(prev, target, tcp, self._retreat_xy)
-                        path.append(target)
-                        prev = target
-                except ValueError:
-                    continue
-                return StateAction(ActionType.SMOOTH_MOVE, path[-1], tuple(path[:-1]),
-                                   floor_z_mm=self._retreat_floor, carried=blue,
-                                   reason="Segmented climb after quantized retreat stalled",
-                                   path_floors_mm=(self._retreat_floor,)*len(path),
-                                   retreat_xy_mm=self._retreat_xy.copy(), retreat_start_deg=q.copy())
+                    self._plan_step(prev, target, blue, self._retreat_floor)
+                    self.kin.check_retreat_channel(prev, target, tcp, self._retreat_xy, green_xy)
+                    path.append(target)
+                    prev = target
+            except ValueError:
+                continue
+            return StateAction(ActionType.SMOOTH_MOVE, path[-1], tuple(path[:-1]),
+                               floor_z_mm=self._retreat_floor, carried=blue,
+                               reason="Segmented climb after quantized retreat stalled",
+                               path_floors_mm=(self._retreat_floor,)*len(path),
+                               retreat_xy_mm=self._retreat_xy.copy(), retreat_start_deg=q.copy(),
+                               retreat_green_xy_mm=green_xy.copy())
         raise ValueError("No safe segmented climb after quantized retreat stalled")
 
     def step(self, now_s: float, q_deg: np.ndarray, q_dot_rad_s: np.ndarray,

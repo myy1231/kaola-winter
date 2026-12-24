@@ -20,6 +20,23 @@ JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_ro
 LINKS = ("shoulder_link", "upper_arm_link", "lower_arm_link", "wrist_link", "gripper_link")
 MOTORS = (*JOINTS, "gripper")
 Bounds = tuple[np.ndarray, np.ndarray]
+RETREAT_RADIUS_MM = 2.
+RETREAT_MAX_RADIUS_MM = 6.
+
+
+def retreat_xy_allowed(xy: np.ndarray, axis: np.ndarray, green: np.ndarray | None,
+                       previous: np.ndarray | None = None) -> bool:
+    """底心可在通道内横移，通道外须沿途靠近锁定绿块。坐标均为 base 系 XY，单位 mm。"""
+    radius = np.linalg.norm(xy - axis)
+    if radius <= RETREAT_RADIUS_MM:
+        return True
+    if green is None or not np.isfinite(radius) or radius > RETREAT_MAX_RADIUS_MM:
+        return False
+    error = xy - green
+    if not np.isfinite(green).all() or np.linalg.norm(error) >= np.linalg.norm(axis - green):
+        return False
+    # 线段终点仍在靠近或垂直保持。越过最近点后即使优于起点，也不能继续横移。
+    return previous is None or float(error @ (xy - previous)) <= 1e-8
 
 
 class JawTarget(NamedTuple):
@@ -579,15 +596,38 @@ class SO101Kinematics:
                    for q in (np.r_[start[:3], end[3:]], np.r_[end[:3], start[3:]]))
 
     def check_retreat_channel(self, start: np.ndarray, end: np.ndarray,
-                              tcp_mm: np.ndarray, xy_mm: np.ndarray) -> None:
-        """逐段确认持物底心向上且留在半径 1 mm 的垂直通道内。"""
+                              tcp_mm: np.ndarray, xy_mm: np.ndarray,
+                              green_xy_mm: np.ndarray | None = None, *,
+                              check_async: bool = False,
+                              min_bottom_z_mm: float | None = None,
+                              cube_rotation_tool: np.ndarray | None = None) -> None:
+        """沿上升路径检查底心，发令前另查肩肘组或腕部组先到位的情形。"""
         span = float(max(abs(end-start)))
-        prev_z = -np.inf
-        for q in np.linspace(start, end, int(np.ceil(span/.35))+1):
+        origin = self.forward_tcp(start, tcp_mm)[:3, 3]
+        if not retreat_xy_allowed(origin[:2], xy_mm, green_xy_mm):
+            raise ValueError("Retreat feedback outside vertical channel")
+        if span == 0.:
+            return
+        previous = origin
+        for q in np.linspace(start, end, int(np.ceil(span/.35))+1)[1:]:
             point = self.forward_tcp(q, tcp_mm)[:3, 3]
-            if point[2] < prev_z-1e-6 or np.linalg.norm(point[:2]-xy_mm) > 1.:
+            if point[2] < previous[2]-1e-6 or not retreat_xy_allowed(
+                    point[:2], xy_mm, green_xy_mm, previous[:2]):
                 raise ValueError("Retreat would leave the vertical clearance channel")
-            prev_z = point[2]
+            previous = point
+        if not check_async:
+            return
+        if min_bottom_z_mm is not None:
+            corners = self.carried_bottom_corners_mm(np.zeros(3), cube_rotation_tool)
+        for mixed in (np.r_[start[:3], end[3:]], np.r_[end[:3], start[3:]]):
+            pose = self.forward_tcp(mixed, tcp_mm)
+            xy = pose[:2, 3]
+            if (not retreat_xy_allowed(xy, xy_mm, green_xy_mm, origin[:2])
+                    or not retreat_xy_allowed(previous[:2], xy_mm, green_xy_mm, xy)):
+                raise ValueError("Asynchronous wrist response would leave the vertical clearance channel")
+            if min_bottom_z_mm is not None:
+                if np.min(corners @ pose[2, :3] + pose[2, 3]) < min_bottom_z_mm - 1e-7:
+                    raise ValueError("Asynchronous wrist response violates carried cube clearance")
 
     @staticmethod
     def _camera_plane_point(camera: np.ndarray, tcp: np.ndarray, z_top_mm: float) -> np.ndarray:

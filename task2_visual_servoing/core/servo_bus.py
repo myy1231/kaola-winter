@@ -1130,6 +1130,8 @@ class SO101ServoBus:
                        *, fine: bool = False, check_cancel: Callable[[], bool] | None = None,
                        before_write_cancel: Callable[[], bool] | None = None,
                        start_pose_valid: Callable[[np.ndarray], bool] | None = None,
+                       feedback_guard: Callable[[np.ndarray], None] | None = None,
+                       path_guard: Callable[[np.ndarray, np.ndarray], None] | None = None,
                        z_dir: str | None = None, via_deg: tuple[np.ndarray, ...] = (),
                        step_guard: Callable[[np.ndarray, np.ndarray], None] | None = None,
                        preserve_gripper_goal: bool = False,
@@ -1150,6 +1152,8 @@ class SO101ServoBus:
         M2.1 下探传入锁定的 base 系 plunge_xy_mm 启用反馈，静止让位时沿途经点跟踪 XY。
         到位后返回，取消或异常时尝试保力矩冻结。
         持物时 lift_preload 仅提前预紧首段计划向上运动的肩轴或肘轴。
+        feedback_guard 只接收实测五轴角（度），用于逐拍核验回抬纠偏方向。
+        path_guard 可单独核验整段名义路径，逐步下发、微调和停稳仍由 step_guard 核验。
         carried_transit 仅供 M2.2 起升与横移，按路段方向补偿，整窗到位即交给下一段或 PBVS。
         低位单肩起身只在 shoulder_lift_start 首写核验通过后接管目标，此前拒绝时不改写原预紧。
         """
@@ -1177,8 +1181,10 @@ class SO101ServoBus:
             start, initial_ticks = self.motor_snapshot()
             if start_pose_valid is not None and not start_pose_valid(start[:5]):
                 raise MotionCanceled("Feedback changed after smooth motion planning")
+            if feedback_guard is not None:
+                feedback_guard(start[:5])
         except BaseException as error:
-            if stream_prev is not None or start_pose_valid is not None:
+            if stream_prev is not None or start_pose_valid is not None or feedback_guard is not None:
                 self._freeze_after_error(bounds, error, preserve_gripper_goal=preserve_gripper_goal)
                 if stream_prev is not None and isinstance(error, (ValueError, OSError)):
                     raise RuntimeError(f"{context} failed to read initial pose after streaming: {error}") from error
@@ -1204,8 +1210,9 @@ class SO101ServoBus:
             for a, b in zip(path, path[1:]):
                 self.kin.check_step_safety(a[:5], b[:5], bounds=bounds,
                                            max_step_deg=max(1.0, float(np.max(abs(b[:5] - a[:5])))))
-                if step_guard is not None:
-                    step_guard(a[:5], b[:5])
+                guard = path_guard if path_guard is not None else step_guard
+                if guard is not None:
+                    guard(a[:5], b[:5])
 
         origin = start
         preload = self._preload_origin(settled, start[:5], bounds, goal_tol_deg=settled_tol,
@@ -1486,6 +1493,8 @@ class SO101ServoBus:
                 actual, _ = self.motor_snapshot()
                 if step_idx == 0 and start_pose_valid is not None and not start_pose_valid(actual[:5]):
                     raise MotionCanceled("Feedback changed before first smooth write")
+                if feedback_guard is not None:
+                    feedback_guard(actual[:5])
                 now = time.monotonic()
                 tick_ms = (now - last_sample) * 1000
                 last_sample = now
@@ -1680,6 +1689,8 @@ class SO101ServoBus:
                     _, tcp, _, jacobian, tilt_rad, _ = self.kin.task_geometry(actual[:5])
                     xy_err = plunge.check_xy(tcp)
                 self.kin.check_step_safety(actual[:5], actual[:5], bounds=bounds)
+                if feedback_guard is not None:
+                    feedback_guard(actual[:5])
                 if step_guard is not None:
                     step_guard(actual[:5], actual[:5])
                 diff = actual[:5] - sent

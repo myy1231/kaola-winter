@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from ..core.kinematics import Bounds, JOINTS, SO101Kinematics, wrap_angle_90
+from ..core.kinematics import Bounds, JOINTS, RETREAT_RADIUS_MM, SO101Kinematics, wrap_angle_90
 from ..core.servo_bus import ARM_STEP_CEILING_DEG, STREAM_FEEDBACK_LIMIT_DEG
 from ..perception.cube_model_rgbd import CubePoseEstimate, rotation_z
 
@@ -371,6 +371,10 @@ class LookAtBothPBVSController:
         xy_error = green_obs.center_xyz_base_mm[:2] - blue.xyz_mm[:2]
         xy_task = xy_error if xy_enabled else (
             np.zeros(2) if retreat_xy_mm is None else retreat_xy_mm - blue.xyz_mm[:2])
+        correcting_retreat = retreat_xy_mm is not None and np.linalg.norm(xy_task) > RETREAT_RADIUS_MM
+        if correcting_retreat:
+            # 已经向绿块纠偏时，继续向目标靠近，避免拉回旧轴线。
+            xy_task = xy_error
         if not xy_enabled:
             yaw_rate = 0.
         xy_rate = .001 * cfg["k_xy"] * _deadband(xy_task, cfg["xy_deadband_mm"])
@@ -434,6 +438,9 @@ class LookAtBothPBVSController:
         for scale in (1., .5, .25, .125, 0.):
             origin = base_q if scale == 1. else feedback_origin
             candidate = np.clip(origin + np.rad2deg(velocity * dt * scale), step_low, step_high)
+            if correcting_retreat and 0. < scale <= .25:
+                # 腕部先行会抵消纠偏时，缩步回退再尝试保持腕部，仅由肩肘组抬升。
+                candidate[3:] = feedback_origin[3:]
             try:
                 if min_blue_bottom_z_mm is None:
                     self.kin.check_step_safety(q_deg, candidate, bounds=self.bounds, max_step_deg=feedback_limit)
@@ -447,18 +454,16 @@ class LookAtBothPBVSController:
                     candidate, self.kin.tcp_offset_mm + blue.offset_tool_mm)[:3, 3]
                 if self.kin.workspace_signed_margin_mm(next_bottom[:2]) < min(distance, cfg["workspace_guard_mm"]) - 1e-7:
                     raise ValueError("Carried cube center would leave the workspace guard")
+                if retreat_xy_mm is not None:
+                    self.kin.check_retreat_channel(
+                        q_deg, candidate, self.kin.tcp_offset_mm + blue.offset_tool_mm,
+                        retreat_xy_mm, green_obs.center_xyz_base_mm[:2], check_async=True,
+                        min_bottom_z_mm=min_blue_bottom_z_mm, cube_rotation_tool=blue.rotation_tool_cube)
             except ValueError:
                 braked = True
                 continue
             if pause_descent and scale > 0. and next_bottom[2] < blue.xyz_mm[2] - .05:
                 # 退到最接近反馈的合法参考；旧参考超前多步时仍须逐拍制动。
-                braked = True
-                continue
-            if (retreat_xy_mm is not None and scale > 0. and
-                    (next_bottom[2] < blue.xyz_mm[2]-1e-6
-                     or np.linalg.norm(next_bottom[:2]-retreat_xy_mm) > 1.
-                     or self.kin.retreat_skew_mm(q_deg, candidate, self.kin.tcp_offset_mm + blue.offset_tool_mm,
-                                                 retreat_xy_mm) > 1.)):
                 braked = True
                 continue
             previous_ref = q_deg if self._cmd_ref_q is None else self._cmd_ref_q

@@ -24,7 +24,7 @@ from task2_visual_servoing.control.m21_state_machine import (
 )
 from task2_visual_servoing.control.m22_state_machine import ActionType, M22StateMachine, State, StateAction
 from task2_visual_servoing.control.pbvs_controller import PBVSCommand, StackedPBVSController
-from task2_visual_servoing.core.kinematics import JOINTS, SO101Kinematics, wrap_angle_90
+from task2_visual_servoing.core.kinematics import JOINTS, SO101Kinematics, retreat_xy_allowed, wrap_angle_90
 from task2_visual_servoing.core.servo_bus import MotionCanceled, minimum_jerk_samples
 from task2_visual_servoing.core import servo_bus as servo_module
 from task2_visual_servoing.perception.cube_model_rgbd import (
@@ -1239,7 +1239,7 @@ class TestM22(unittest.TestCase):
             a = machine._bottom_at(q, action.carried)
             b = machine._bottom_at(action.q_deg, action.carried)
             self.assertGreaterEqual(b[2], a[2]-1e-6)
-            self.assertLessEqual(np.linalg.norm(b[:2]-action.retreat_xy_mm), 1.)
+            self.assertLessEqual(np.linalg.norm(b[:2]-action.retreat_xy_mm), 2.)
             q = action.q_deg
 
     def test_disjoint_or_unstable_observations_do_not_verify(self):
@@ -2520,6 +2520,9 @@ class TestM22(unittest.TestCase):
         self.assertTrue(machine.retreat_start_valid(action, q))
         self.assertFalse(machine.retreat_start_valid(action, q + [0., 0., 0., 0., .2]))
         drifted = q + [0., 0., 0., .527, 0.]
+        # 02:13 的 1.70 mm 漂移现处于通道内，仍须冻结并重新规划。
+        self.assertFalse(machine.retreat_start_valid(action, drifted))
+        drifted = q + [0., 0., 0., -.9, 0.]
         with self.assertRaisesRegex(RuntimeError, "outside vertical channel"):
             machine.retreat_start_valid(action, drifted)
         machine.state = State.RETREAT_HOVER
@@ -2529,6 +2532,87 @@ class TestM22(unittest.TestCase):
         result = machine.step(1.1, drifted, np.zeros(5), None, None, True, "clear", frame_timestamp_s=1.1)
         self.assertEqual(result.kind, ActionType.ABORT)
         np.testing.assert_array_equal(machine._retreat_xy, action.retreat_xy_mm)
+
+    def test_retreat_channel_or_alignment_and_total_limit(self):
+        axis = np.zeros(2)
+        green = np.array([8., 0.])
+        self.assertTrue(retreat_xy_allowed(np.array([-2., 0.]), axis, None))
+        self.assertFalse(retreat_xy_allowed(np.array([-2.01, 0.]), axis, green, axis))
+        self.assertFalse(retreat_xy_allowed(np.array([2.01, 0.]), axis, None))
+        self.assertTrue(retreat_xy_allowed(np.array([6., 0.]), axis, green, axis))
+        self.assertFalse(retreat_xy_allowed(np.array([6.01, 0.]), axis, green, axis))
+        self.assertFalse(retreat_xy_allowed(np.array([3., 0.]), axis, green, np.array([4., 0.])))
+        self.assertFalse(retreat_xy_allowed(np.array([3., 0.]), axis, np.array([2.8, 0.]), axis))
+
+    def test_retreat_outside_two_mm_can_resume_stream_and_segment_without_reanchoring(self):
+        ctrl = StackedPBVSController(self.cfg, self.kin,
+                                     grasp_q_deg=np.array([-35.824, 18.505, 0., 78.989, -50.857]),
+                                     grasp_yaw_deg=67.582)
+        ctrl.nominal_bottom_offset_tool_mm += [-2.99, .3, .08]
+        machine = M22StateMachine(self.cfg, self.kin, ctrl, disable_hand_guard=True)
+        machine.state = State.RETREAT_HOVER
+        machine.locked_green = observation([274.615, 2.7795, 36.5995], 35.)
+        machine.hover_tilt_deg = 15.
+        q = np.array([-6.725, -9.011, 11.253, 84.352, -52.088])
+
+        def step(t, pose):
+            return machine.step(t, pose, np.zeros(5), None, None, True, "clear", frame_timestamp_s=t)
+
+        axis = step(1., q).retreat_xy_mm
+        machine.retreat_stream_written(1.)
+        # 合成停滞在第 74 拍拒绝候选的中途，已经纠偏且离轴超过 2 mm。
+        bus = EncoderBus((q + [-6.73, -9.19, 9.58, 84.35, -52.]) / 2)
+        arm = bus.arm(self.cfg, self.kin)
+        measured = arm.motor_snapshot()[0][:5]
+        action = step(1.06, measured)
+        self.assertEqual(action.kind, ActionType.STREAM_JOINTS)
+        self.assertGreater(np.linalg.norm(action.carried.xyz_mm[:2] - axis), 2.)
+        self.assertGreater(machine._bottom_at(action.q_deg, action.carried)[2], action.carried.xyz_mm[2])
+        for t in (1.60, 1.66, 1.72):
+            action = step(t, measured)
+        self.assertEqual(action.kind, ActionType.SMOOTH_MOVE, action.reason)
+        np.testing.assert_array_equal(action.retreat_xy_mm, axis)
+        with self.assertRaisesRegex(ValueError, "outside vertical channel"):
+            machine.check_retreat_feedback(action, measured + [0., 0., .088, 0., 0.])
+
+        def observe(stamp, pose):
+            return runner._StackFrame(None, stamp, None, None, "clear", pose, None, pose)
+
+        clock = self._clock()
+        live = runner._LiveArm(arm, self.kin.bounds, argparse.Namespace(show=False))
+        with patch.object(runner, "time", clock), patch.object(servo_module, "time", clock):
+            runner._execute_stack_move(live, machine, SimpleNamespace(observe=observe), action)
+        step(2.5, arm.motor_snapshot()[0][:5])
+        self.assertEqual(machine.state, State.LOCK_GREEN_TARGET)
+
+    def test_retreat_202854_checks_path_and_asynchronous_segment_before_write(self):
+        ctrl = StackedPBVSController(self.cfg, self.kin,
+                                     grasp_q_deg=np.array([-35.824, 18.505, 0., 78.989, -50.857]),
+                                     grasp_yaw_deg=67.582)
+        ctrl.nominal_bottom_offset_tool_mm += [-2.99, .3, .08]
+        green = np.array([274.615, 2.7795])
+        q74 = np.array([-6.725, -9.011, 11.253, 84.352, -52.088])
+        rejected = np.array([-6.73, -9.19, 9.58, 84.35, -52.])
+        axis = ctrl.blue_pose(q74).xyz_mm[:2]
+        tcp = self.kin.tcp_offset_mm + ctrl.nominal_bottom_offset_tool_mm
+        # 向绿块靠近约 3 mm 时可通过，完整候选经过最近点又偏离。
+        closer = q74 + .6 * (rejected - q74)
+        self.assertGreater(np.linalg.norm(ctrl.blue_pose(closer).xyz_mm[:2] - axis), 2.)
+        self.kin.check_retreat_channel(q74, closer, tcp, axis, green)
+        with self.assertRaisesRegex(ValueError, "vertical clearance channel"):
+            self.kin.check_retreat_channel(q74, rejected, tcp, axis, green)
+        with self.assertRaisesRegex(ValueError, "vertical clearance channel"):
+            self.kin.check_retreat_channel(closer, q74, tcp, axis, green)
+        q78 = np.array([-6.725, -8.659, 11.516, 84.352, -51.56])
+        actual = np.array([-6.73, -8.57, 11.78, 84.35, -51.56])
+        sent = np.array([-6.73, -9.10, 10.99, 84.97, -51.56])
+        action = StateAction(ActionType.SMOOTH_MOVE, carried=ctrl.blue_pose(actual), floor_z_mm=38.,
+                             retreat_xy_mm=ctrl.blue_pose(q78).xyz_mm[:2], retreat_green_xy_mm=green)
+        runner._carried_guard(self.kin, self.kin.bounds, action, check_async=False)(actual, sent)
+        for kind in (ActionType.SMOOTH_MOVE, ActionType.STREAM_JOINTS):
+            guard = runner._carried_guard(self.kin, self.kin.bounds, replace(action, kind=kind))
+            with self.assertRaisesRegex(ValueError, "Asynchronous wrist"):
+                guard(actual, sent)
 
     def test_retreat_021359_limits_wrist_lead_before_and_after_quantization(self):
         ctrl = StackedPBVSController(self.cfg, self.kin,

@@ -1751,7 +1751,7 @@ class _StackVision:
 
 def _carried_guard(kin: SO101Kinematics, bounds: Bounds, action: StateAction,
                    floor: float | None = None, *, soft_recovery_margin_mm: float = 0.0,
-                   hard_floor_z_mm: float | None = None):
+                   hard_floor_z_mm: float | None = None, check_async: bool = True):
     carried = action.carried
     if floor is None:
         floor = action.floor_z_mm
@@ -1761,10 +1761,9 @@ def _carried_guard(kin: SO101Kinematics, bounds: Bounds, action: StateAction,
     def check(a: np.ndarray, b: np.ndarray) -> None:
         if action.retreat_xy_mm is not None:
             offset = kin.tcp_offset_mm + carried.offset_tool_mm
-            kin.check_retreat_channel(a, b, offset, action.retreat_xy_mm)
-            if (action.kind == ActionType.STREAM_JOINTS
-                    and kin.retreat_skew_mm(a, b, offset, action.retreat_xy_mm) > 1.):
-                raise ValueError("Asynchronous wrist response would leave the vertical clearance channel")
+            kin.check_retreat_channel(a, b, offset, action.retreat_xy_mm, action.retreat_green_xy_mm,
+                                      check_async=check_async, min_bottom_z_mm=required_floor,
+                                      cube_rotation_tool=carried.rotation_tool_cube)
         if soft_recovery_margin_mm > 0.0:
             corners = kin.carried_bottom_corners_mm(carried.offset_tool_mm, carried.rotation_tool_cube)
             tcp_a = kin.forward_tcp(a, kin.tcp_offset_mm)
@@ -1980,6 +1979,10 @@ def _execute_stack_move(live: _LiveArm, machine: M22StateMachine, vision: _Stack
                 )
                 # 回抬只允许上行。auto 会先核验过补后能否退回目标，避免越过目标后反向微调被拒。
                 start_check = {}
+                if action.retreat_xy_mm is not None:
+                    # 整段会拆成多次写入。肩肘、腕部先行按每次实测到候选 tick 检查。
+                    start_check["path_guard"] = _carried_guard(kin, bounds, action, floor, check_async=False)
+                    start_check["feedback_guard"] = lambda actual: machine.check_retreat_feedback(action, actual)
                 if i == 0 and action.retreat_start_deg is not None:
                     start_check["start_pose_valid"] = lambda actual: machine.retreat_start_valid(action, actual)
                 arm.move_smooth_to(q, None, bounds, fine=True,
