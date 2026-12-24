@@ -107,7 +107,7 @@ class Task2HardeningTest(unittest.TestCase):
                 ref_kept_on_descent = True
             if action.kind == ActionType.STREAM_JOINTS:
                 arm.send_stream_goal(action.q_deg, None, self.kin.bounds, actual_pose=actual,
-                                     z_dir=None if action.retreat_xy_mm is not None else "hold",
+                                     z_dir="retreat" if action.retreat_xy_mm is not None else "hold",
                                      step_guard=runner._carried_guard(self.kin, self.kin.bounds, action),
                                      max_step_deg=action.command.max_step_deg, preserve_gripper_goal=True)
             elif action.kind == ActionType.EXECUTE_RELEASE:
@@ -120,7 +120,7 @@ class Task2HardeningTest(unittest.TestCase):
         self.assertEqual(m22.state, State.RELEASE_AND_RETREAT)
 
     def test_m22_retreat_stream_channel_value_error_holds_instead_of_crashing(self):
-        """P1-1: RETREAT_HOVER uses z_dir=None and recovers from a quantized retreat-channel ValueError."""
+        """回抬尝试保留承重补偿，量化后无合法通道时仍冻结保夹。"""
         clock = self._clock()
         ctrl = StackedPBVSController(self.cfg, self.kin)
         m22 = M22StateMachine(self.cfg, self.kin, ctrl)
@@ -171,7 +171,7 @@ class Task2HardeningTest(unittest.TestCase):
                            return_value=StackVerificationReport(True, 0., 0., 0., 0., 40., 10, 10, 10)),
               redirect_stdout(io.StringIO())):
             self.assertEqual(runner._run_stack(self.cfg, self.kin, live, gemini, None), 0)
-        self.assertEqual(z_dirs, [None, None])
+        self.assertEqual(z_dirs, ["retreat", "retreat"])
         m22.retreat_stream_written.assert_called_once()
         hold.assert_called_once_with(self.kin.bounds, preserve_gripper_goal=True)
 

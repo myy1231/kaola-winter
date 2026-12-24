@@ -39,6 +39,18 @@ from task2_visual_servoing.scripts.test_task2_pbvs_sim_offline import (
 )
 
 
+class _LoggedBus205944(EncoderBus):
+    # 此次实机 F3 为整 tick，其余四轴为半 tick 格点。
+    def _normalize(self, values):
+        angles = super()._normalize(values)
+        return {i: a + self.degrees_per_tick / 2 if i in (0, 1, 3, 4) else a
+                for i, a in angles.items()}
+
+    def _unnormalize(self, values):
+        return super()._unnormalize({i: a - self.degrees_per_tick / 2 if i in (0, 1, 3, 4) else a
+                                     for i, a in values.items()})
+
+
 class TestM22(unittest.TestCase):
     @staticmethod
     def _goal_writes(bus) -> list:
@@ -2614,6 +2626,40 @@ class TestM22(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Asynchronous wrist"):
                 guard(actual, sent)
 
+    def _controller_205944(self):
+        ctrl = StackedPBVSController(self.cfg, self.kin,
+                                     grasp_q_deg=np.array([-37.231, 32.044, -20.220, 82.154, -75.297]),
+                                     grasp_yaw_deg=44.509)
+        # 静态校准增量，另加第 189–202 拍按横偏拟合的固定持物偏置。
+        ctrl.nominal_bottom_offset_tool_mm += np.array([-5.52, 3.95, -7.49]) + [2.027, .013, .819]
+        return ctrl
+
+    def test_retreat_205944_partial_preload_inside_and_outside_channel(self):
+        ctrl = self._controller_205944()
+        origin = np.array([-5.670, -4.615, 4.396, 81.978, -87.341])
+        blue = ctrl.blue_pose(origin)
+        for actual, target in (
+                (origin, [-5.67, -4.57, 4.05, 82.28, -87.34]),
+                ([-5.670, -3.736, 5.890, 82.330, -87.341], [-5.67, -3.89, 5.96, 82.33, -87.34])):
+            with self.subTest(target=target):
+                grid = np.array([.5, .5, 0., .5, .5])
+                tick = EncoderBus.degrees_per_tick
+                q = (np.round(np.array(actual) / tick - grid) + grid) * tick
+                arm = _LoggedBus205944(q).arm(self.cfg, self.kin)
+                action = StateAction(ActionType.STREAM_JOINTS, np.array(target), carried=blue,
+                                     floor_z_mm=ctrl.lowest_bottom_z(q, blue) - 1.,
+                                     retreat_xy_mm=blue.xyz_mm[:2], retreat_green_xy_mm=np.array([279.403, -7.233]))
+                guard = runner._carried_guard(self.kin, self.kin.bounds, action)
+                full = np.clip(arm._gravity_goal(action.q_deg, "hold", 3.5), q - .85, q + .85)
+                with self.assertRaises(ValueError):
+                    guard(q, full)
+                sent = arm.send_stream_goal(action.q_deg, None, self.kin.bounds, actual_pose=q,
+                                            z_dir="retreat", step_guard=guard, max_step_deg=.85)
+                guard(q, sent)
+                self.assertLess(sent[1], target[1] - .05)
+                self.assertLessEqual(max(abs(sent - q)), .85)
+                self.assertGreater(ctrl.blue_pose(sent).xyz_mm[2], ctrl.blue_pose(q).xyz_mm[2])
+
     def test_retreat_021359_limits_wrist_lead_before_and_after_quantization(self):
         ctrl = StackedPBVSController(self.cfg, self.kin,
                                      grasp_q_deg=np.array([-34.066, 17.099, 1.758, 73.802, -72.132]),
@@ -3279,6 +3325,96 @@ class TestM22(unittest.TestCase):
             old = action.q_deg
         self.assertEqual(machine._clearance, 16.34)
         self.assertIsNotNone(machine._pause_blue)
+
+    def test_funnel_205944_stalled_pair_trim_is_bounded_and_times_out(self):
+        ctrl = self._controller_205944()
+        q = np.array([-5.846, -4.615, 4.396, 82.681, -87.341])
+        ctrl._cmd_ref_q = q + [0., -1.70, .85, 0., 0.]
+        blue = ctrl.blue_pose(q)
+        machine = M22StateMachine(self.cfg, self.kin, ctrl, disable_hand_guard=True)
+        machine.state = State.GUARDED_DESCENT
+        machine._clearance = 25.
+        machine.hover_tilt_deg, machine.place_tilt_deg = 15., 0.
+        machine.locked_green = machine._anchor = observation(
+            [*(blue.xyz_mm[:2] - [4.2, 0.]), ctrl.lowest_bottom_z(q, blue) - 25.], blue.yaw_deg)
+        prev = ctrl._cmd_ref_q.copy()
+        for i in range(21):
+            t = i / 15.
+            frame = held_cube(self.kin, q, ctrl, np.zeros(3), 0., 40., t)
+            action = machine.step(t, q, np.zeros(5), None, frame, True, "clear", frame_timestamp_s=t)
+            if machine.state == State.RETREAT_HOVER:
+                self.assertGreaterEqual(t, 1.2)
+                self.assertIn("stalled", machine.last_transition_reason)
+                break
+            self.assertEqual(action.kind, ActionType.STREAM_JOINTS, action.reason)
+            self.assertLessEqual(max(abs(action.q_deg - prev)), action.command.max_step_deg + 1e-8)
+            prev = action.q_deg
+            trim = q[1] - 1.70 - prev[1]
+            self.assertAlmostEqual(trim, prev[2] - q[2] - .85)
+            self.assertLessEqual(trim, .45 + 1e-8)
+            if t <= .35:
+                self.assertAlmostEqual(trim, 0.)
+            if t >= .73:
+                self.assertAlmostEqual(trim, .45)
+                self.assertIn("stall correction", action.reason)
+                self.assertFalse(ctrl.reference_caught_up(q))
+                nominal = prev.copy()
+                nominal[1:3] += [trim, -trim]
+                self.assertGreaterEqual(ctrl.blue_pose(prev).xyz_mm[2], ctrl.blue_pose(nominal).xyz_mm[2])
+        else:
+            self.fail("Unresponsive shoulder and elbow kept receiving alignment commands")
+
+    def test_funnel_205944_paired_trim_overcomes_stiction_at_two_rates(self):
+        tick = EncoderBus.degrees_per_tick
+        for hz in (15, 30):
+            with self.subTest(hz=hz):
+                ctrl = self._controller_205944()
+                q = tick * np.array([-66.5, -52.5, 50., 940.5, -993.5])
+                arm = _LoggedBus205944(q).arm(self.cfg, self.kin)
+                arm._last_sent_q = q + tick * np.array([2, -37, -6, 3, 10])
+                ctrl._cmd_ref_q = q + [0., -1.70, .85, 0., 0.]
+                machine = M22StateMachine(self.cfg, self.kin, ctrl, disable_hand_guard=True)
+                machine.state = State.GUARDED_DESCENT
+                machine._clearance = 20.
+                machine.hover_tilt_deg, machine.place_tilt_deg = 15., 0.
+                machine.locked_green = machine._anchor = observation(
+                    [279.403, -7.233, 37.588], ctrl.blue_pose(q).yaw_deg)
+                velocity = np.zeros(5)
+                for i in range(6 * hz):
+                    t = i / hz
+                    frame = held_cube(self.kin, q, ctrl, np.zeros(3), 0., 40., t)
+                    action = machine.step(t, q, velocity, None, frame, True, "clear", frame_timestamp_s=t)
+                    self.assertEqual(machine.state, State.GUARDED_DESCENT, machine.last_transition_reason)
+                    self.assertEqual(action.kind, ActionType.STREAM_JOINTS, action.reason)
+                    if machine._pause_blue is None:
+                        self.assertLessEqual(action.command.xy_error_mm, 3.)
+                        break
+                    sent = arm.send_stream_goal(
+                        action.q_deg, None, self.kin.bounds, actual_pose=q, z_dir="hold",
+                        step_guard=runner._carried_guard(self.kin, self.kin.bounds, action),
+                        max_step_deg=action.command.max_step_deg)
+                    # 合成负载让第 76 拍旧目标正落在静摩擦范围内，非实测力矩。
+                    delta = np.rint((sent - q) / tick) + [0, 27, 15, 0, 0]
+                    step = np.sign(delta) * np.maximum(abs(delta) - 10, 0.) * tick
+                    velocity = np.deg2rad(step) * hz
+                    q = q + step
+                else:
+                    self.fail("Paused descent never resumed under simulated stiction")
+
+    def test_funnel_stall_window_requires_fresh_frames_and_unresponsive_axes(self):
+        machine, ctrl, q = self._release_machine()
+        ctrl._cmd_ref_q = q + [0., -1.70, .85, 0., 0.]
+        for i in range(4):
+            self.assertAlmostEqual(machine._pause_stall_time(q, i * .1, 4.), i * .1)
+        self.assertAlmostEqual(machine._pause_stall_time(q, 3 * .1, 4.), .3)
+        self.assertEqual(machine._pause_stall_time(q, .4, 3.4), 0.)
+        self.assertEqual(machine._pause_stall_time(q, .6, 4.), 0.)
+        moved = q + [0., .2, -.2, 0., 0.]
+        self.assertEqual(machine._pause_stall_time(moved, .7, 4.), 0.)
+        self.assertEqual(machine._pause_stall_time(moved, None, 4.), 0.)
+        self.assertEqual(machine._pause_stall_time(moved, .8, 4.), 0.)
+        ctrl.reset()
+        self.assertEqual(machine._pause_stall_time(moved, .9, 4.), 0.)
 
     def test_funnel_preload_headroom_is_directional_and_limited_to_shoulder_elbow(self):
         _, ctrl, q = self._release_machine()

@@ -2,7 +2,9 @@
 
 ## 共享进度 · 实机与 P0（2026-12-24）
 
-- **12 月 24 日 20:59 [缓降横偏停滞与回抬下沉](#m22-retreat-205944)**　新通道实机第 189 拍因横偏 6.097 mm 触发回抬。第 202 拍已对中至 0.360 mm，最低底角净空却减少 7.37 mm。第 203 拍偏轴 6.466 mm 且开始远离绿块，保夹中止。优先排查缓降暂停时肩肘停滞、回抬撤除承重前馈及累计下沉，待带原帧复测。
+- **12 月 24 日 [回抬承重前馈与暂停肩肘停滞](#m22-support-stall)**　流式回抬按通道选用肩肘补偿。缓降暂停双轴触限且无响应，0.35 s 后尝试配对纠偏，持续 1.2 s 则回抬。20:59 姿态合成负载对照可恢复缓降，单测 461/461，PBVS 6/9，待带原帧复测。累计下沉保护未改，仿真树无需修改。
+
+- **12 月 24 日 20:59 [缓降横偏停滞与回抬下沉](#m22-retreat-205944)**　新通道实机第 189 拍因横偏 6.097 mm 触发回抬。第 202 拍已对中至 0.360 mm，最低底角净空却减少 7.37 mm。第 203 拍偏轴 6.466 mm 且开始远离绿块，保夹中止。肩肘停滞与回抬承重处理见上，累计下沉仍待跟踪。
 
 - **12 月 24 日 [M2.2 持物回抬 2 mm 或持续纠偏](#m22-retreat-alignment)**　按组长要求放宽基础半径至 2 mm，通道外允许向锁定绿块纠偏，额外离轴上限暂取 6 mm。20:28 第 74 拍的拒绝候选仍会越过最近点，分段第三步离线可改选偏轴约 1.98 mm 的指令。三组通道外合成起姿均能返回悬停复核，待带原帧实测负载响应和偏航跳变。
 
@@ -113,6 +115,7 @@
 
 | 章节 / 锚点 | 内容概要 |
 | --- | --- |
+| [回抬承重前馈与暂停肩肘停滞](#m22-support-stall) | 量化格点选择、暂停微调及退出条件、20:59 合成负载对照 |
 | [20:59 缓降横偏停滞与回抬下沉](#m22-retreat-205944) | 125 拍暂停、流式回抬净空减少、分段取消与末拍双重越界 |
 | [持物回抬 2 mm 或持续纠偏](#m22-retreat-alignment) | 现行条件、逐步下发与实测反馈、20:28 离线复算和通道外回归 |
 | [回抬时允许向绿块纠偏的评估](#m22-retreat-alignment-review) | 早期 1.5 mm 或对中改善的候选规则、越过最近点及关节先后响应 |
@@ -330,7 +333,7 @@ Task 2 旨在将系统从 Task 1 的 **“静态开环规划 + 悬停精修（Lo
     - **实机只读**。默认 `848×530@30`、AE/AWB、预热 1.5 s、15 帧中值，连续独立运行 `task2-so101-save check` 5 次（`run-20261219-213352-WkBGUf` 至 `run-20261219-213423-KwurJj`），裸桌和绿块体检均通过，法向差 `0.170°–0.493°`、高度差 `-2.22 至 -1.62 mm`、内点率 `52.2%–54.6%`。未驱动机械臂。清除线材等杂物、核对定位标记后再受监护运行 `task2-so101-save pick --track-only`，确认自检通过和稳定悬停。
 
   - **2026-12-19 晚间离线仿真与全链路异常恢复加固（纯离线验证，待实机复测）**：
-    - **M2.2 流式重力保持与回退通道防崩溃（P1-1）**：[run_task2_pick_stack.py](../task2_visual_servoing/scripts/run_task2_pick_stack.py) `_run_stack` 在 `TRACK_HOVER` / `GUARDED_DESCENT` 启用 `z_dir="hold"`（`RETREAT_HOVER` 保持 `z_dir=None` 避免偏离 `1.0 mm` 垂直通道），并在 `RETREAT_HOVER` 遇到真机重力滞后导致的通道量化 `ValueError` 时冻结重置参考以触发垂直爬升而非直接崩退；[m22_state_machine.py](../task2_visual_servoing/control/m22_state_machine.py) 在 `TRACK_HOVER → GUARDED_DESCENT` 连续流式切换时保留 `controller._cmd_ref_q`，消除切换瞬间重力预紧回落或零静差上跳（带载静差 `F2 2.2°/F3 1.8° + 0.9°` 静摩擦仿真下 `transit → TRACK_HOVER` 掉高由 `-10.8 mm` 压至 `-0.63 mm`）。
+    - **M2.2 流式重力保持与回退通道防崩溃（P1-1）**：[run_task2_pick_stack.py](../task2_visual_servoing/scripts/run_task2_pick_stack.py) `_run_stack` 在 `TRACK_HOVER` / `GUARDED_DESCENT` 启用 `z_dir="hold"`（当时 `RETREAT_HOVER` 采用 `z_dir=None`，已由[回抬承重前馈](#m22-support-stall)更新），并在 `RETREAT_HOVER` 遇到真机重力滞后导致的通道量化 `ValueError` 时冻结重置参考以触发垂直爬升而非直接崩退；[m22_state_machine.py](../task2_visual_servoing/control/m22_state_machine.py) 在 `TRACK_HOVER → GUARDED_DESCENT` 连续流式切换时保留 `controller._cmd_ref_q`，消除切换瞬间重力预紧回落或零静差上跳（带载静差 `F2 2.2°/F3 1.8° + 0.9°` 静摩擦仿真下 `transit → TRACK_HOVER` 掉高由 `-10.8 mm` 压至 `-0.63 mm`）。
     - **M2.1 抓起抬升滑脱恢复与写前巡检避让（P1-2）**：[run_task2_pick_stack.py](../task2_visual_servoing/scripts/run_task2_pick_stack.py) 将 `M2.1 lift` 纳入 `try/except MotionCanceled` 并在滑脱时清空 `last_grasp_q_deg` 后回报 `machine.complete_action(..., interrupted=False)` 走 `LOST_RECOVERY` 重试；`_LiveArm` 新增 `refresh_health_before_window()`，在 `cancel_plunge()` 与 M2.2 触地开爪 `sample()` 锁定时效窗之前提前完成临期 `0.75 s` 舵机健康巡检，避免 18 次串行读挤爆 `0.25–0.30 s` 观测时效。
     - **M2.2 持物固定指 FK 遮挡补全与竖直缓降可见性（P1-3）**：[kinematics.py](../task2_visual_servoing/core/kinematics.py) 将 `_fk_tool_groups` 固定指 `tip` 下限由旧 `max(3.5, cube_x_max + 2.0)` 修正为 `cube_x_max + 1.0`（`-0.26 mm`），完整覆盖 P1-2 重标后实测 CAD `fixed_jaw_mm` 位于 `x ∈ [0.07, 3.47] mm` 的 170 个蓝指点；[cube_model_rgbd.py](../task2_visual_servoing/perception/cube_model_rgbd.py) 对 FK 遮挡的持物拟合采用 `visible_ref = 0.45` 置信度归一化，并在 `0.22 <= visible_edge_fraction < 0.30` 时仅放行高质拟合（`iou >= 0.75` 且 `edge_rmse_px <= 2.0`）；同步更新 [test_task2_pbvs_sim_offline.py](../task2_visual_servoing/scripts/test_task2_pbvs_sim_offline.py) 合成夹爪尺寸至当前 `tcp_offset_mm` 并更新 `far_workspace_tilt_fallback` 坐标至 P1-1/P1-2 后的 `5°` 回退边界 `[285, 50]`。
     - **释放后开爪中断恢复与异常链保留（P2）**：[run_task2_pick_stack.py](../task2_visual_servoing/scripts/run_task2_pick_stack.py) 在 `M2.2 open_gripper` 确认释放后若再被中断，`post_release_move` 改为读取最新释放后实测姿态原地续开并切换空爪 `extraction_guard`；新增 `_format_exception_chain()` 同时应用于 `main()` 与 `_MotionLog.__exit__`，防止 `live.cleanup()` 冻结二次通信异常掩盖原始根因。
@@ -438,6 +441,24 @@ E 盘实录目录为 `/mnt/e/kaola-winter/task2-so101-runs/run-20261224-202854-L
 离线以 `pick_grip.post_close_deg`、`stack_start.grasp_yaw_deg` 和静止校准偏移复算底心。分段通道轴线近似取第 78 拍反馈的底心 XY。段内第 3 步的反馈和写入目标分别约距轴线 0.87 mm 和 0.08 mm，连线通过原通道检查。相对该拍实测，若 F4–5 先到目标，横偏约 2.85 mm，若 F1–3 先到目标，约 1.98 mm。分段执行目前查同一步的联动插值，流式回抬才额外查两组关节先行。该对照表明分段预检可以通过而不同步响应仍可越界，实际哪组先到与超出的距离待核实。已有回抬与缓降专项 7/7 通过，本轮未修改控制。
 
 后续回归应覆盖缓降转回抬时上一流式参考与实测已分离、分段末步关节先后响应两种情况，并记录回抬轴线和首次拒绝时的实测底心。偏航复核需随整轮保存同步原帧，结合蓝块可见边、深度残差和曝光时刻关节角检查。
+
+<a id="m22-support-stall"></a>
+
+### 2026-12-24 回抬承重前馈与暂停肩肘停滞
+
+针对[20:59 失败](#m22-retreat-205944)，按组长要求只处理流式回抬前馈和缓降暂停肩肘响应。未改分段回抬的 `auto`、回抬高度下限跟随、累计下沉判定、通道规格、夹持及关节硬限。
+
+**回抬**　`_run_stack` 对持物流式回抬传 `send_stream_goal(z_dir="retreat")`。肩肘按原 `hold` 的姿态重力矩和标定表补偿，先查完整补偿的最近合法格点，再试较小比例和肘轴保持实测角。都不合适时再按原目标、半步、实测保持搜索邻点。所有候选仍受相邻指令限步、反馈偏差、底角净空、上行通道和两组关节先行检查约束。无合法解仍保夹冻结。现有 `stream.target` 为名义目标，`sent` 为限步、补偿和量化后的下发角，单位均为度。两者的差不能直接当作前馈大小。
+
+**暂停**　第 76–188 拍肩肘名义参考相对实测分别为 −1.70°、+0.85°，触及原暂停限幅，叠加承重补偿后目标重复。静摩擦可解释此现象，未测得实际摩擦或关节力矩。现仅在横偏仍大于 3 mm、两轴持续各自触限、反馈相对窗口起点变化均 ≤0.10°、横偏改善不足 0.5 mm 时计时。按蓝块曝光时间戳计，间隔超过 0.15 s、回退、失去观测、方向改变、反馈明显响应或进入对中范围均重新判断。允许约一个编码器刻度的先后响应。重复帧不增加时长。
+
+双轴停滞超过 0.35 s 且 F2 负向、F3 正向触限时，在普通参考基础上尝试等量反向修正。起步约 0.26°，以 0.5°/s 增至最多 0.45°，受本拍步长和剩余角度限制，不逐拍叠加。固定 15 Hz 对照中，过小的初始量会让 F2 先动而 F3 仍停滞。仅当名义底心不低于原参考、横偏优于原参考和当前估计，才采用微调，继续执行原有安全检查。恢复下降仍需回到[普通暂停范围与连续停稳窗口](#m22-descent-pause)。双轴持续停滞达到 1.2 s 转回抬。参数为本次离线初值，6 mm / 6° 立即回抬仍优先。
+
+**离线对照**　复用下节实录及编码器格点，静态持物偏移再加按第 189–202 拍横偏拟合的 (2.027, 0.013, 0.819) mm。仅以旧日志的上拍参考、本拍反馈、帧时间和横偏检查停滞窗口，第 105 拍达到 1.229 s。固定旧回抬反馈及名义目标，按新下发角连续限步，第 197 拍分段冻结后重置下发起点。13 拍均可选合法格点，第 193 拍 F2/F3 由旧 −4.62° / 4.48° 改为约 −6.29° / 4.22°，第 202 拍仅 F2 多保留约一格。不能据此断言实物已上升。
+
+以第 76 拍姿态和原下发角起步，合成稳定持物观测、F2/F3 下垂 27/15 tick、各轴静摩擦 10 tick。按实录帧间隔，停用停滞处理时横偏持续 4.043 mm，启用后 3.60 s 恢复缓降，横偏 2.741 mm。固定 15 / 30 Hz 亦能恢复。合成负载仅用于构造原指令不响应的工况。复现用 `.venv-arm/bin/python -m unittest task2_visual_servoing.tests.test_m22_pbvs -k 205944 -k stall_window`，含两档固定频率、完全不响应时的退出及通道内外量化。待[受监护实机复测](Task2实机调试与协作学习手册.md#m22-support-stall)。
+
+**回归**　Task 2 单测按 ID 分 10 组运行，461/461 通过。联动和单抓两种 `--dry-run` 通过。`test_task2_pbvs_sim_offline` 按场景运行，9 组均 DONE，安全违规 0，6/9 通过全部判据。与前次相同，锁定后移绿块偏心 8.525 mm、零滑移偏航 0.730°、工具 X 滑移偏心 1.081 mm 仍未达标。未连实机。
 
 <a id="m22-retreat-205944"></a>
 

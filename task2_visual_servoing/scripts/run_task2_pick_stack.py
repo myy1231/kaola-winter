@@ -2279,7 +2279,7 @@ def _run_stack(cfg: dict, kin: SO101Kinematics, live: _LiveArm, gemini: Gemini30
                 try:
                     live.arm.send_stream_goal(
                         action.q_deg, None, live.bounds, actual_pose=actual,
-                        z_dir=None if action.retreat_xy_mm is not None else "hold",
+                        z_dir="retreat" if action.retreat_xy_mm is not None else "hold",
                         step_guard=_carried_guard(kin, live.bounds, action),
                         max_step_deg=action.command.max_step_deg,
                         before_write_cancel=lambda: not machine.frame_is_fresh(time.monotonic(), oldest_stamp),

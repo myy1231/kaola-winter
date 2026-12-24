@@ -15,7 +15,9 @@ from ..core.kinematics import (
     RETREAT_MAX_RADIUS_MM, RETREAT_RADIUS_MM, SO101Kinematics, retreat_xy_allowed, wrap_angle_90,
 )
 from ..perception.cube_model_rgbd import CubePoseEstimate, HandStatus, fuse_static_cube_poses
-from .pbvs_controller import BlueBottomPose, LookAtBothPBVSController, PBVSCommand
+from .pbvs_controller import (
+    PAUSE_STILL_DEG, PAUSE_TRIM_MAX_DEG, BlueBottomPose, LookAtBothPBVSController, PBVSCommand,
+)
 
 PLACE_TILT_MAX_DEG = 12.
 INITIAL_LOCK_TIMEOUT_S = 10.
@@ -27,6 +29,17 @@ RETREAT_STABLE_DEG = .10
 RETREAT_STABLE_MM = .30
 DESCENT_RESUME_S = .12
 DESCENT_RESUME_Z_SPAN_MM = .40
+PAUSE_TRIM_DELAY_S = .35
+PAUSE_STALL_S = 1.2
+
+
+@dataclass
+class _PauseStall:
+    start: float
+    last: float
+    axes: np.ndarray
+    direction: tuple[int, int]
+    initial_error: float
 
 
 @dataclass(frozen=True)
@@ -129,6 +142,7 @@ class M22StateMachine:
         self._pending: StateAction | None = None
         self._clearance = self.stack["hover_clearance_mm"]
         self._pause_blue: BlueBottomPose | None = None
+        self._pause_stall: _PauseStall | None = None
         self._resume_samples: deque[tuple[float, float, float]] = deque()
         self._retreat_xy = self._retreat_tilt = self._retreat_floor = self._retreat_start_z = None
         self._retreat_carried: BlueBottomPose | None = None
@@ -148,6 +162,7 @@ class M22StateMachine:
         self._stable_since = None
         self._blue_lost_since = None
         self._pause_blue = None
+        self._pause_stall = None
         self._resume_samples.clear()
         if reset_controller:
             self.controller.reset()
@@ -661,9 +676,14 @@ class M22StateMachine:
             self.last_command = None
             self.controller.reset()
             return StateAction(ActionType.HOLD, reason=str(error))
+        reason = ""
+        if kwargs.get("pause_descent"):
+            reason = "Descent paused for alignment and settling"
+            if kwargs.get("pause_trim_deg"):
+                reason += " (shoulder/elbow stall correction)"
         return StateAction(ActionType.STREAM_JOINTS, self.last_command.q_next_deg,
                            floor_z_mm=floor, carried=self.last_command.blue, command=self.last_command,
-                           reason="Descent paused for alignment and settling" if kwargs.get("pause_descent") else "")
+                           reason=reason)
 
     def retreat_stream_written(self, now: float) -> None:
         """只给首次成功写入留出完整响应时间。重复写入不能掩盖无进展。"""
@@ -919,6 +939,20 @@ class M22StateMachine:
         self._transition(State.TRACK_HOVER, "Tracking fixed green target")
         return StateAction(ActionType.HOLD)
 
+    def _pause_stall_time(self, q: np.ndarray, stamp: float | None, error: float) -> float:
+        """仅在新鲜蓝块帧上累计同向双轴饱和、反馈不动且横偏未改善的时间。"""
+        direction = self.controller.pause_saturation(q)
+        if stamp is None or 0 in direction:
+            self._pause_stall = None
+            return 0.
+        window = self._pause_stall
+        if (window is not None and direction == window.direction and 0. <= stamp - window.last <= .15
+                and np.max(abs(q[1:3] - window.axes)) <= PAUSE_STILL_DEG and error > window.initial_error - .5):
+            window.last = stamp
+            return stamp - window.start
+        self._pause_stall = _PauseStall(stamp, stamp, q[1:3].copy(), direction, error)
+        return 0.
+
     def _resume_ready(self, now: float, stamp: float | None, z: float, aligned: bool) -> bool:
         """只用不同曝光的连续反馈确认底心停稳，不把视觉偏移更新计作升降。"""
         samples = self._resume_samples
@@ -984,6 +1018,7 @@ class M22StateMachine:
             return self._stream(q, target, dt, z_goal, self.hover_tilt_deg, floor,
                                 descent=self.state == State.GUARDED_DESCENT)
         if self.hand_guard and self._hand_status == "unknown":
+            self._pause_stall = None
             self._stable_since = None
             self._resume_samples.clear()
             self.controller.reset()
@@ -995,6 +1030,7 @@ class M22StateMachine:
         if self._hand_active:
             violation = "Hand intrusion during descent"
         elif not visual_blue:
+            self._pause_stall = None
             if self._blue_lost_since is None:
                 self._blue_lost_since = now
             grace = float(cfg.get("descent_lost_grace_s", 0.25))
@@ -1016,6 +1052,8 @@ class M22StateMachine:
         pause_xy = float(cfg.get("funnel_pause_xy_mm", max(cfg["settle_xy_mm"], 3.0)))
         pause_yaw = float(cfg.get("funnel_pause_yaw_deg", max(cfg["settle_yaw_deg"], 3.0)))
         funnel_ok = xy_error <= pause_xy and yaw_error <= pause_yaw
+        if xy_error <= pause_xy or not clear:
+            self._pause_stall = None
         if not clear:
             self._stable_since = None
             self._resume_samples.clear()
@@ -1028,10 +1066,19 @@ class M22StateMachine:
             fixed_z = self._bottom_at(q, self._pause_blue)[2]
             ready = funnel_ok and np.linalg.norm(velocity) < .12 and self.controller.reference_caught_up(q)
             if not self._resume_ready(now, blue_stamp, fixed_z, ready):
+                stalled = self._pause_stall_time(q, blue_stamp, xy_error) if xy_error > pause_xy else 0.
+                if stalled >= PAUSE_STALL_S:
+                    self._transition(State.RETREAT_HOVER, "Shoulder/elbow stalled during descent alignment")
+                    return self._retreat(now, q, green, blue, dt)
+                trim = 0.
+                if stalled > PAUSE_TRIM_DELAY_S and self.controller.pause_saturation(q) == (-1, 1):
+                    # 起步约三格，避免肩轴单独走一格后就撤回尚未克服静摩擦的肘轴修正。
+                    trim = min(PAUSE_TRIM_MAX_DEG, .26 + .5 * (stalled - PAUSE_TRIM_DELAY_S))
                 # 锁住进入暂停时的 FK 高度，抵消下沉；继续用最新视觉修正 XY 和偏航。
                 hold_z = blue.xyz_mm[2] + max(0., self._pause_blue.xyz_mm[2] - fixed_z)
                 hold_tilt = np.rad2deg(self.controller.signed_tilt_and_jacobian(q)[0])
-                return self._stream(q, target, dt, hold_z, hold_tilt, floor, descent=True, pause_descent=True)
+                return self._stream(q, target, dt, hold_z, hold_tilt, floor, descent=True, pause_descent=True,
+                                    pause_trim_deg=trim)
             # 恢复时从实测最低底角接续，避免追赶暂停前的低目标。
             self._clearance = float(np.clip(blue.xyz_mm[2] - dz_corner - top, pre, hover))
             self._pause_blue = None

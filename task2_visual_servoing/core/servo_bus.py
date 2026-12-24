@@ -658,6 +658,7 @@ class SO101ServoBus:
                         step_guard: Callable[[np.ndarray, np.ndarray], None] | None = None,
                         gripper_limits: tuple[float, float] | None = None,
                         goal_bounds: Bounds | None = None,
+                        nearest_only: bool = False,
                         ) -> tuple[np.ndarray, dict]:
         """在相邻 tick 候选中选出最接近期望的安全组合，返回解码角度和写入 tick。"""
         goal = np.asarray(q_deg, dtype=float)
@@ -709,6 +710,8 @@ class SO101ServoBus:
                             and abs(angle - reference_q[index]) <= max_step + 1e-8
                             and abs(angle - actual_q[index]) <= max_feedback_step + 1e-8):
                         options.append((candidate, angle, (angle - goal[index]) ** 2))
+            if nearest_only and options:
+                options = [min(options, key=lambda option: option[2])]
             choices.append(options)
         empty_details = []
         for index, name in enumerate(JOINTS):
@@ -1004,7 +1007,7 @@ class SO101ServoBus:
         if z_dir is None:
             return target
         ff_table = self.cfg["gravity_feedforward_ticks"]
-        if z_dir == "hold":
+        if z_dir in ("hold", "retreat"):
             if "up" not in ff_table or "down" not in ff_table:
                 return target
             q_model = np.asarray(target, dtype=float) * self.kin.sign + self.kin.offset
@@ -1090,22 +1093,38 @@ class SO101ServoBus:
         self.kin.check_step_safety(measured, target, bounds=bounds, max_step_deg=feedback_limit)
         safe_target = np.clip(target, low, high)
         # 前馈只能在安全交集内生效，补偿后找不到合法 tick 时回退到原目标。
-        ff_limit = float(self.cfg["motion"]["gravity_feedforward_limit_deg"]) if z_dir == "hold" else 0.2
-        corrected = np.clip(self._gravity_goal(target, z_dir, ff_limit), low, high)
+        ff_limit = (float(self.cfg["motion"]["gravity_feedforward_limit_deg"])
+                    if z_dir in ("hold", "retreat") else 0.2)
+        compensated = self._gravity_goal(target, z_dir, ff_limit)
+        corrected = np.clip(compensated, low, high)
         hold_target = np.clip(measured, low, high)
         candidates = ((corrected, 0.5 * (corrected + safe_target), safe_target) if step_guard is None
                       else (corrected, safe_target, (safe_target + hold_target) * .5, hold_target))
         # 窄净空通道内可能没有贴近期望的 tick，依次尝试半步和实测保持位。
+        # 回抬时肘轴的前馈可能使底心横移数毫米。先试不同承重比例的最近合法格点，
+        # 避免全量补偿的邻点搜索直接选回实测角，丢掉本来可用的肩轴预紧。
+        probes = []
+        if z_dir == "retreat" and not np.array_equal(corrected, safe_target):
+            for shoulder, elbow in ((1., 1.), (1., .5), (1., .25), (.5, .5), (1., 0.),
+                                    (1., None), (.25, .25), (.5, 0.), (.25, 0.), (.125, 0.), (.0625, 0.)):
+                probe = target.copy()
+                probe[1] += (compensated[1] - target[1]) * shoulder
+                if elbow is None:
+                    probe[2] = measured[2]
+                else:
+                    probe[2] += (compensated[2] - target[2]) * elbow
+                probes.append(np.clip(probe, low, high))
+            candidates = candidates[1:]
         error = None
         previous_candidate = None
-        for candidate in candidates:
-            if previous_candidate is not None and np.array_equal(candidate, previous_candidate):
+        for index, candidate in enumerate((*probes, *candidates)):
+            if index != len(probes) and np.array_equal(candidate, previous_candidate):
                 continue
             previous_candidate = candidate
             try:
                 result, ticks = self._quantized_goal(candidate, gripper_opening, measured, bounds,
                                                      previous, limit, feedback_limit, step_guard=step_guard,
-                                                     gripper_limits=grip_limits)
+                                                     gripper_limits=grip_limits, nearest_only=index < len(probes))
                 break
             except ValueError as failure:
                 error = failure
