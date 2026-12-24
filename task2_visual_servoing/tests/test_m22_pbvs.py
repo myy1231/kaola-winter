@@ -1098,7 +1098,8 @@ class TestM22(unittest.TestCase):
             c, s = np.cos(a), np.sin(a)
             return np.array([[1., 0, 0], [0, c, -s], [0, s, c]])
 
-        for roll, should_reject in ((7., False), (12.1, False), (17.9, False), (18.1, True)):
+        for roll, should_reject in ((7., False), (12.1, False), (17.9, False), (18., False),
+                                    (18.0001, True), (18.1, True)):
             with self.subTest(roll=roll):
                 ctl = StackedPBVSController(self.cfg, self.kin)
                 machine = M22StateMachine(self.cfg, self.kin, ctl)
@@ -1553,7 +1554,31 @@ class TestM22(unittest.TestCase):
                     self.assertEqual(machine.state, State.RETREAT_HOVER)
                     self.assertEqual(machine.last_transition_reason, "Observation expired before Goal_Position write")
 
+    def test_touchdown_and_release_include_exactly_18_degrees(self):
+        machine, ctrl, q = self._release_machine()
+        for angle in (18., 18.0001):
+            with self.subTest(angle=angle):
+                rotation = Rotation.from_euler("x", angle, degrees=True).as_matrix()
+                bottom = self.green.center_xyz_base_mm.copy()
+                bottom[2] += 1.5 + 20.*np.sum(abs(rotation[2, :2]))
+                estimate = observation(bottom + 40.*rotation[:, 2], self.green.yaw_deg, rotation=rotation)
+                self.assertEqual(machine.release_pose_ok(self.green, estimate), angle == 18.)
+                measured = machine.live_blue_geometry(estimate, 40.)[2]
+                with patch.object(machine, "_cube_tilt", return_value=measured):
+                    if angle == 18.:
+                        action = machine._plan_release(q, self.green, ctrl.blue_pose(q))
+                        self.assertEqual(action.kind, ActionType.EXECUTE_RELEASE)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "Touchdown exceeds 18°"):
+                            machine._plan_release(q, self.green, ctrl.blue_pose(q))
+
     def test_rgbd_measured_14_2_degree_held_cube_at_current_and_legacy_limits(self):
+        self._check_release_fits(14.2, allowed=True)
+
+    def test_rgbd_release_rejects_21_2_degree_held_cube(self):
+        self._check_release_fits(21.2, allowed=False)
+
+    def _check_release_fits(self, input_angle, *, allowed):
         machine, ctrl, _ = self._release_machine()
         q = self.kin.topdown_ik(np.array([239., -27., 43.]), 0., self.green.yaw_deg,
                                 tcp_mm=self.kin.tcp_offset_mm+ctrl.nominal_bottom_offset_tool_mm, exact_yaw=True)
@@ -1575,7 +1600,7 @@ class TestM22(unittest.TestCase):
                 rgb, depth, *self.camera_args(), self.kin, q, self.gem["blue_hsv"],
                 grasp_depth_mm=self.cfg["state_machine"]["grasp_depth_mm"],
                 expected_tilt_R=ctrl.model_tilt_rotation(q), workspace_xy_mm=self.kin.workspace,
-                tracking_hint=hint)
+                tracking_hint=hint, release_check=True)
             self.assertIsNotNone(estimate)
             self.assertTrue(estimate.tilt_measured)
             return estimate
@@ -1591,13 +1616,16 @@ class TestM22(unittest.TestCase):
                               "z", 90., degrees=True).as_matrix())
 
         def check_limits(estimate):
+            self.assertEqual(machine.release_pose_ok(self.green, estimate), allowed)
+            if not allowed:
+                self.assertGreater(machine.live_blue_geometry(estimate, 40.)[2], 18.)
+                return
             # 同一组有噪声的 14.2° 图像在现行 18° 内，仍须能分辨出超过历史 12° 上限。
-            self.assertTrue(machine.release_pose_ok(self.green, estimate))
             with patch("task2_visual_servoing.control.m22_state_machine.PLACE_TILT_MAX_DEG", 12.):
                 self.assertFalse(machine.release_pose_ok(self.green, estimate))
 
         for azimuth in range(0, 360, 30):
-            rgb, depth = render(14.2, azimuth)
+            rgb, depth = render(input_angle, azimuth)
             for hint_mode, hint in ((None, None), (0, level), (90, wrapped)):
                 with self.subTest(azimuth=azimuth, hint=hint_mode):
                     check_limits(estimate_pose(rgb, depth, hint))
@@ -1606,7 +1634,7 @@ class TestM22(unittest.TestCase):
             for seed in range(20):
                 with self.subTest(azimuth=azimuth, seed=seed):
                     camera.rng = np.random.default_rng(seed)
-                    check_limits(estimate_pose(*render(14.2, azimuth)))
+                    check_limits(estimate_pose(*render(input_angle, azimuth)))
 
     def test_disabled_hand_guard_is_permitted_for_live_m22(self):
         cfg = load_config()
@@ -3298,10 +3326,12 @@ class TestM22(unittest.TestCase):
         blue_true = observation(bottom + 40.0 * R_true[:, 2], yaw_true, 1.0, R_true)
 
         blue_estimate_tilts: list[bool] = []
+        release_checks: list[bool] = []
         green_fit_calls = 0
 
-        def fake_detect_blue(*_args, estimate_tilt=False, timestamp_s=None, **_kwargs):
+        def fake_detect_blue(*_args, estimate_tilt=False, release_check=False, timestamp_s=None, **_kwargs):
             blue_estimate_tilts.append(bool(estimate_tilt))
+            release_checks.append(release_check)
             return replace(blue_true, timestamp_s=timestamp_s, tilt_measured=bool(estimate_tilt),
                            surface_residual_median_mm=0.6, edge_rmse_px=0.9)
 
@@ -3341,6 +3371,15 @@ class TestM22(unittest.TestCase):
                 self.assertIsNone(frame.green)
             self.assertEqual(green_fit_calls, cfg["m22_stack"]["green_lock_frames"])
             self.assertEqual(blue_estimate_tilts[-5:], [False] * 5)
+            self.assertFalse(any(release_checks))
+            machine.state = State.RELEASE_AND_RETREAT
+            for soft in (True, False):
+                machine.soft_place["enabled"] = soft
+                clock.sleep(1. / 30.)
+                cam.render(self.green, blue_true, stamp=clock.now, noise=False)
+                self.assertIsNotNone(vision.observe(clock.now, q))
+                self.assertEqual(blue_estimate_tilts[-1], not soft)
+                self.assertEqual(release_checks[-1], not soft)
 
     def test_pbvs_yaw_gating_and_low_height_yaw_lock(self):
         cfg = load_config()

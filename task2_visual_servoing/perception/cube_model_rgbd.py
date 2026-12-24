@@ -215,7 +215,7 @@ def _fit_patch(mask: np.ndarray, ignored: np.ndarray, origin: np.ndarray, seed: 
                refine_z: bool, reference_yaw_deg: float | None,
                tracking_hint: CubePoseEstimate | None, depth_points: np.ndarray,
                estimate_tilt: bool, independent_z: bool = False, *,
-               pick_mode: bool = False, post_lift: bool = False) -> tuple | None:
+               pick_mode: bool = False, post_lift: bool = False, release_check: bool = False) -> tuple | None:
     """用可见边界的双向距离和深度锚点拟合局部位姿。"""
     known = ~ignored
     dist_type = cv2.DIST_L2
@@ -287,11 +287,14 @@ def _fit_patch(mask: np.ndarray, ignored: np.ndarray, origin: np.ndarray, seed: 
         signed = np.maximum(.5*abs(signed), abs(signed) - 0.5)
         return float(np.mean(.88 * signed**2 + .12 * boundary**2)), visible_fraction
 
+    # 非柔顺开爪复核须能看到超过 18° 的倾斜。这里限制相对先验的搜索分量，验收看绝对法向。
+    tilt_search_deg = 25. if post_lift or release_check else 15.
+
     def loss(params: np.ndarray) -> float:
         shift = params[:2] - seed[:2]
         measuring_tilt = len(params) == 6
         if (np.max(abs(shift)) > half+12 or (refine_z and abs(params[3]) > (8. if measuring_tilt else z_range))
-                or (measuring_tilt and max(abs(params[4:])) > (25. if post_lift else 15.))):
+                or (measuring_tilt and max(abs(params[4:])) > tilt_search_deg)):
             return 1e4 + float(params @ params)
         poly, top, R = geometry(params)
         direct, fraction = forward(poly)
@@ -388,7 +391,8 @@ def _fit_patch(mask: np.ndarray, ignored: np.ndarray, origin: np.ndarray, seed: 
                 angle = float(np.arctan2(sin_a, float(np.clip(np.dot(z_nom, z_hint), -1., 1.))))
                 start[4:] = np.clip(np.rad2deg((angle/sin_a)*cross[:2]), -12., 12.)
         # 增加宽角度种子，避免倾斜明显时局部优化仍被困在 FK 邻域。
-        wide = [np.r_[best_params, 10.*direction] for direction in _TILT_SEARCH_DIRECTIONS]
+        angles = (10., 18.) if release_check else (10.,)
+        wide = [np.r_[best_params, a*direction] for a in angles for direction in _TILT_SEARCH_DIRECTIONS]
         seed_wide = min(wide, key=loss)
         candidates = [start]
         if float(np.linalg.norm(start[4:])) > 1.5 and loss(zero) < loss(start)+.5:
@@ -677,12 +681,15 @@ def fit_cube_pose_rgbd(rgb_bgr: np.ndarray, depth_corr_mm: np.ndarray, K: np.nda
                        reference_yaw_deg: float | None = None,
                        tracking_hint: CubePoseEstimate | None = None,
                        allow_occluded_top: bool = False,
-                       estimate_tilt: bool = False, post_lift: bool = False) -> CubePoseEstimate | None:
+                       estimate_tilt: bool = False, post_lift: bool = False,
+                       release_check: bool = False) -> CubePoseEstimate | None:
     """用校正深度定位局部区域，再用标定轮廓估计 XY 和偏航。"""
     if rgb_bgr.shape[:2] != depth_corr_mm.shape or roi_mask.shape != depth_corr_mm.shape:
         raise ValueError("RGB-D and ROI shapes disagree")
     if estimate_tilt and (not refine_z or expected_tilt_R is None):
         raise ValueError("Measured tilt requires a held-cube depth model and FK orientation prior")
+    if release_check and not estimate_tilt:
+        raise ValueError("Release check requires measured tilt")
     if post_lift and (not estimate_tilt or prior_xyz_mm is None or reference_yaw_deg is None):
         raise ValueError("Post-lift fit requires measured tilt, FK position and yaw")
     independent_z = allow_occluded_top and refine_z and fixed_top_z_mm is None and ignore_mask is not None
@@ -772,7 +779,8 @@ def fit_cube_pose_rgbd(rgb_bgr: np.ndarray, depth_corr_mm: np.ndarray, K: np.nda
         seed[2] = top_z
         fit = _fit_patch(component, ignored, origin, seed, K, dist, T_base_ext, cube_edge_mm,
                          expected_tilt_R, prior_xyz_mm, refine_z, reference_yaw_deg, tracking_hint, base,
-                         estimate_tilt, independent_z=independent_z, post_lift=post_lift)
+                         estimate_tilt, independent_z=independent_z, post_lift=post_lift,
+                         release_check=release_check)
         if fit is None:
             continue
         xyz, yaw, iou, rmse, visible, rotation, surface_median = fit
@@ -798,7 +806,8 @@ def fit_cube_pose_rgbd(rgb_bgr: np.ndarray, depth_corr_mm: np.ndarray, K: np.nda
                             refined = _fit_patch(
                                 component, ignored, origin, seed_top, K, dist, T_base_ext, cube_edge_mm,
                                 expected_tilt_R, prior_xyz_mm, refine_z, reference_yaw_deg, hint_top, base,
-                                estimate_tilt, independent_z=independent_z, post_lift=post_lift)
+                                estimate_tilt, independent_z=independent_z, post_lift=post_lift,
+                                release_check=release_check)
                             if (refined is not None and refined[2] >= .45 and refined[3] <= 5.
                                     and _in_workspace(refined[0][None, :2], workspace_xy_mm)[0]):
                                 xyz, yaw, iou, rmse, visible, rotation, surface_median = refined
@@ -846,7 +855,7 @@ def fit_cube_pose_rgbd(rgb_bgr: np.ndarray, depth_corr_mm: np.ndarray, K: np.nda
             prior_xyz_mm=prior_xyz_mm, search_radius_mm=search_radius_mm, fixed_top_z_mm=fixed_top_z_mm,
             top_z_tol_mm=top_z_tol_mm, expected_tilt_R=expected_tilt_R, timestamp_s=timestamp_s,
             refine_z=refine_z, reference_yaw_deg=reference_yaw_deg, allow_occluded_top=allow_occluded_top,
-            estimate_tilt=estimate_tilt, post_lift=post_lift)
+            estimate_tilt=estimate_tilt, post_lift=post_lift, release_check=release_check)
     return best
 
 

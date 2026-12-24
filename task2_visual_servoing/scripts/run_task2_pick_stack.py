@@ -1668,16 +1668,14 @@ class _StackVision:
         soft_place_enabled = bool(self.machine.soft_place.get("enabled", False))
         # 仅在初始 8 帧静态锁定阶段启用 6-DoF 一次校准持物倾角/吃深/偏航（或非柔顺模式的触地阶段），
         # 其余全程用已校准的倾角先验跑快速 4-DoF 跟踪。
-        need_6dof = (
-            (self.machine.state == State.LOCK_GREEN_TARGET and locked is None)
-            or (self.machine.state == State.RELEASE_AND_RETREAT and not soft_place_enabled)
-        )
+        release_check = self.machine.state == State.RELEASE_AND_RETREAT and not soft_place_enabled
+        need_6dof = (self.machine.state == State.LOCK_GREEN_TARGET and locked is None) or release_check
         blue = None if self.released else detect_held_blue_cube_rgbd(
             rgb, depth, self.K, self.dist, self.T, self.held_roi, self.kin, q_image, self.settings["blue_hsv"],
             cube_edge_mm=self.edge, grasp_depth_mm=self.grasp, expected_tilt_R=controller.model_tilt_rotation(q_image),
             bottom_offset_tool_mm=nom, max_visual_offset_mm=controller.cfg["max_visual_offset_mm"],
             ignore_mask=robot, tracking_hint=blue_hint, min_z_mm=self.table+3.,
-            estimate_tilt=need_6dof, **common)
+            estimate_tilt=need_6dof, release_check=release_check, **common)
         # 绿块在初始 8 帧锁定后写死，后续不再做任何绿块分割与 3D 拟合。
         if locked is not None:
             green = None

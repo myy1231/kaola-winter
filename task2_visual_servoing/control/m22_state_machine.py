@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
 from itertools import product
+from math import isclose
 
 import numpy as np
 from scipy.optimize import least_squares
@@ -31,6 +32,12 @@ DESCENT_RESUME_S = .12
 DESCENT_RESUME_Z_SPAN_MM = .40
 PAUSE_TRIM_DELAY_S = .35
 PAUSE_STALL_S = 1.2
+
+
+def _place_tilt_ok(tilt_deg: float) -> bool:
+    """包含 18° 本身，只容忍旋转矩阵转角度时的浮点舍入误差。"""
+    return tilt_deg <= PLACE_TILT_MAX_DEG or isclose(
+        tilt_deg, PLACE_TILT_MAX_DEG, rel_tol=0., abs_tol=1e-12)
 
 
 @dataclass
@@ -322,7 +329,7 @@ class M22StateMachine:
                 and green.top_z_mm+.5 <= lowest <= green.top_z_mm+self.stack["contact_clearance_mm"]+2.
                 and blue.tilt_measured and blue.edge_rmse_px <= 2.2
                 and blue.surface_residual_median_mm is not None and blue.surface_residual_median_mm <= 1.8
-                and tilt <= PLACE_TILT_MAX_DEG)
+                and _place_tilt_ok(tilt))
 
     def _settled(self, condition: bool, now: float, duration: float) -> bool:
         if not condition:
@@ -436,7 +443,7 @@ class M22StateMachine:
                     continue
                 cube_tilt = self._cube_tilt(contact, blue)
                 min_tilt = min(min_tilt, cube_tilt)
-                if cube_tilt <= PLACE_TILT_MAX_DEG:
+                if _place_tilt_ok(cube_tilt):
                     # 必经的预放位给出整条路径余量的上界。制动区外不再为余量牺牲落座姿态。
                     upper = min(brake, self._roll_room([place]))
                     options.append((upper, cube_tilt, tilt, yaw, place))
@@ -614,7 +621,7 @@ class M22StateMachine:
             path.append(target)
             prev = target
         touchdown = path[-1]
-        if self._cube_tilt(touchdown, blue) > PLACE_TILT_MAX_DEG:
+        if not _place_tilt_ok(self._cube_tilt(touchdown, blue)):
             raise ValueError(f"Touchdown exceeds {PLACE_TILT_MAX_DEG:g}° cube normal tilt")
         final_error = np.linalg.norm(self._bottom_at(touchdown, blue)[:2] - xy)
         if final_error > self.cfg["settle_xy_mm"]:
