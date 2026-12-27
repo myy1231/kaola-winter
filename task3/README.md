@@ -1,35 +1,16 @@
-# Task 3 · 基于 ACT 的双视角机器人模仿学习与视觉表征对比
+# Task 3 — Dual-View ACT Imitation Learning & Visual Representation Benchmark (`task3`)
 
-## 当前状态摘要与章节导航
+> **Branch:** `task3` · **Baseline Isolation:** Reuses shared calibration and [stage2_imitation/guardedfollower.py](../stage2_imitation/guardedfollower.py) without modifying Task 1 code (`src/`) or `config/local.json`.
+>
+> **Internal real-robot acceptance checklist & session logs:** [Real-Robot Acceptance Log (Chinese)](实机验收.md)
 
-- **当前阶段（2026-12-19，分支 `task3`）**：C 组（LeRobot 0.4.4 `ACTPolicy` + 共享 ResNet50，外置 + 腕部 RGB，另存 Gemini 305 原始深度）离线全链路与单元测试通过；已完成[单蓝块六轴实机示范](实机验收.md#2026-12-19-单蓝块六轴实机示范)（夹起蓝块并放到桌面，501 帧日志已离线复算，未进入训练集）。
-- **当前阻塞与待验**：① [夹爪开度跟随偏差](实机验收.md#夹爪开度跟随偏差)（测试映射 1.5 倍放大开度增量且张开后下限锁在 `1792` 格）待离线对照与空载复测；② 腕俯仰实测达 `89.89°` 接近 `90°` 上限需留余量；③ 当前蓝臂带力矩停在离开试验起点的姿态，下次接管前须先复核实时状态；④ 双相机并发、正式示教录制、C1 训练与自主执行待验收。
-- **下一步**：用 `table-1797612777130265806` 日志离线比较开度映射 → 空载复测开合与释放响应（保留低力矩与限速）→ 确认一致后再录正式示教。
-
-| 章节 | 涵盖内容 |
-| --- | --- |
-| [快速开始](#快速开始) / [实机从哪里开始](#实机从哪里开始) | 离线 `doctor`/`smoke`、依赖安装、实机入口与 `rehearse` 演练 |
-| [采集与训练](#采集与训练) / [阅读代码与复查](#阅读代码与复查) | `record`/`train`/`rollout` 命令与离线测试入口 |
-| [1. 场景与成功判据](#1-场景与成功判据) | 三色抓取任务与“固定位置、交换颜色”关键对照 |
-| [2. 硬件、采集与回放](#2-硬件采集与回放) | 双视角输入、开机自检与采集字段约定 |
-| [3. 示教数据计划](#3-示教数据计划) / [开源工具集成与数据适配](#开源工具集成与数据适配) | 数据量规划、Rerun / LeRobot Studio / Doctor 离线审核 |
-| [4. C、D 对照设计](#4-cd-对照设计) / [5. 真机评测](#5-真机评测) / [6. 实施顺序](#6-实施顺序) | ResNet50 vs DINOv2 对照、评测指标与实施路线 |
+This module implements dual-view leader–follower imitation learning on **SO-ARM101 Pro** using **LeRobot 0.4.4 `ACTPolicy`** and `LeRobotDataset`. The benchmark compares frozen and fine-tuned **ResNet50** (Group C) against **DINOv2** (Group D) visual representations on a three-color tabletop cube selection task (blue target cube among green and orange distractors, placed into the orange target frame), including a controlled **fixed-position, color-swap** generalization protocol.
 
 ---
 
-**方案设计基线（2026-12-14 定稿 · 分支 `task3`）**：下文为任务与 C/D 对照设计基准；最新实机示范进度、阻塞与下一步以上方文首摘要和[实机验收单](实机验收.md)为准。
+## Quick Start (Offline — No Hardware Required)
 
-首轮选定三色抓取和 C、D 两组对照。下文的采集数量、训练参数与测试安排均为建议起点，待实机验证。
-
-让 SO-ARM101 从臂在蓝、绿、橙三个方块中选出蓝块，抓起并放入橙色框内。先用 **C 组 ACT + ResNet50** 跑通主臂示教、训练和自主抓放，再用同一批示教训练 **D 组 ACT + DINOv2**。
-
-核心问题是，在相同摆放、示教数据和动作预测网络下，哪种视觉表征能让机械臂更稳定地选对目标、夹稳并放准？Task 1 的几何抓放可作为工程参考。本轮重点比较 C、D 在同一任务上的表现。
-
-## 快速开始
-
-本轮实现 C1、C2。基于官方 LeRobot 0.4.4 的 `ACTPolicy` 和 `LeRobotDataset`，共享 ResNet50，保留原版多相机融合。DINOv2 和相机身份编码对照留待后续。现场录制沿用终端快捷键和简易 Tk 双路预览，离线审核采用[开源工具集成与数据适配](#开源工具集成与数据适配)。
-
-在 `task3` 工作树根目录运行。现有 WSL 环境可直接复用。
+Run from the `task3` worktree root using the shared WSL2 Python 3.12 environment:
 
 ```bash
 source ~/projects/kaola-winter/.venv-arm/bin/activate
@@ -38,196 +19,87 @@ python -m task3 doctor
 python -m task3 smoke --group C1 --pretrained
 ```
 
-这四条命令均不访问相机或控制板。最后一条在临时目录生成两条合成回合，验证深度、回放预检、训练两步、验证、重载与推理，然后清理。加 `--device cpu` 可改用 CPU。去掉 `--pretrained` 可在没有预训练权重时完全离线检查。正式训练使用 torchvision 的 ImageNet V2 权重，第一次使用可能会下载到本地 Torch 缓存。所有数据与模型只写本地。
+`smoke` synthesizes two episodes in a temporary directory, verifies lossless depth export, replay pre-checks, two training steps, validation, checkpoint reload, and policy inference, then cleans up. Pass `--device cpu` to run on CPU, or omit `--pretrained` for fully offline execution without downloading torchvision ImageNet V2 weights. All datasets and checkpoints stay local.
 
-新环境沿用 [机械臂依赖](../requirements-arm.txt) 与 Python 3.12、匹配的 PyTorch 和 torchvision。当前工作树已有独立的 Orbbec SDK，其他工作树可以在激活环境后运行以下命令安装，目录已忽略。Tk 预览需要 Python 的 tkinter 和 WSLg，无法开窗时可用 `--no-preview` 从前台终端操作。
+If setting up a fresh worktree, install the isolated Orbbec SDK (git-ignored) after activating `.venv-arm`:
 
 ```bash
 python -m pip install --no-deps --target task3/.sdk pyorbbecsdk2==2.1.3
 ```
 
-### 实机从哪里开始
-
-**最新进展（2026-12-19）** [单蓝块六轴实机示范](实机验收.md#2026-12-19-单蓝块六轴实机示范)已成功夹起蓝块并放到桌面。501 帧 Gemini 外置画面与关节日志已复核，未进入训练集。[夹爪开度跟随偏差](实机验收.md#夹爪开度跟随偏差)仍待处理，测试映射放大了开度增量，并在张开后限制闭合目标。当前蓝臂保留力矩，已离开试验起点，下一次接管前须复核实时状态。
-
-按 [实机验收单](实机验收.md) 逐项操作。本机已[接入主臂并从 EEPROM 恢复校准](实机验收.md#主臂接入-wsl-与校准恢复)，单步限幅仍需现场确认。
-
-蓝臂已通电稳停、灰臂已卸力时，优先用 `python -m task3 --root task3/runs/pilot rehearse --relative` 做[相对起点演练](实机验收.md#双手对齐与模拟启动)。先按空格，双手大致展开灰臂，全绿后稳住 1 秒，再倒数 3 秒。期间偏离就重新计时。去掉 `--relative` 可演练逐轴精确对齐。两个模式均只读，不驱动从臂，不录制示教。正式 `practice` 和 `record` 仍在对齐后按空格启动，首帧下发前复核起点。
-
-2026-12-19 已完成[相对起点完整模拟抓放](实机验收.md#2026-12-19-相对起点完整模拟抓放)。`python -m task3 --root task3/runs/pilot rehearse --pick-place` 只读两臂，按虚拟蓝臂腕俯仰 55° 计算五轴相对变化，灰臂张开到蓝臂初始开度后按绝对开度模拟。319 帧模拟目标通过关节和路径检查。撤离后灰臂夹爪一帧低于标定下限 2 格，抓取前开度偏小，仍需复测。未启用真实跟随。
-
-2026-12-19 [高位两轴空载试验](实机验收.md#2026-12-19-高位两轴空载试验)已验证底座和夹爪真实跟随。专用入口 `python -m task3.high_trial --execute` 只接管已在观察位保持的蓝臂，退出保留最后受限目标。此次触发灰臂底座幅度保护，蓝臂已偏离观察位，不可直接重跑。随后完成了六轴实物测试。
-
-先用 `cameras` 与 `verify-arms` 单独检查相机和机械臂。运动入口需 `--execute`，程序提示后按 C 才配置力矩。终端 Q 或 Esc 退出，Enter 完成，R 标记失败，P 在示教等待阶段临时进入不保存的遥操作。退出时从臂保留力矩。软件快捷键无法代替现场急停。
-
-### 采集与训练
-
-先按验收单完成单块测试。在不同位置组分别录制，例如 `pilot01` 与 `pilot02`。以下用 `pilot02` 作整组验证，训练目录须为新目录。实际实验保持两组模型使用相同数据与种子。
-
-```bash
-ROOT=task3/runs/pilot
-python -m task3 --root "$ROOT" train --group C1 --val-layout pilot02 --out "$ROOT/c1"
-python -m task3 --root "$ROOT" train --group C2 --val-layout pilot02 --out "$ROOT/c2"
-EP="$ROOT/demos/替换为实际回合编号"
-python -m task3 --root "$ROOT" predict "$EP" --checkpoint "$ROOT/c1/best"
-```
-
-- `--root` 放在子命令前。用不同根目录隔离单块、三色和盲测数据。训练使用当前根目录下 `demos/` 中全部成功示教，`--val-layout` 可列多个验证布局，余下布局用于训练。不要把盲测回合放入训练根目录。相同 P1～P3 位置组的六种换色共享同一 `--layout`。
-- 每次录制的回合独立保存为 LeRobotDataset，便于中断后继续录制。`task3.json` 记录布局、相机参数与质量摘要，`timing.jsonl` 按帧记录单调时钟、设备时间、指令与反馈。LeRobot 的 `timestamp` 为按目标帧率生成的时间，检查真实时序要用 `timing.jsonl`。深度保存在 `depth/000000.png` 等文件，按帧号配对。深度网格对应外置完整彩色画幅，使用时须考虑记录的 ROI、掩膜和补边。
-- 只有 Enter 确认成功的示教进入 `demos/`。失败、超时、中断的已录回合保存在 `rejected/`，策略试验单独进入 `rollouts/`。写盘故障可能留下 `.partial/`，不会自动进入训练。无自动裁剪或成功判定。
-- 训练保存 `run.json`、`metrics.jsonl`、`best/` 与 `last/`。按验证集有效动作的归一化 MAE 选模，忽略补齐的步。推理使用训练集统计量，需保留模型目录内的 `task3.json`。离线 `predict` 按录制观测运行策略，输出预测轨迹至 `checks/`，不能据此推断自主抓放成功率。
-
-### 阅读代码与复查
-
-| 入口 | 观察重点 |
-| --- | --- |
-| [gemini.py](gemini.py) 的 `Gemini.stream` | 读取对应档位的标定，全程保持 AE/AWB 开启，预热后回读开关并做七帧裸桌自检 |
-| [cameras.py](cameras.py) 的 `model_image`、`PairBuffer.get` | 生成两张 448×280 RGB，按主机接收时间匹配未使用帧 |
-| [rehearsal.py](rehearsal.py) 的 `Rehearsal.update` | 根据单调时钟、按键、对齐结果和采样间隔更新模拟启动阶段，返回完成或中止原因 |
-| [live.py](live.py) 的 `run_once`、[station.py](station.py) 的 `send` | 从臂六维反馈、主臂或 ACT 目标、限幅后实际下发值。沿用 [已有工位保护](../stage2_imitation/guardedfollower.py) |
-| [episodes.py](episodes.py) 的 `Recorder` | 训练标签来自示教请求，回放使用实际下发目标。深度独立写入无损 uint16 PNG |
-| [act.py](act.py) 的 `train`、`Predictor.predict` | C1 冻结骨干，C2 联合训练。每次预测 20×6，先执行 4 步，之后再观察 |
+Run unit tests (and optional regression against the archived 2026-12-11 bare-table dataset):
 
 ```bash
 python -m unittest discover -s task3/tests -v
-# 可选：指向主工作区受保护的 12-11 离线回归归档（约 20 MB，日常清日志时须保留），再运行同一组测试
+
+# Optional: include 2026-12-11 dual-resolution bare-table archive regression
 export TASK3_ARCHIVE="$HOME/projects/kaola-winter/outputs/gemini305-eval/session-20261211-190139/07_independent_verify/bare_table_blue_ae"
 python -m unittest discover -s task3/tests -v
 ```
 
-- **离线回归基线**：已在 RTX 5060 Laptop（PyTorch 2.10.0+cu128 / LeRobot 0.4.4）通过 C1/C2 合成回合训练重载及 12-11 归档双档（848×530 / 1280×800）裸桌滑窗回归；该归档仅用于回归，现场仍须当日裸桌自检。
-- **曝光配置口径**：Gemini 305 全程开启彩/深 AE 与彩 AWB 并在 `camera.settings` 保存预热后回读开关（详见 [Gemini305标定基线与工程铁律.md](../docs/Gemini305标定基线与工程铁律.md) 与 [实机验收记录](实机验收.md)）。
+---
 
-## 1. 场景与成功判据
+## Real-Robot Bring-Up, Rehearsal & Recording
 
-- 暂时撤掉粉色框，固定橙色目标框和从臂起始姿态。三个方块随机摆在框外的可达桌面上，初期留足夹指进出空间。
-- 优先使用同尺寸的 `40 × 40 × 40 mm` 方块。上机前核对橙块高度，避免混用旧的 80 mm 高柱。三块材质和铅笔纹理处理尽量一致，避免高度或涂痕泄露目标身份。
-- 全程固定任务为“抓蓝块”。自主执行时停止主臂输入，从臂依次完成接近、对准、下探、闭爪、提离、搬运、释放和撤离。
-- **完整成功**要求一次自主执行中选对并提起蓝块，搬运途中未滑落，释放撤离后蓝块由桌面承托、底面完全落在橙框内边界以内。碰动绿块或橙块单独记录。
+> **Safety Notice:** Always inspect cameras (`cameras`) and both arms (`verify-arms`) independently first. Motion commands require `--execute` and interactive confirmation (`C`) before configuring torque. On exit, follower torque remains enabled — physically support the arm before taking over. Software shortcuts (`Q`/`Esc` quit, `Enter` accept episode, `R` mark failed, `P` unrecorded practice teleop) never replace a physical emergency stop.
 
-### 关键实验 · 固定位置，交换颜色
+1. **Read-only alignment rehearsal (no follower motion):**
+   ```bash
+   python -m task3 --root task3/runs/pilot rehearse --relative
+   python -m task3 --root task3/runs/pilot rehearse --pick-place
+   ```
+   Remove `--relative` for exact per-axis alignment rehearsal.
+2. **Training & offline policy check:**
+   ```bash
+   ROOT=task3/runs/pilot
+   python -m task3 --root "$ROOT" train --group C1 --val-layout pilot02 --out "$ROOT/c1"
+   python -m task3 --root "$ROOT" train --group C2 --val-layout pilot02 --out "$ROOT/c2"
+   EP="$ROOT/demos/<episode_id>"
+   python -m task3 --root "$ROOT" predict "$EP" --checkpoint "$ROOT/c1/best"
+   ```
+   - Place `--root` before the subcommand and keep single-cube, three-color, and blind-test runs in separate roots.
+   - Each episode is stored as an independent `LeRobotDataset` with `task3.json` (layout, camera settings, quality summary), `timing.jsonl` (monotonic/device timestamps, commands, feedback), and frame-paired lossless `uint16` PNG depth maps (`depth/000000.png`).
+   - Only `Enter`-confirmed episodes go to `demos/`; failed/aborted runs save to `rejected/`, and policy evaluations save to `rollouts/`.
+   - Checkpoints (`best/`, `last/`) are selected by normalized validation MAE over non-padded action steps.
 
-每组选三个可复现的中心位置 P1、P2、P3。固定位置、朝向、光照、起始姿态和目标框，只换方块颜色。按随机顺序执行六种排列，观察首次抓取位置是否随蓝块移动。
+---
 
-| 排列 | P1 | P2 | P3 | 正确目标 |
-| --- | --- | --- | --- | --- |
-| 1 | 蓝 | 绿 | 橙 | P1 |
-| 2 | 蓝 | 橙 | 绿 | P1 |
-| 3 | 绿 | 蓝 | 橙 | P2 |
-| 4 | 橙 | 蓝 | 绿 | P2 |
-| 5 | 绿 | 橙 | 蓝 | P3 |
-| 6 | 橙 | 绿 | 蓝 | P3 |
+## Code Map
 
-每个位置恰好有两次是目标。始终抓同一位置只能选对 2/6 次。除总成功率外，分别报告蓝块位于 P1、P2、P3 时的选对次数，检查位置偏好。
-
-## 2. 硬件、采集与回放
-
-| 设备 | 分工与准备 |
+| File & Entry Point | Responsibility |
 | --- | --- |
-| 灰色主臂 | 独立校准，按序列号区分串口。调整主臂和操作位，完整示范一次，确认主臂和手始终在模型有效画面外，避免策略依赖操作者动作。 |
-| 蓝色从臂 | 沿用现有零位、校准 ID 和工位限位。录制、回放、推理均检查关节范围、单步变化和运动路径。 |
-| Gemini 305 | 外置 RGB 提供全局视角。保持现有机位和从臂底座固定，按工作区投影裁剪。默认另存深度，用于独立测量与后续实验。 |
-| 腕部 USB 相机 | 沿用 Windows DirectShow 取流，记录局部接近、闭爪和提离过程。检查夹指与目标在裁剪后仍可见。 |
-| Windows + WSL2 Ubuntu | 以 LeRobot 0.4.4 为起点，优先用 RTX 5060 Laptop 8 GB 本地训练和推理，Colab A100 作为可选训练资源。 |
+| [gemini.py](gemini.py) (`Gemini.stream`) | Loads resolution-specific calibration, enforces continuous AE/AWB with `1.5 s` warm-up readback, and runs a 7-frame bare-table sanity check |
+| [cameras.py](cameras.py) (`model_image`, `PairBuffer.get`) | Generates letterboxed `448 × 280` dual-view RGB frames paired by host receive timestamp |
+| [rehearsal.py](rehearsal.py) (`Rehearsal.update`) | Manages read-only leader–follower alignment countdown and startup state transitions |
+| [live.py](live.py) (`run_once`), [station.py](station.py) (`send`) | Loops 6-DOF follower feedback, leader/ACT targets, and step-clamped commands via [guardedfollower.py](../stage2_imitation/guardedfollower.py) |
+| [episodes.py](episodes.py) (`Recorder`) | Saves teleop targets as training labels, executed commands for replay, and lossless `uint16` depth PNGs |
+| [act.py](act.py) (`train`, `Predictor.predict`) | Group C1 (frozen ResNet50) / C2 (joint fine-tuning) ACT training and action-chunk inference (`chunk_size=20`, `n_action_steps=4`) |
 
-**开机检查。** 沿用[项目标定约定](../AGENTS.md)（完整参数与实测证据见 [Gemini305标定基线与工程铁律.md](../docs/Gemini305标定基线与工程铁律.md)）与 [12 月 11 日 Gemini 305 标定文件](../outputs/gemini305-eval/session-20261211-190139/06_highprec_calib/final_gemini305_calibration.json)。核对物理定位标记并做裸桌自检，底座或支架重夹后复核水平位置。开流前启用彩色和深度自动曝光、彩色自动白平衡，预热 1.5 秒后回读三项开关，任一关闭就中止启动。取流全程保持开启，退出时在 `finally` 中于停流前再次启用。RGB-D 采用 `Default` 与 `SW_TD1`，丢弃有效深度占比低于 75% 的起始帧，绝对 3D 测量前按分辨率应用视差校正。
+---
 
-**时间对齐。** 先验证 15 Hz 记录频率。双相机与主从臂同时运行，记录帧序号、采集或接收时间、关节反馈与指令时间，区分接收和曝光时刻。检查丢帧、旧帧、两路时间差中位数和 P95，重点回看闭爪前后的视频与关节曲线。
+## Benchmark Protocol Overview
 
-| 记录项 | 含义 |
-| --- | --- |
-| `observation.images.front`、`observation.images.wrist` | 同一时间步的两路 RGB，采集和推理保持相同的颜色顺序、裁剪和视角顺序 |
-| `observation.state` | 从臂五轴实测角度与夹爪开度 |
-| `action` | 示教请求的五轴目标角度与夹爪目标开度，另记限幅后实际下发目标，排查持续限幅 |
-| 回合元数据 | 摆放编号、颜色排列、起始姿态、帧率、时间戳、成功与失败原因 |
+### Scene & Controlled Color-Swap Test
+- Three identical `40 × 40 × 40 mm` pencil-textured cubes (blue, green, orange) are placed outside the fixed orange target frame.
+- **Full success** requires selecting and lifting the blue cube, transporting it without slip, and releasing it so its base rests completely inside the orange target frame.
+- **Fixed-position, color-swap test:** Fixes three reachable coordinates (`P1`, `P2`, `P3`) and runs all 6 color permutations in randomized order to test genuine visual discrimination rather than spatial memorization (a position-only policy scores at most `2/6`).
 
-从第 0 批先录 1–2 条示范，在相同起点和摆放下低速回放。回放验证动作复现，视频与关节曲线验证时间对齐。两项均通过后再批量采集。首次自主运行前离线检查预测轨迹，真机测试保留限位与人工急停，人员退出从臂运动范围。
+### Visual Backbone Ablation Design (Groups C vs. D)
 
-## 3. 示教数据计划
-
-正式多物块示教目标为 **100–150 条高质量成功回合**。下表按 120 条安排，可根据开发集表现调整。
-
-| 批次 | 建议回合数 | 变化与目的 |
-| --- | ---: | --- |
-| 0 | 5–10 | 单蓝块验证遥操作、双路录制、回放和训练流程，单独保存 |
-| 1 | 30 | 三块六种排列各 5 次，学习目标选择 |
-| 2 | 30 | 扰动物块中心位置，均衡覆盖近远和左右 |
-| 3 | 30 | 改变方块朝向与间距，检验夹爪进出空间 |
-| 4 | 30 | 根据开发集中的选错、夹空、滑落等失败类型定向补采 |
-
-- 采集前先预留盲测布局。按整组布局划分训练、验证与盲测，同一布局的换色排列、重复回合和相邻视频帧归入同一集合。
-- 每批抽查视频和动作，剔除明显错位、长时间犹豫、持续限幅或失败的示教，保留失败日志用于排查。用独立开发布局决定补采方向，盲测结果不参与调参。
-- C、D 共用同一版数据清单。可从训练集抽取嵌套的 20、40、60、100 条示教，比较数据量与成功率的关系。
-
-### 开源工具集成与数据适配
-
-2026-12-18 确认取消独立可视化平台开发。复用现有播放器、时间轴和曲线界面，把主要精力留给高质量示教采集、ACT 训练和 ResNet50 与 DINOv2 对照实验。
-
-首轮优先用 LeRobot + Rerun 回看双路 RGB 和关节曲线，试用 LeRobot Studio 人工选段，用 LeRobot Doctor 辅助诊断。具体工具取舍以真实示教验证为准。
-
-项目侧保留原始回合，计划用审核清单记录回合编号、保留首尾帧和取舍原因，让 C、D 共用同一版数据。适配时按原帧号关联双路 RGB、动作、`timing.jsonl` 和深度 PNG，避免裁剪后错位。**当前训练仍按整回合读取，尚未接入审核清单。**
-
-#### 2026-12-18 数据工具离线试验
-
-用 `Recorder` 写入 45 帧、15 Hz 的合成成功回合，双路 RGB 以 `image` 存入 LeRobot v3.0 Parquet，六维状态和动作的每个分量均为 `min(25, max(0, i - 10))`，帧号从 0 开始。以下试验只处理临时数据。
-
-- [LeRobot 0.4.4 可视化工具](https://github.com/huggingface/lerobot/blob/v0.4.4/src/lerobot/scripts/lerobot_dataset_viz.py)配合 Rerun 0.26.2 成功导出双视角和六维状态、六维动作，`rerun rrd verify` 通过。复现时让 `EP` 指向单回合目录，各目录内的回合索引均为 0。
-
-  ```bash
-  HF_HUB_OFFLINE=1 lerobot-dataset-viz --repo-id local/kaola_task3 --root "$EP" --episode-index 0 --num-workers 0 --save 1 --output-dir "$EP/checks"
-  rerun rrd verify "$EP/checks/local_kaola_task3_episode_0.rrd"
-  ```
-
-- [LeRobot Doctor 0.2.0](https://pypi.org/project/lerobot-doctor/0.2.0/) 用 `--checks metadata,temporal,actions` 检出 22% 连续相同动作，但 `trim "$EP" --dry-run` 建议删除 0 帧。该版本裁剪逻辑跳过二维动作数组。
-- [LeRobot Studio 的 suggestTrim](https://github.com/ioai-tech/lerobot-studio/blob/0170d816b20e49148b23c33043e4f76e9ad1b985/src/core/export/suggestTrim.ts) 单独读取六维状态，中等灵敏度、首尾缓冲均为 0 秒时建议保留第 2～43 帧（含两端），默认各 3 秒缓冲时保留全部。尚未验证浏览器完整导入和导出。
-
-下一步按[实机验收单](实机验收.md#3-遥操作练习与录制)用 1～2 条真实示教验证回看、选段和诊断。
-
-## 4. C、D 对照设计
-
-两组输入均为外置 RGB、腕部 RGB 与从臂六维状态。ACT 预测未来一段关节与夹爪目标。深度、颜色掩膜、目标坐标和 Task 1 规划轨迹均不作为首轮策略输入。
-
-| 实验 | 视觉编码器 | 训练方式 | 主要比较 |
+| Experiment | Visual Encoder (Shared Across Both Views) | Training Regime | Primary Comparison |
 | --- | --- | --- | --- |
-| C1 | ResNet50，ImageNet 预训练 | 冻结视觉骨干，训练特征映射和 ACT | 先跑通完整流程 |
-| C2 | ResNet50，沿用 C1 初始权重 | 联合微调视觉骨干 | 与 C1 比较微调收益 |
-| D1 | DINOv2 ViT-S/14 | 冻结视觉骨干，训练特征映射和 ACT | 与 C1 比较预训练表征 |
-| D2 | DINOv2 ViT-S/14 | 联合微调视觉骨干 | 可选，与 D1、C2 比较 |
+| **C1** | ResNet50 (`IMAGENET1K_V2`, `layer4` feature map) | Frozen backbone + trained projection & ACT | End-to-end dual-view baseline |
+| **C2** | ResNet50 (initialized from C1) | Joint end-to-end fine-tuning | Fine-tuning gain over C1 |
+| **D1** | DINOv2 ViT-S/14 (`x_norm_patchtokens` pooled to `14 × 9`) | Frozen backbone + trained projection & ACT | Pretrained visual representation vs. C1 |
+| **D2** | DINOv2 ViT-S/14 | Joint end-to-end fine-tuning (optional) | Comparison vs. D1 and C2 |
 
-**视觉接入。** 建议两路均等比例缩放、按需补边至 `448 × 280`（宽 × 高）。同组双视角共享编码器。C 将 `vision_backbone` 设为 `resnet50`，匹配 `ResNet50_Weights.IMAGENET1K_V2`，取 `layer4` 特征图。D 需另接编码器，从 `forward_features()` 取 `x_norm_patchtokens` 并恢复空间位置。首轮将 D 的 `32 × 20` 网格池化到 C 的 `14 × 9`，分别映射到 512 维后交给 ACT。后续可另测 D 的完整网格，记录精度和延迟变化。
+All groups share identical `448 × 280` dual-view RGB inputs (`observation.images.front`, `observation.images.wrist`), 6-DOF follower state (`observation.state`), dataset splits, action normalization, ACT architecture (`chunk_size=20`, `n_action_steps=4` at `15 Hz`), training budget, seeds, and paired blind evaluation layouts.
 
-**训练起点。** 先试 `batch_size=4`、`chunk_size=20`、`n_action_steps=4`、学习率 `1e-5` 和 10,000 步。在 15 Hz 下，每次预测约 1.33 秒的动作，执行前 4 步后约 0.27 秒重新观察。按实测频率、显存和动作连贯性调整，正式对比前固定设置。
+---
 
-**公平比较。** 统一数据划分、裁剪、动作单位、ACT 结构、训练预算、随机种子集合和验证集选模规则。记录各自的预训练权重、归一化方式和可训练参数量。C1 与 D1 比较两套预训练表征的实际效果，架构、预训练数据和训练目标都会影响结果。
+## References
 
-## 5. 真机评测
-
-按相同的布局、排列和重复编号配对测试 C、D。每次复原摆放，轮换模型出场顺序，保留所有试次，包括未动作、超时和保护中止。先在验证集确定超时、干扰物位移阈值和重复次数，再固定盲测方案。
-
-| 评测项 | 记录方法 |
-| --- | --- |
-| 目标选择正确率 | 首次尝试抓蓝块的次数 / 总试次。回看首次下探闭爪，未尝试或目标不清单独标注 |
-| 抓取成功率 | 蓝块确实离桌的次数 / 总试次，用影像核验，避免仅凭夹爪读数误判 |
-| 搬运成功率 | 持蓝块抵达目标框上方的次数 / 成功提离次数 |
-| 完整任务成功率 | 满足第 1 节全部成功条件的次数 / 总试次，作为主指标 |
-| 干扰物扰动率与放置误差 | 记录绿块或橙块位移超阈值的试次占比，以及成功放置后蓝块与框中心的水平距离（mm） |
-| 耗时与延迟 | 分开记录成功回合耗时、模型推理延迟和从观察到下发动作的延迟，报告中位数与 P95 |
-
-先测训练范围内的新摆放、固定位置换色和未见位置。再分别改变干扰物颜色、背景、光照、蓝块纹理、物块数量或支撑高度，每次只改变一个因素。各场景分别报告成功次数与总试次。
-
-## 6. 实施顺序
-
-- [ ] **M3.0** 独立校准主臂，验证遥操作、限位和视野。
-- [ ] **M3.1** 完成双视角记录、时间对齐和单块回放，用开源工具验证示教质检与选段。
-- [ ] **M3.2** 用 ResNet50 跑通 ACT 训练、离线检查和首次受保护的自主抓放。
-- [ ] **M3.3** 分批采集三色示教，完成固定蓝色目标抓取和换色验证。
-- [ ] **M3.4** 比较 C1、C2，记录冻结与微调的收益。
-- [ ] **M3.5** 接入 DINOv2，验证 D1，视资源决定是否训练 D2。
-- [ ] **M3.6** 在同一批盲测布局上完成配对评测，归档数据版本、权重、视频与失败分析。
-- [ ] **M3.7（可选）** 加入目标颜色独热编码并补采多颜色示教，再探索 RGB-D、未知高度抓取与视觉伺服结合。
-
-### 参考
-
-- [项目设备与当前方案](../docs/项目设备与当前方案.md) · [早期模仿学习规划](../docs/第二阶段模仿学习规划.md)
-- [ACT 原论文](https://arxiv.org/abs/2304.13705) · [LeRobot 0.4.4 ACT](https://huggingface.co/docs/lerobot/v0.4.4/en/act) · [实机示教与回放](https://huggingface.co/docs/lerobot/v0.4.4/en/il_robots)
-- [DINOv2 原论文](https://arxiv.org/abs/2304.07193) · [官方模型及预训练权重](https://github.com/facebookresearch/dinov2) · [空间特征接口](https://github.com/facebookresearch/dinov2/blob/main/dinov2/models/vision_transformer.py)
+- [ACT: Learning Fine-Grained Bimanual Manipulation with Low-Cost Hardware](https://arxiv.org/abs/2304.13705)
+- [LeRobot 0.4.4 ACT Documentation](https://huggingface.co/docs/lerobot/v0.4.4/en/act) · [Real-Robot Imitation Learning](https://huggingface.co/docs/lerobot/v0.4.4/en/il_robots)
+- [DINOv2: Learning Robust Visual Features without Supervision](https://arxiv.org/abs/2304.07193) · [facebookresearch/dinov2](https://github.com/facebookresearch/dinov2)
+- Internal Chinese engineering docs: [Gemini 305 Calibration Baseline (Chinese)](../docs/Gemini305标定基线与工程铁律.md) · [Task 3 Real-Robot Acceptance Log (Chinese)](实机验收.md)
