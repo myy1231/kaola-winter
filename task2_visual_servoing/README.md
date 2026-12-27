@@ -1,87 +1,97 @@
-# Task 2 · 双流派视觉伺服与 RGB-D 深度感知（`task2_visual_servoing`）
+# Task 2 — Dual-Paradigm Visual Servoing & RGB-D Perception (`task2_visual_servoing`)
 
-本目录是 Task 2 的独立实现模块（所在分支：`task2`），基于 **SO-ARM101 Pro 从臂 + 腕部 USB 相机 + 外置 Orbbec Gemini 305 深度相机**（不启用主臂），采用两段闭环架构：
+This module implements **Task 2** on the `task2` branch using the **SO-ARM101 Pro follower arm**, a **wrist-mounted USB RGB camera**, and an external **Orbbec Gemini 305 RGB-D camera** (no leader arm required). It follows a two-stage closed-loop architecture:
 
-- **M2.1（Eye-in-Hand IBVS 追抓）**　Gemini 305 启动时用 D2C 测桌高。蓝块平放，中心高度由桌高与半边长确定，悬停时可平移和转向。腕部 RGB 执行 5 任务加权阻尼最小二乘 IBVS，跟踪与缓降目标俯角为 `25°`。默认悬停通过后蓝块保持静止，仍做腕部对中与相机在线检查。需推块保护时启用 `state_machine.check_plunge_shift`。下探优先 `0°–5°`，远端按可达性回退，见[实机手册](../docs/Task2实机调试与协作学习手册.md#static-descent)。
-- **M2.2（Eye-to-Hand Look-at-Both PBVS 叠放）**：面向橙框内静止 `40×40×40 mm` 铅笔涂痕绿块（顶面约 `37.6 mm`），采用 Model-Based RGB-D 轮廓联合拟合 + FK 蓝色夹爪遮挡剔除 + 30 Hz PBVS + 7 态受保护状态机 + 3 态深度人手/空洞守卫，放稳抽离后自动回 `home_deg` 做同帧验收。
+- **M2.1 — Eye-in-Hand IBVS Pick:** Gemini 305 measures the bare-table height via D2C at startup. The blue cube rests flat on the table (center height fixed by table plane + half-edge length) and may translate or rotate prior to hover lock. Wrist RGB drives a 5-task weighted damped least-squares (DLS) IBVS controller (`25°` nominal tracking and descent pitch). After hover lock, the default static-descent mode continues wrist centering and camera health monitoring; enable `state_machine.check_plunge_shift` for active push protection. Entry tilt prioritizes `0°–5°` (or the measured pre-grasp tilt with fingertip-clearance fallback at far reach).
+- **M2.2 — Eye-to-Hand Look-at-Both PBVS Stacking:** Targets a stationary, pencil-textured `40 × 40 × 40 mm` green cube inside the orange frame (top surface `~37.6 mm`). Combines model-based RGB-D 3D contour joint fitting, forward-kinematics blue-gripper occlusion masking, 30 Hz PBVS, a 7-state guarded finite state machine, and a 3-state depth hand/void safety guard. After compliant placement and vertical retreat, the arm returns to `home_deg` for same-frame stacking verification.
 
-> **独立基线约定**：本模块使用独立配置 `config/task2.json` 与 `config/gemini305_calibration.json`，严禁修改仓库 Task 1 基线代码（`src/`）与 `config/local.json`。
+> **Baseline Isolation:** This module uses standalone configs (`config/task2.json` and `config/gemini305_calibration.json`) and never modifies Task 1 baseline code (`src/`) or `config/local.json`.
 
-## 目录结构
+---
 
-| 子目录 | 职责 |
+## Module Structure
+
+| Subdirectory | Responsibility |
 | --- | --- |
-| `config/` | Task 2 控制/感知配置（`task2.json`）、2026-12-11 封板外参副本（`gemini305_calibration.json`）、腕部内参（`wrist_camera.json`）、桌面净空包络与加载器 `loader.py` |
-| `core/` | 运动学与柔度模型 `kinematics.py`、带串口互斥与同步巡检的舵机总线 `servo_bus.py`、腕部取流 `wrist_stream.py` |
-| `perception/` | Gemini 305 RGB-D 与裸桌自检 `gemini305_rgbd.py`、绿块轮廓联合拟合 `cube_model_rgbd.py`、腕部蓝块追踪 `wrist_tracker.py`、相机-编码器时差标定 `wrist_latency.py` |
-| `control/` | M2.1 IBVS 控制器与状态机（`ibvs_controller.py`、`m21_state_machine.py`、`descent_speed.py`）、M2.2 PBVS 控制器与状态机（`pbvs_controller.py`、`m22_state_machine.py`） |
-| `scripts/` | 实机主入口、只读台架诊断、离线回放与轻量仿真脚本（见下表） |
-| `tests/` | 覆盖 IBVS/PBVS、裸桌自检、腕部时差、同步录帧、串口互斥与恢复逻辑的单元测试 |
+| `config/` | Task 2 control/perception config (`task2.json`), 2026-12-11 sealed Gemini 305 extrinsics (`gemini305_calibration.json`), wrist intrinsics (`wrist_camera.json`), table clearance envelope, and `loader.py` |
+| `core/` | Kinematics & gravity compliance model (`kinematics.py`), mutex-guarded servo bus with synchronous 6-axis health polling (`servo_bus.py`), and wrist camera stream (`wrist_stream.py`) |
+| `perception/` | Gemini 305 RGB-D stream & bare-table sanity check (`gemini305_rgbd.py`), model-based green-cube RGB-D contour fitter (`cube_model_rgbd.py`), wrist blue-cube tracker (`wrist_tracker.py`), and camera-encoder latency calibration (`wrist_latency.py`) |
+| `control/` | M2.1 IBVS controller, state machine & descent speed profiles (`ibvs_controller.py`, `m21_state_machine.py`, `descent_speed.py`); M2.2 PBVS controller & guarded FSM (`pbvs_controller.py`, `m22_state_machine.py`) |
+| `scripts/` | Real-robot entry points, read-only bench diagnostics, deterministic offline replay tools, and lightweight simulation regressions |
+| `tests/` | Unit tests covering IBVS/PBVS, bare-table checks, wrist latency, synchronized frame recording, serial port exclusion, and fault recovery (`25` modules, `461+` tests) |
 
-## 常用命令
+---
 
-以下均在仓库根目录激活 `.venv-arm` 后执行（`source .venv-arm/bin/activate`）。
+## Common Commands
 
-### 1. 离线测试、回放与轻量仿真（不连接硬件）
+Run all commands from the repository root after activating `.venv-arm` (`source .venv-arm/bin/activate`).
+
+### 1. Offline Unit Tests, Replay & Lightweight Simulation (No Hardware)
 
 ```bash
-# 运行全部 Task 2 单元测试
+# Full Task 2 unit test suite
 python -m unittest discover -s task2_visual_servoing/tests -t . -v
 
-# 轻量离线仿真回归（IBVS / PBVS）
+# Lightweight offline closed-loop regressions (IBVS & PBVS)
 python -m task2_visual_servoing.scripts.test_ibvs_sim_offline
 python -m task2_visual_servoing.scripts.test_task2_pbvs_sim_offline
 
-# 离线重放裸桌启动自检 NPZ 或历史 gemini/ 帧目录
-python -m task2_visual_servoing.scripts.replay_bare_table <startup_plane.npz 或目录>
+# Replay startup bare-table NPZ or historical gemini/ frame directories
+python -m task2_visual_servoing.scripts.replay_bare_table <startup_plane.npz_or_dir>
 
-# 只读重跑已录制缓降的腕部 YOLO 和首次抓取决策，需本地权重和原图
+# Read-only replay of wrist YOLO and first-grasp decisions on a recorded descent (requires local weights & raw frames)
 python -B -m task2_visual_servoing.scripts.replay_wrist_descent --cpu <run_dir>
 
-# 从首次悬停到位后跑实际夹取控制，使用相邻仿真树的五轴响应
+# Replay static-pick control after first hover lock using 5-axis response from the sibling simulation worktree
 python -B -m task2_visual_servoing.scripts.replay_static_pick <run_dir> --sim-root ../kaola-winter-task2-sim --sweep
 
-# 离线校验双路同步录帧与日志配对
+# Verify dual-camera synchronized recording and telemetry pairing
 python -m task2_visual_servoing.scripts.check_pick_recording <run_dir>
 ```
 
-用 `--near-grid` 代替运行目录可检查 [48 个近中区合成摆位](../docs/Task2视觉伺服与深度感知规划.md#wrist-corner)，接触仿真时绿块远离抓取区。合成回放可加 `--response-sweep` 比较十组五轴响应，与 `--sweep` 同用时每个起点运行 60 组。可加 `--close-s 0.80 0.85` 做独立的 MuJoCo 持物检查，也可加 `--linked --green-pose 239 -85 37.6 12` 检查指定绿块的转运规划。报告字段和局限见[回放口径](../docs/Task2视觉伺服与深度感知规划.md#static-replay)。
+**Additional `replay_static_pick` options:**
+- Replace `<run_dir>` with `--near-grid` to evaluate 48 synthetic near/mid-workspace poses (with the green cube placed outside the grasp zone during contact checks).
+- Add `--response-sweep` to compare 10 five-axis servo response profiles (`60` combinations per start pose when combined with `--sweep`).
+- Add `--close-s 0.80 0.85` for standalone MuJoCo hold verification, or `--linked --green-pose 239 -85 37.6 12` to test linked transfer planning toward a specified green cube pose.
 
-### 2. 实机只读诊断与受控运行（推荐通过 `scripts/task2-so101-save` 自动存日志）
+### 2. Read-Only Diagnostics & Supervised Real-Robot Execution
 
-`scripts/task2-so101-save` 将新一轮的终端日志、启动裸桌采样、运动日志、叠加图、JSON 报告及按需录制的双相机原帧保存到 E 盘 `E:\kaola-winter\task2-so101-runs`，WSL 路径为 `/mnt/e/kaola-winter/task2-so101-runs/`。脚本启动时会打印本轮独立目录。E 盘未挂载时，脚本会在运行前报错。
-
-旧日志继续从仓库的 `outputs/task2-so101-runs/` 读取。回放新日志时，将终端打印的本轮目录传给回放脚本。
+`scripts/task2-so101-save` automatically archives each run's console output, startup bare-table snapshot, motion telemetry, overlay images, JSON report, and optional raw camera frames into `/mnt/e/kaola-winter/task2-so101-runs/` (`E:\kaola-winter\task2-so101-runs`), printing the created directory at startup. Historical runs remain readable under `outputs/task2-so101-runs/`.
 
 ```bash
-# 配置与流水线离线干跑检查
+# Offline config & pipeline dry-run
 scripts/task2-so101-save dry-run
 
-# 只读检查：先裸桌自检，再摆绿块做 RGB-D 定位诊断
+# Read-only startup checks: bare-table plane check first, then green-cube RGB-D localization
 scripts/task2-so101-save check --plane-only
 scripts/task2-so101-save check
 
-# 静臂只读观测（验证 30 Hz 周期与双路录帧配对，不驱动机械臂）
+# Stationary read-only observation (validates 30 Hz cycle rate & dual-camera pairing; no arm motion)
 scripts/task2-so101-save observe 180
 scripts/task2-so101-save observe 360 --compare-frames
 
-# 实机运动（执行前确认桌面净空与串口独占，人员现场监护）
-# pick 和全流程须空爪，先回第一观察位再启动 Gemini 自检。stack 持物启动，跳过归位。
-scripts/task2-so101-save pick --track-only   # 仅腕部跟踪不抓
-scripts/task2-so101-save pick                # 仅 M2.1 追抓（--pick-only）
-scripts/task2-so101-save stack               # 仅 M2.2 叠放
-scripts/task2-so101-save                     # 完整 M2.1 + M2.2 抓放叠放
+# Supervised real-robot motion (verify workspace clearance & serial exclusivity first)
+# pick and full runs require an empty gripper (homing to home_deg before Gemini check);
+# stack starts while holding the cube and skips homing.
+scripts/task2-so101-save pick --track-only   # Wrist tracking only (no grasp)
+scripts/task2-so101-save pick                # M2.1 pick only (--pick-only)
+scripts/task2-so101-save stack               # M2.2 stack only
+scripts/task2-so101-save                     # Full M2.1 + M2.2 pick-and-stack pipeline
 ```
 
-> 注：旧版独立脚本 `scripts/run_m21_ibvs_pick.py` 已冻结归档；实机单跑 M2.1 统一通过 `run_task2_pick_stack.py --pick-only`（即 `task2-so101-save pick`）。
+> **Note:** The legacy standalone script `scripts/run_m21_ibvs_pick.py` is frozen/archived. All real-robot M2.1 single-stage runs should use `run_task2_pick_stack.py --pick-only` (invoked via `scripts/task2-so101-save pick`).
 
-## 权威文档索引
+---
 
-- 规划、当前进度摘要与接口契约：[docs/Task2视觉伺服与深度感知规划.md](../docs/Task2视觉伺服与深度感知规划.md)
-- 实机操作步骤、四步渐进开跑与排障手册：[docs/Task2实机调试与协作学习手册.md](../docs/Task2实机调试与协作学习手册.md)
-- 腕部时差、30 Hz 性能与同步录帧对照：[docs/Task2腕部时序与缓降对照.md](../docs/Task2腕部时序与缓降对照.md)
-- Gemini 305 标定封板与工程铁律：[docs/Gemini305标定基线与工程铁律.md](../docs/Gemini305标定基线与工程铁律.md)
-- MuJoCo 离线仿真平台进度与验证记录（独立维护于 `codex/task2-sim` 分支）：
+## Internal Documentation Index (Chinese Engineering Logs)
+
+Detailed design specifications, calibration reports, and day-to-day real-robot logs are maintained in Chinese under `docs/`:
+
+- [Task 2 Architecture, Progress Summary & Interface Contracts (Chinese)](../docs/Task2视觉伺服与深度感知规划.md)
+- [Real-Robot Bring-Up, Staged Execution & Troubleshooting Handbook (Chinese)](../docs/Task2实机调试与协作学习手册.md)
+- [Wrist Latency Calibration, 30 Hz Profiling & Sync Recording Notes (Chinese)](../docs/Task2腕部时序与缓降对照.md)
+- [Gemini 305 Sealed Calibration Baseline & Engineering Constraints (Chinese)](../docs/Gemini305标定基线与工程铁律.md)
+- Offline MuJoCo simulation records (maintained independently on `codex/task2-sim`):
   ```bash
   git show codex/task2-sim:docs/Task2离线仿真方案与验证记录.md | sed -n '1,/^---$/p'
   ```
